@@ -400,7 +400,10 @@ fn spawn_mount_watch(
                     );
                     stop(&commands, EXIT_RESTART);
                 }
-                if source_mounts_changed(&before, &now, &started) {
+                // The rules are compiled at a change inside a source: the
+                // watcher writes them at its start, after this thread began.
+                let scope = std::cell::LazyCell::new(scan::Scope::compile);
+                if mounts::source_mounts_changed(&before, &now, &started, scope) {
                     log::info!("a disk was mounted or unmounted in or above a source; rescanning");
                     let rescan =
                         watch::WatchMessage::ControlCommand(watch::WatchControlCommand::Rescan);
@@ -421,26 +424,6 @@ fn spawn_mount_watch(
     if let Err(e) = spawned {
         log::warn!("mounts are not followed: {e}");
     }
-}
-
-/// Whether a mount in only one of two sorted tables lies inside a root or holds
-/// one: a disk mounted above a source replaces what the source shows. The
-/// mount id tells apart a disk mounted over another at the same point.
-fn source_mounts_changed(
-    before: &[(PathBuf, u64)],
-    now: &[(PathBuf, u64)],
-    roots: &[PathBuf],
-) -> bool {
-    let only_in = |a: &[(PathBuf, u64)], b: &[(PathBuf, u64)]| {
-        a.iter()
-            .filter(|mount| b.binary_search(mount).is_err())
-            .any(|(point, _)| {
-                roots
-                    .iter()
-                    .any(|root| point.starts_with(root) || root.starts_with(point))
-            })
-    };
-    only_in(now, before) || only_in(before, now)
 }
 
 /// Start the watcher thread: the startup sync, then incremental indexing for
@@ -539,11 +522,13 @@ fn startup_sync(
 ) -> StartupSync {
     let started = std::time::SystemTime::now();
     let roots: Vec<PathBuf> = available.iter().map(|s| s.path.clone()).collect();
-    // A removable disk or a network folder changes on other machines, where
-    // folder times need not move (FAT and exFAT written by Windows).
-    let detachable = available.iter().any(|s| settings::is_detachable(s));
     log::debug!("scan sources: {roots:?}");
     let fingerprint = run_fingerprint(&roots);
+    // A removable disk or a network folder changes on other machines, where
+    // folder times need not move (FAT and exFAT written by Windows). The scope
+    // is compiled after run_fingerprint writes the rules it reads.
+    let scope = scan::Scope::compile();
+    let detachable = available.iter().any(|s| settings::is_detachable(s, &scope));
     let empty = index
         .reader()
         .ok()
@@ -880,32 +865,4 @@ fn recover_inflated_index(index: &mut tantivy::Index) -> Result<()> {
     cached_state.clear();
     cached_state.persist()?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::source_mounts_changed;
-    use std::path::PathBuf;
-
-    #[test]
-    fn mount_in_or_above_source() {
-        let roots = [PathBuf::from("/home/p")];
-        let disk = (PathBuf::from("/home/p/disk"), 40);
-        let elsewhere = (PathBuf::from("/mnt/other"), 41);
-        let before = vec![(PathBuf::from("/"), 1), disk.clone()];
-        let mut stacked = vec![before[0].clone(), disk, (PathBuf::from("/home/p/disk"), 42)];
-        stacked.sort_unstable();
-        assert!(source_mounts_changed(&before, &stacked, &roots));
-        assert!(source_mounts_changed(&stacked, &before, &roots));
-        assert!(!source_mounts_changed(&before, &before, &roots));
-        let mut outside = before.clone();
-        outside.push(elsewhere);
-        outside.sort_unstable();
-        assert!(!source_mounts_changed(&before, &outside, &roots));
-        // A disk mounted over a folder that holds the source.
-        let mut above = before.clone();
-        above.push((PathBuf::from("/home"), 43));
-        above.sort_unstable();
-        assert!(source_mounts_changed(&before, &above, &roots));
-    }
 }

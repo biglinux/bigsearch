@@ -572,7 +572,9 @@ A start walks when:
   (`settings::is_detachable`): one marked removable or network, or one on or
   holding a FAT, exFAT or network mount or a mount under `/run/media`, `/media`
   or `/mnt/usb`. Folder times there need not move, and FAT inode numbers change
-  between mounts.
+  between mounts. A mount in a folder the walk leaves out, such as a network
+  share some program mounts under `~/.cache`, does not count: the index shows
+  nothing of it.
 
 Otherwise it watches the saved folders, each only as a directory under a kept
 folder or as a root, so a symlink put in place of a folder is never followed.
@@ -599,9 +601,11 @@ changed, so a login costs what changed and not the size of the home.
 
 Mounts change no folder either. The daemon holds `/proc/self/mountinfo` open and
 wakes only when the kernel flags a change on it: a disk mounted or unmounted
-in or above a source starts a rescan, and a source that comes or goes (a removable
-disk plugged in) changes the roots the daemon started with, so it exits with
-status 75 and the unit starts it again (`RestartForceExitStatus=75`).
+in or above a source starts a rescan, unless it sits in a folder the walk
+leaves out (a hidden one such as `~/.cache`). A source that comes or goes (a
+removable disk plugged in) changes the roots the daemon started with, so it
+exits with status 75 and the unit starts it again
+(`RestartForceExitStatus=75`).
 
 That exit and a stop (SIGTERM from the service manager, or SIGINT) wait for the
 watcher: after the events already queued, it gathers what the kernel reports
