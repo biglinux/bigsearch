@@ -292,9 +292,19 @@ fn open_origin_writer() -> origin::OriginWriter {
 fn spawn_history_worker(
     history: &crate::history::SharedHistory,
 ) -> (
-    Sender<crate::history::HistoryEvent>,
+    Option<Sender<crate::history::HistoryEvent>>,
     Option<std::thread::JoinHandle<()>>,
 ) {
+    // Turned off, a live session or a disk that cannot keep versions: no
+    // thread, no channel, and nothing for the watcher to send.
+    let support = history.lock().support();
+    if let crate::history::Support::Unavailable(reason) = support {
+        if reason != crate::history::Unavailable::Disabled {
+            // allow-noisy-log: once per start, why versions are not kept
+            log::info!("earlier versions are not kept here: {}", reason.as_str());
+        }
+        return (None, None);
+    }
     if let Err(error) = crate::history::check_kept_paths(history) {
         log::warn!("could not check the kept documents: {error:#}");
     }
@@ -310,7 +320,7 @@ fn spawn_history_worker(
             None
         }
     };
-    (history_tx, worker)
+    (Some(history_tx), worker)
 }
 
 /// What the watcher loop owns between messages.
@@ -327,7 +337,7 @@ struct WatchLoop<'a> {
     /// while the service was not running that a walk or the start's catch-up
     /// recorded in the catalogue.
     history_cursor: Option<String>,
-    history_tx: Sender<crate::history::HistoryEvent>,
+    history_tx: Option<Sender<crate::history::HistoryEvent>>,
     origin_writer: origin::OriginWriter,
     watches: Watches,
     heard: Arc<Heard>,
@@ -401,8 +411,7 @@ impl WatchLoop<'_> {
                 Err(RecvTimeoutError::Timeout) if self.check_due() => {}
                 Err(RecvTimeoutError::Timeout) if backfill => self.idle_backfill_turn(),
                 Err(RecvTimeoutError::Timeout) if history_page => {
-                    self.history_pass_done =
-                        send_history_page(&self.state, &self.history_tx, &mut self.history_cursor);
+                    self.history_pass_done = self.history_page();
                 }
                 Err(RecvTimeoutError::Timeout) => {}
             }
@@ -413,6 +422,17 @@ impl WatchLoop<'_> {
         self.check_sources_at.is_some_and(|at| at <= Instant::now())
     }
 
+    /// One page of the versions pass; true when it is over, which is also the
+    /// answer when no versions are kept.
+    fn history_page(&mut self) -> bool {
+        match &self.history_tx {
+            Some(history_tx) => {
+                send_history_page(&self.state, history_tx, &mut self.history_cursor)
+            }
+            None => true,
+        }
+    }
+
     /// Nothing arrived before the next backfill batch was due: one page of the
     /// versions pass, one content batch, and compaction once a pass is done.
     fn idle_backfill_turn(&mut self) {
@@ -421,8 +441,7 @@ impl WatchLoop<'_> {
         // One page of the catalogue per idle turn, and only while
         // the machine has nothing better to do.
         if !self.history_pass_done {
-            self.history_pass_done =
-                send_history_page(&self.state, &self.history_tx, &mut self.history_cursor);
+            self.history_pass_done = self.history_page();
         }
         self.runtime
             .activity
@@ -679,15 +698,14 @@ impl WatchLoop<'_> {
         renames: Vec<(PathBuf, PathBuf)>,
         saves: std::collections::HashSet<PathBuf>,
     ) {
+        let Some(history_tx) = &self.history_tx else {
+            return;
+        };
         for (from, to) in renames {
-            let _ = self
-                .history_tx
-                .send(crate::history::HistoryEvent::Renamed(from, to));
+            let _ = history_tx.send(crate::history::HistoryEvent::Renamed(from, to));
         }
         for path in saves {
-            let _ = self
-                .history_tx
-                .send(crate::history::HistoryEvent::Changed(path));
+            let _ = history_tx.send(crate::history::HistoryEvent::Changed(path));
         }
     }
 

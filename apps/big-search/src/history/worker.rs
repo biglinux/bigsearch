@@ -13,7 +13,7 @@ use rusqlite::{OptionalExtension, params};
 
 use super::disk::{clone_file, disk_capacity, low_disk_threshold, recovered_disk_target};
 use super::store::{Kept, all_rows, kept_at, now_secs, park};
-use super::{Reason, SharedHistory, Support, Unavailable};
+use super::{Reason, SharedHistory};
 
 /// How long a file is kept in the catalogue after its path disappears.
 const MISSING_GRACE_SECONDS: i64 = 7 * 24 * 60 * 60;
@@ -342,7 +342,7 @@ fn give_space_back(history: &SharedHistory, mut available: u64, cost: u64) -> Re
 /// failure here must never be able to stop the watcher.
 pub fn run_worker(history: &SharedHistory, events: std::sync::mpsc::Receiver<HistoryEvent>) {
     crate::throttle::lower_priority();
-    run_step(|| report_and_tidy(history));
+    run_step(|| tidy_store(history));
     let mut pending = Pending::new();
     let mut next_housekeeping = std::time::Instant::now() + HOUSEKEEPING;
     let mut next_missing_sweep = std::time::Instant::now() + MISSING_SWEEP;
@@ -385,14 +385,8 @@ fn run_step(step: impl FnOnce()) {
     }
 }
 
-/// Say once why versions are not kept here, and remove what a crash left.
-fn report_and_tidy(history: &SharedHistory) {
-    let support = history.lock().support();
-    if let Support::Unavailable(reason) = support
-        && reason != Unavailable::Disabled
-    {
-        log::info!("earlier versions are not kept here: {}", reason.as_str());
-    }
+/// Remove what a crash left in the store.
+fn tidy_store(history: &SharedHistory) {
     let swept = history.lock().sweep_orphans();
     if let Err(error) = swept {
         log::warn!("could not tidy the versions store: {error:#}");

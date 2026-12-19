@@ -751,9 +751,9 @@ D-Bus. `deny.toml` admits crates.io only, and `Cargo.lock` is committed.
   the device number, so it serves only to reach a file's rows under other
   paths. It never keeps a version of a file reached through a folder
   replaced by a link, and checks a reindex again before it reads.
-- Versions are optional (`big-search config set history false`). Origin and
-  browser downloads are optional the same way (`origin`,
-  `origin-browser-history`).
+- Versions are optional (`big-search config set history false` starts no
+  worker and no thread). Origin and browser downloads are optional the same
+  way (`origin`, `origin-browser-history`).
 - Extraction subprocesses get argv arrays, never `sh -c`; a failure or a
   timeout skips the file and is logged, and never stops the daemon.
 - The socket lives in `$XDG_RUNTIME_DIR`, mode `0600`, `AF_UNIX` only, same UID.

@@ -196,7 +196,7 @@ fn stopping_loop<'a>(
         stop_status: None,
         history_pass_done: true,
         history_cursor: None,
-        history_tx,
+        history_tx: Some(history_tx),
         origin_writer: origin::OriginWriter::disabled(),
         watches,
         heard: inotify.heard,
@@ -213,4 +213,21 @@ fn stopping_loop<'a>(
         index,
     };
     (watch_loop, tx, history_rx)
+}
+
+/// Guards: performance: with versions turned off a start spawns no versions
+/// worker and opens no channel to one.
+#[test]
+fn no_versions_means_no_worker() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let base = scratch_dir("bs-history-off");
+    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
+    let history = crate::history::SharedHistory::new(crate::history::History::open(
+        &big_search_config::FileHistory {
+            enabled: false,
+            ..Default::default()
+        },
+    ));
+    let (sender, worker) = spawn_history_worker(&history);
+    assert!(sender.is_none() && worker.is_none());
 }
