@@ -151,12 +151,13 @@ A cold query pays per segment, about 70 to 100 ms each on a 5400 rpm disk, and
 tantivy's merge policy leaves 7 to 12 segments and never merges a large one for
 its deletes (the daemon's largest segments held a third of dead documents). So
 when a content backfill pass finishes, off battery, each index is merged into
-one segment once a tenth of it changed, and otherwise, with three segments or
+one segment once a tenth of it changed, and otherwise, with five segments or
 more, its small segments are joined into one (`watch::compact_when_worth_it`,
-`index::worth_compacting`). On the notebook, over 18,000 simulated edits this
-wrote less than the default policy (334 against 355 MB) and left at most 2
-segments instead of 4: cold queries took 124 to 374 ms instead of 335 to 655
-ms, and 55 to 213 ms right after a full merge. On the notebook's own index a
+`index::worth_compacting`). On the notebook, over 18,000 simulated edits,
+joining at three segments wrote less than the default policy (334 against 355
+MB) and left at most 2 segments instead of 4: cold queries took 124 to 374 ms
+instead of 335 to 655 ms, and 55 to 213 ms right after a full merge. At five,
+up to four segments wait between joins, and each join rewrites less often. On the notebook's own index a
 full merge took 61 MB to 32 MB and cold queries from 743 to 1041 ms down to 42
 to 62 ms.
 
@@ -317,7 +318,11 @@ leaves out; then the first ignore file with an opinion decides: the `.ignore`
 files of the folders above the entry, nearest first, then, inside a work tree
 (a folder holding `.git`, or `.jj` for a Jujutsu repository), its `.gitignore`
 files, its `info/exclude` and the global excludes file, which git anchors at
-the root of the work tree. The effective rules are anchored at
+the root of the work tree. A `src/` and a `pkg/` side by side next to a
+`PKGBUILD` are a makepkg build, extracted sources and staged package, and are
+left out unless the effective rules re-include them (`!src/`). makepkg makes
+`src/` first: the watcher indexes it, and takes it out when `pkg/` appears. The effective
+rules are anchored at
 the source holding each entry, so a source nested in another reads
 `/Archive/` as its own `Archive`. A source itself is always in scope and
 nothing above it is tested: a `.gitignore` above a source speaks only for what
@@ -336,6 +341,12 @@ policy so are operating-system trees. The walk runs at background priority
 `watch.rs` holds one non-recursive inotify watch per visible folder, so the
 hidden and gitignored churn never wakes the daemon.
 
+- Every visible folder is watched. On a home of 133,000 folders, against
+  watching only the 32,768 most recently changed, this costs the daemon about
+  70 MB more, plus about 1 KB of kernel slab per watch that the memory limit
+  cannot reclaim, and a start from the saved list 1.2 s more of CPU (measured).
+  A cap would leave changes in the other folders unseen until something read
+  them again.
 - A new visible folder gets a watch and a scoped rescan, which closes the race
   between its creation and the watch.
 - Events are coalesced over 250 ms (`DEBOUNCE`), then reconciled by existence:
@@ -343,10 +354,11 @@ hidden and gitignored churn never wakes the daemon.
   folder moved away, to the trash included, is one event naming the folder and
   none for what it held, so the tree goes as one `dir` term in the name index
   and one key range in the catalogue, never read into memory; its content
-  documents follow through the orphan prune of the next backfill passes.
+  documents follow through the orphan comparison of the next backfill pass.
 - What the inotify thread hears waits in one batch the watcher takes whole,
-  one entry per path however often it changes, in memory only: what a stop
-  loses, the next start's catch-up or walk finds. Past 16,384 paths
+  one entry per path however often it changes, in memory only: of what a stop
+  loses, the next start's catch-up finds what moved a folder, and a file saved
+  in place waits for `big-search rescan` or its next save. Past 16,384 paths
   (`MAX_PATHS`) they collapse into their folders, each walked whole, so a
   backup or a recursive copy cannot hold its whole tree in memory. Past 256
   folders (`MAX_FOLDERS`), or when the kernel's own queue overflows, the batch
@@ -570,7 +582,9 @@ A start walks when:
   (`settings::is_detachable`): one marked removable or network, or one on or
   holding a FAT, exFAT or network mount or a mount under `/run/media`, `/media`
   or `/mnt/usb`. Folder times there need not move, and FAT inode numbers change
-  between mounts.
+  between mounts. A mount in a folder the walk leaves out, such as a network
+  share some program mounts under `~/.cache`, does not count: the index shows
+  nothing of it.
 
 Otherwise it watches the saved folders, each only as a directory under a kept
 folder or as a root, so a symlink put in place of a folder is never followed.
@@ -592,16 +606,18 @@ The catch-up then compares:
 
 A file rewritten in place changes no folder, an edited `.gitignore` or `.ignore`
 inside a source changes no fingerprint, and joining a group changes no folder:
-all three wait for the walk such a start runs once, a minute after it, at the
-watcher's background priority, or for `big-search rescan`. Like a rescan, that
-walk drops the run record until it ends, so a stop during it makes the next
-start walk.
+all three wait for `big-search rescan`. A start reads only the folders that
+changed, so a login costs what changed and not the size of the home.
 
 Mounts change no folder either. The daemon holds `/proc/self/mountinfo` open and
 wakes only when the kernel flags a change on it: a disk mounted or unmounted
-in or above a source starts a rescan, and a source that comes or goes (a removable
-disk plugged in) changes the roots the daemon started with, so it exits with
-status 75 and the unit starts it again (`RestartForceExitStatus=75`).
+in or above a source starts a rescan, unless it sits in a folder the walk
+leaves out (a hidden one such as `~/.cache`). A burst of mounts queues one
+rescan, not one each: while a rescan waits, further changes ask for none, and
+it does not begin the versions pass a person's rescan does. A source that comes
+or goes (a removable disk plugged in) changes the roots the daemon started
+with, so it exits with status 75 and the unit starts it again
+(`RestartForceExitStatus=75`).
 
 That exit and a stop (SIGTERM from the service manager, or SIGINT) wait for the
 watcher: after the events already queued, it gathers what the kernel reports
@@ -625,11 +641,26 @@ Peak memory does not grow with the catalogue:
   pending state changes are flushed every 2048 rows.
 - The roots of offline removable and network sources are marked seen before
   that comparison, so an unplugged device keeps its catalogue.
-- The content backfill picks each batch with one SQL join of the name and
-  content catalogues, resumed from a cursor
-  (`content::pending_catalog_batch_after`) and bounded by count and by
-  estimated bytes to read, so expensive PDFs and office files cannot take over
-  the memory.
+- The content backfill picks each batch from one of two sources, bounded by
+  count and by estimated bytes to read, so expensive PDFs and office files
+  cannot take over the memory. The first pass after a start, and any pass
+  after a rescan, a rebuild or more than 4096 changes, joins the name and
+  content catalogues in SQL, resumed from a cursor
+  (`content::pending_catalog_batch_after`): its cost is the catalogue's size,
+  about half a second of CPU at a million files, however little changed.
+  Every other pass reads only the paths `State::take_changes` listed after the
+  watcher persisted them (`content::pending_listed_batch`), so a burst of
+  edits costs a lookup per file. Only the files the cooldown or another
+  process left unread, by a joining pass too, are listed for the retry; past
+  4096 of them the retry joins the catalogues instead. A file whose
+  extraction thread panicked is not listed and waits for its next change or
+  joining pass. The list lives in memory: a crash loses it, and the next
+  start's joining pass finds the same files.
+- Content documents of a deleted file go the same way: a listed path the
+  catalogue no longer holds loses its document and content row
+  (`content::prune_gone_paths`); a deleted folder, or too many deletions to
+  list, sets one comparison of every content row with the catalogue at the
+  next pass.
 - `big-search count` without `--under` reads tantivy's document count.
 - PDF page lookup uses the same capped `pdftotext` reader as indexing.
 
@@ -680,9 +711,9 @@ or `0`, `false`, `no` or `off`, in any case; any other value is ignored.
 
 Debug builds and tests also read `BIG_SEARCH_CATALOG_CONTENT_BATCH`,
 `BIG_SEARCH_DAEMON_CONTENT_BATCH`, `BIG_SEARCH_DAEMON_CONTENT_BATCH_MB`,
-`BIG_SEARCH_DAEMON_CONTENT_IDLE_MS` and `BIG_SEARCH_SAVED_START_CHECK_MS`,
-which shrink batches and waits, and `BIG_SEARCH_KEEP_PRIORITY`, which keeps
-the indexer at normal priority; a release build ignores them.
+`BIG_SEARCH_DAEMON_CONTENT_IDLE_MS`, which shrink batches and waits,
+and `BIG_SEARCH_KEEP_PRIORITY`, which keeps the indexer at normal priority; a
+release build ignores them.
 
 ## 10. Dependencies
 
@@ -735,6 +766,14 @@ D-Bus. `deny.toml` admits crates.io only, and `Cargo.lock` is committed.
   the device number, so it serves only to reach a file's rows under other
   paths. It never keeps a version of a file reached through a folder
   replaced by a link, and checks a reindex again before it reads.
+- Versions are optional (`big-search config set history false` starts no
+  worker and no thread). A start from the saved folder list does not walk the
+  catalogue to give every document its first version: that pass runs after a
+  walking start (the first one included), on `big-search rescan`, on resume
+  and after an inotify overflow. A document created while the service was
+  stopped, or present when versions are turned on, gets its first version at
+  the next rescan or its first heard save. Origin and browser downloads are
+  optional the same way (`origin`, `origin-browser-history`).
 - Extraction subprocesses get argv arrays, never `sh -c`; a failure or a
   timeout skips the file and is logged, and never stops the daemon.
 - The socket lives in `$XDG_RUNTIME_DIR`, mode `0600`, `AF_UNIX` only, same UID.

@@ -191,12 +191,11 @@ fn stopping_loop<'a>(
     let inotify = start_inotify(tx.clone(), roots.to_vec()).unwrap();
     let watches = Watches::new(inotify.watcher, &runtime, watch_list, None);
     let watch_loop = WatchLoop {
-        check_sources_at: None,
         content_backfill: ContentBackfill::new(Arc::default()),
         stop_status: None,
         history_pass_done: true,
         history_cursor: None,
-        history_tx,
+        history_tx: Some(history_tx),
         origin_writer: origin::OriginWriter::disabled(),
         watches,
         heard: inotify.heard,
@@ -213,4 +212,151 @@ fn stopping_loop<'a>(
         index,
     };
     (watch_loop, tx, history_rx)
+}
+
+/// A rescan offers every document to the versions worker and has every
+/// file's content checked.
+#[test]
+fn rescan_begins_both_passes() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let base = scratch_dir("bs-history-pass");
+    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
+    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let roots = [base.join("docs")];
+    std::fs::create_dir_all(&roots[0]).unwrap();
+    let (mut watch_loop, _tx, history_rx) = stopping_loop(&base, &roots);
+    watch_loop.content_backfill.full = false;
+    watch_loop
+        .handle(WatchMessage::ControlCommand(WatchControlCommand::Rescan))
+        .unwrap();
+    assert!(!watch_loop.history_pass_done, "a rescan did not begin it");
+    assert!(
+        watch_loop.content_backfill.full,
+        "a rescan read only the listed files"
+    );
+    watch_loop.state.set(&roots[0].join("a.odt"), 1, 2);
+    watch_loop.state.persist().unwrap();
+    assert!(
+        watch_loop.history_page(),
+        "one page holds the whole catalogue"
+    );
+    assert!(
+        matches!(history_rx.try_recv(), Ok(HistoryEvent::Catalogued(documents)) if documents.len() == 1),
+        "the pass did not hand the document over"
+    );
+}
+
+/// Guards: performance: a disk mounted in a source walks the sources once,
+/// frees the mount watch to ask again, and leaves the versions pass alone.
+#[test]
+fn mount_walk_clears_its_request() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let base = scratch_dir("bs-mount-walk");
+    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
+    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let roots = [base.join("docs")];
+    std::fs::create_dir_all(roots[0].join("disk")).unwrap();
+    std::fs::write(roots[0].join("disk/report.txt"), b"x").unwrap();
+    let (mut watch_loop, _tx, _history_rx) = stopping_loop(&base, &roots);
+    let pending = Arc::new(AtomicBool::new(true));
+    // Paused, the request is let go without a walk: resume walks.
+    watch_loop.runtime.paused.store(true, Ordering::Relaxed);
+    watch_loop
+        .handle(WatchMessage::MountsChanged(Arc::clone(&pending)))
+        .unwrap();
+    assert!(
+        !pending.load(Ordering::Relaxed),
+        "a paused watcher kept the request"
+    );
+    assert!(
+        !watch_loop.state.contains(&roots[0].join("disk/report.txt")),
+        "a paused watcher walked"
+    );
+    watch_loop.runtime.paused.store(false, Ordering::Relaxed);
+    pending.store(true, Ordering::Relaxed);
+    watch_loop
+        .handle(WatchMessage::MountsChanged(Arc::clone(&pending)))
+        .unwrap();
+    assert!(
+        !pending.load(Ordering::Relaxed),
+        "the request stayed pending"
+    );
+    assert!(
+        watch_loop.state.contains(&roots[0].join("disk/report.txt")),
+        "the walk did not find the mounted file"
+    );
+    assert!(
+        watch_loop.history_pass_done,
+        "a mount began the versions pass"
+    );
+}
+
+/// Saves lost with an overflowed kernel queue are offered again by the
+/// versions pass the rescan begins.
+#[test]
+fn overflow_begins_versions_pass() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let base = scratch_dir("bs-overflow-pass");
+    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
+    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let roots = [base.join("docs")];
+    std::fs::create_dir_all(&roots[0]).unwrap();
+    let (mut watch_loop, _tx, _history_rx) = stopping_loop(&base, &roots);
+    watch_loop
+        .heard
+        .hear(Err(notify::Error::generic("queue overflow")));
+    let batch = watch_loop.heard.take().unwrap();
+    watch_loop.apply_batch(batch).unwrap();
+    assert!(!watch_loop.history_pass_done);
+}
+
+/// Guards: performance: with versions turned off a start spawns no versions
+/// worker and opens no channel to one.
+#[test]
+fn no_versions_means_no_worker() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let base = scratch_dir("bs-history-off");
+    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
+    let history = crate::history::SharedHistory::new(crate::history::History::open(
+        &big_search_config::FileHistory {
+            enabled: false,
+            ..Default::default()
+        },
+    ));
+    let (sender, worker) = spawn_history_worker(&history);
+    assert!(sender.is_none() && worker.is_none());
+}
+
+/// makepkg extracts `src/` before it makes `pkg/`: the watcher indexes the
+/// sources, and `pkg/` appearing beside the `PKGBUILD` takes them out.
+#[test]
+fn makepkg_pkg_evicts_its_sources() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let base = scratch_dir("bs-makepkg-live");
+    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
+    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let roots = [base.join("docs")];
+    let build = roots[0].join("kernel");
+    let source = build.join("src/linux/main.c");
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    std::fs::write(build.join("PKGBUILD"), "pkgname=linux\n").unwrap();
+    std::fs::write(&source, "int main;").unwrap();
+    let (mut watch_loop, _tx, _history_rx) = stopping_loop(&base, &roots);
+    watch_loop.heard.hear(Ok(created(build.clone())));
+    let batch = watch_loop.heard.take().unwrap();
+    watch_loop.apply_batch(batch).unwrap();
+    assert!(
+        watch_loop.state.contains(&source),
+        "the sources were not indexed"
+    );
+
+    std::fs::create_dir(build.join("pkg")).unwrap();
+    watch_loop.heard.hear(Ok(created(build.join("pkg"))));
+    let batch = watch_loop.heard.take().unwrap();
+    watch_loop.apply_batch(batch).unwrap();
+    assert!(
+        !watch_loop.state.contains(&source),
+        "the sources stayed after pkg/ made the pair a build"
+    );
+    assert!(!watch_loop.state.contains(&build.join("src")));
 }

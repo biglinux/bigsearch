@@ -557,3 +557,71 @@ fn newest_page_uses_mtime_index() {
         "{steps:?}"
     );
 }
+
+#[test]
+fn persisted_changes_are_listed() {
+    let dir = crate::test_env::scratch_dir("bs-state-changes");
+    let file = dir.join("state.sqlite");
+    let mut state = State::open(&file, NAME_NAMESPACE).unwrap();
+    state.set(Path::new("/x/new.txt"), 1, 1);
+    state.set(Path::new("/x/old.txt"), 1, 1);
+    state.persist().unwrap();
+    state.take_changes();
+
+    state.set(Path::new("/x/edited.txt"), 2, 2);
+    state.remove(Path::new("/x/old.txt"));
+    state.persist().unwrap();
+    let changes = state.take_changes();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(changes.set, [PathBuf::from("/x/edited.txt")]);
+    assert_eq!(changes.gone, [PathBuf::from("/x/old.txt")]);
+    assert!(!changes.overflow && !changes.tree_removed);
+}
+
+#[test]
+fn many_changes_overflow_the_list() {
+    let dir = crate::test_env::scratch_dir("bs-state-overflow");
+    let file = dir.join("state.sqlite");
+    let mut state = State::open(&file, NAME_NAMESPACE).unwrap();
+    for n in 0..5000 {
+        state.set(Path::new(&format!("/x/{n}.txt")), 1, 1);
+    }
+    state.persist().unwrap();
+    let changes = state.take_changes();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(changes.overflow);
+    assert!(changes.set.is_empty());
+}
+
+#[test]
+fn removed_folder_is_flagged() {
+    let dir = crate::test_env::scratch_dir("bs-state-tree");
+    let file = dir.join("state.sqlite");
+    let mut state = State::open(&file, NAME_NAMESPACE).unwrap();
+    state.set(Path::new("/x/dir/a.txt"), 1, 1);
+    state.persist().unwrap();
+    state.take_changes();
+
+    state.remove_tree(Path::new("/x/dir"));
+    state.persist().unwrap();
+    let changes = state.take_changes();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(changes.tree_removed);
+    assert!(!changes.overflow);
+}
+
+#[test]
+fn only_the_name_namespace_lists_changes() {
+    let dir = crate::test_env::scratch_dir("bs-state-content-changes");
+    let file = dir.join("state.sqlite");
+    let mut state = State::open(&file, CONTENT_NAMESPACE).unwrap();
+    state.set(Path::new("/x/a.txt"), 1, 1);
+    state.persist().unwrap();
+    let changes = state.take_changes();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(changes.set.is_empty());
+}
