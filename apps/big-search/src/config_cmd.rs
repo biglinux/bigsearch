@@ -49,7 +49,7 @@ pub(super) fn cmd_config(tokens: &[String]) -> Result<()> {
 pub(super) fn print_config_help() {
     let title = bold("big-search config");
     println!(
-        "{title}\n\n{}\n  config show\n  config path\n  config set names-only|content|metadata|follow-symlinks true|false\n  config set content-index-mode auto|basic|freqs   (also content-mode)\n  config set extract-max-mb N   (0 = automatic)\n  config set text-max-mb|pdf-max-mb N   (0 = no limit)\n  config set office-max-mb N   (0 = automatic; also content-max-mb)\n  config set pdf-timeout-secs N\n  config set content-cooldown-secs N   (also cooldown-secs)\n  config set symlink-policy personal-local|local-exact\n  config preset names-only|low-memory|balanced|complete\n\n{}\n  names-only     smallest index: names and paths only\n  low-memory     content on, Basic postings, conservative caps\n  balanced       automatic: Basic when the service may use below 6 GiB, Freqs above\n  complete       Freqs and a larger extraction cap\n",
+        "{title}\n\n{}\n  config show\n  config path\n  config set names-only|content|metadata|follow-symlinks true|false\n  config set content-index-mode auto|basic|freqs   (also content-mode)\n  config set extract-max-mb N   (0 = automatic)\n  config set text-max-mb|pdf-max-mb N   (0 = no limit)\n  config set office-max-mb N   (0 = automatic; also content-max-mb)\n  config set pdf-timeout-secs N\n  config set content-cooldown-secs N   (also cooldown-secs)\n  config set symlink-policy personal-local|local-exact\n  config set history|origin|origin-browser-history true|false   (earlier versions, where files came from, the browsers' download lists)\n  config preset names-only|low-memory|balanced|complete\n\n{}\n  names-only     smallest index: names and paths only\n  low-memory     content on, Basic postings, conservative caps\n  balanced       automatic: Basic when the service may use below 6 GiB, Freqs above\n  complete       Freqs and a larger extraction cap\n",
         cyan("Usage:"),
         cyan("Profiles:"),
     );
@@ -201,6 +201,11 @@ pub(super) fn set_config_key(key: &str, value: &str) -> Result<()> {
         "content-cooldown-secs" | "cooldown-secs" => {
             set_default_config_value("content_cooldown_secs", parse_integer_value(value)?)
         }
+        "history" => set_table_flag(big_search_config::set_history, "enabled", value),
+        "origin" => set_table_flag(big_search_config::set_origin, "enabled", value),
+        "origin-browser-history" => {
+            set_table_flag(big_search_config::set_origin, "browser_history", value)
+        }
         "symlink-policy" => match value {
             "personal-local" | "local-exact" => {
                 set_default_config_value("symlink_policy", big_search_config::string_literal(value))
@@ -228,6 +233,18 @@ pub(super) fn parse_integer_value(value: &str) -> Result<String> {
         anyhow::bail!("value must be >= 0");
     }
     Ok(parsed.to_string())
+}
+
+/// Write a yes/no key into the `[history]` or `[origin]` table of the file.
+fn set_table_flag(
+    write: fn(&[(&str, &str)]) -> std::io::Result<()>,
+    key: &str,
+    value: &str,
+) -> Result<()> {
+    let literal = parse_bool_value(value)?;
+    settings::seed_config_template();
+    write(&[(key, literal.as_str())])
+        .with_context(|| format!("write {}", config::config_file().display()))
 }
 
 pub(super) fn set_default_config_value(key: &str, literal: String) -> Result<()> {

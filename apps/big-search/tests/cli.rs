@@ -131,6 +131,46 @@ fn config_change_names_the_restart() {
     }
 }
 
+/// The optional features are switched by command, each in its own table of
+/// the file, and a value that is not a yes or no is refused.
+#[test]
+fn optional_features_switch_by_command() {
+    let base = scratch::scratch_dir("bs-cli-optional");
+    let home = base.join("home");
+    let xdg_storage_home = base.join("data");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&xdg_storage_home).unwrap();
+    for (key, flag) in [
+        ("history", "false"),
+        ("origin", "false"),
+        ("origin-browser-history", "true"),
+    ] {
+        run(&home, &xdg_storage_home, &["config", "set", key, flag]);
+    }
+    let path = run(&home, &xdg_storage_home, &["config", "path"]);
+    let text = fs::read_to_string(path.lines().last().unwrap().trim()).unwrap();
+    // The lines of one table: from its header to the next header.
+    let table = |name: &str| -> String {
+        text.lines()
+            .skip_while(|line| line.trim() != name)
+            .skip(1)
+            .take_while(|line| !line.trim_start().starts_with('['))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert!(table("[history]").contains("enabled = false"));
+    let origin = table("[origin]");
+    assert!(origin.contains("enabled = false") && origin.contains("browser_history = true"));
+    let refused = big_search(
+        &home,
+        &xdg_storage_home,
+        &["config", "set", "history", "maybe"],
+    )
+    .status()
+    .unwrap();
+    assert_eq!(refused.code(), Some(1));
+}
+
 /// `config show` reports the posting detail the content index holds, which
 /// `auto` keeps, not what this shell's memory would choose for a new one.
 #[test]
