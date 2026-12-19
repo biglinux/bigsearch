@@ -151,12 +151,13 @@ A cold query pays per segment, about 70 to 100 ms each on a 5400 rpm disk, and
 tantivy's merge policy leaves 7 to 12 segments and never merges a large one for
 its deletes (the daemon's largest segments held a third of dead documents). So
 when a content backfill pass finishes, off battery, each index is merged into
-one segment once a tenth of it changed, and otherwise, with three segments or
+one segment once a tenth of it changed, and otherwise, with five segments or
 more, its small segments are joined into one (`watch::compact_when_worth_it`,
-`index::worth_compacting`). On the notebook, over 18,000 simulated edits this
-wrote less than the default policy (334 against 355 MB) and left at most 2
-segments instead of 4: cold queries took 124 to 374 ms instead of 335 to 655
-ms, and 55 to 213 ms right after a full merge. On the notebook's own index a
+`index::worth_compacting`). On the notebook, over 18,000 simulated edits,
+joining at three segments wrote less than the default policy (334 against 355
+MB) and left at most 2 segments instead of 4: cold queries took 124 to 374 ms
+instead of 335 to 655 ms, and 55 to 213 ms right after a full merge. At five,
+up to four segments wait between joins, and each join rewrites less often. On the notebook's own index a
 full merge took 61 MB to 32 MB and cold queries from 743 to 1041 ms down to 42
 to 62 ms.
 

@@ -337,6 +337,10 @@ fn end_pass(
     Ok(false)
 }
 
+/// Segments at which the small ones are joined. A join rewrites them, and until
+/// then a search reads a few more segments.
+const JOIN_SEGMENTS: usize = 5;
+
 /// Merge every segment of `index` into one when enough has changed (see
 /// [`crate::index::worth_compacting`]); short of that, merge the small segments
 /// that piled up beside the largest into one. Each segment costs a cold query
@@ -359,7 +363,7 @@ pub(super) fn compact_when_worth_it(index: &Index, writer: &mut IndexWriter, lab
     let ids: Vec<_> = if crate::index::worth_compacting(&segments) {
         log::info!("compacting the {label} index: {} segments", metas.len());
         metas.iter().map(|meta| meta.id()).collect()
-    } else if metas.len() >= 3 {
+    } else if metas.len() >= JOIN_SEGMENTS {
         let largest = metas
             .iter()
             .max_by_key(|meta| meta.max_doc())
@@ -525,29 +529,46 @@ mod tests {
         writer.wait_merging_threads().unwrap();
         assert_eq!(index.searchable_segment_ids().unwrap(), before);
 
-        // Below a tenth changed, the small segments beside the largest are joined.
+        // A large segment beside small ones. Fewer than JOIN_SEGMENTS of them
+        // are not worth a rewrite; the one that makes JOIN_SEGMENTS joins the
+        // small ones beside the largest, while under a tenth has changed.
         let mut writer = crate::index::background_writer(&index).unwrap();
-        for n in 4..24 {
+        for n in 1000..1200 {
             let path = std::path::PathBuf::from(format!("/docs/{n}.md"));
             crate::scan::add_name_only(&writer, &f, &path, None).unwrap();
         }
         writer.commit().unwrap();
-        writer.wait_merging_threads().unwrap();
-        let mut writer = crate::index::background_writer(&index).unwrap();
-        compact_when_worth_it(&index, &mut writer, "test");
-        writer.wait_merging_threads().unwrap();
-        let mut writer = crate::index::background_writer(&index).unwrap();
-        for n in 24..26 {
-            let path = std::path::PathBuf::from(format!("/docs/{n}.md"));
+        let mut next = 2000;
+        while index.searchable_segment_ids().unwrap().len() < JOIN_SEGMENTS - 1 {
+            let path = std::path::PathBuf::from(format!("/docs/{next}.md"));
             crate::scan::add_name_only(&writer, &f, &path, None).unwrap();
             writer.commit().unwrap();
+            next += 1;
         }
-        assert_eq!(index.searchable_segment_ids().unwrap().len(), 3);
+        let waiting = index.searchable_segment_ids().unwrap().len();
         compact_when_worth_it(&index, &mut writer, "test");
         writer.wait_merging_threads().unwrap();
-        let metas = index.searchable_segment_metas().unwrap();
-        let mut sizes: Vec<u32> = metas.iter().map(|meta| meta.max_doc()).collect();
-        sizes.sort_unstable();
-        assert_eq!(sizes, vec![2, 24]);
+        assert_eq!(index.searchable_segment_ids().unwrap().len(), waiting);
+        let mut writer = crate::index::background_writer(&index).unwrap();
+        let path = std::path::PathBuf::from(format!("/docs/{next}.md"));
+        crate::scan::add_name_only(&writer, &f, &path, None).unwrap();
+        writer.commit().unwrap();
+        assert_eq!(index.searchable_segment_ids().unwrap().len(), JOIN_SEGMENTS);
+        let sizes = |index: &Index| -> Vec<u32> {
+            let mut sizes: Vec<u32> = index
+                .searchable_segment_metas()
+                .unwrap()
+                .iter()
+                .map(|meta| meta.max_doc())
+                .collect();
+            sizes.sort_unstable();
+            sizes
+        };
+        let before = sizes(&index);
+        compact_when_worth_it(&index, &mut writer, "test");
+        writer.wait_merging_threads().unwrap();
+        // The largest is left as it was; the small ones become one.
+        let small: u32 = before[..before.len() - 1].iter().sum();
+        assert_eq!(sizes(&index), vec![small, before[before.len() - 1]]);
     }
 }
