@@ -346,8 +346,9 @@ hidden and gitignored churn never wakes the daemon.
   and one key range in the catalogue, never read into memory; its content
   documents follow through the orphan comparison of the next backfill pass.
 - What the inotify thread hears waits in one batch the watcher takes whole,
-  one entry per path however often it changes, in memory only: what a stop
-  loses, the next start's catch-up or walk finds. Past 16,384 paths
+  one entry per path however often it changes, in memory only: of what a stop
+  loses, the next start's catch-up finds what moved a folder, and a file saved
+  in place waits for `big-search rescan` or its next save. Past 16,384 paths
   (`MAX_PATHS`) they collapse into their folders, each walked whole, so a
   backup or a recursive copy cannot hold its whole tree in memory. Past 256
   folders (`MAX_FOLDERS`), or when the kernel's own queue overflows, the batch
@@ -593,10 +594,8 @@ The catch-up then compares:
 
 A file rewritten in place changes no folder, an edited `.gitignore` or `.ignore`
 inside a source changes no fingerprint, and joining a group changes no folder:
-all three wait for the walk such a start runs once, a minute after it, at the
-watcher's background priority, or for `big-search rescan`. Like a rescan, that
-walk drops the run record until it ends, so a stop during it makes the next
-start walk.
+all three wait for `big-search rescan`. A start reads only the folders that
+changed, so a login costs what changed and not the size of the home.
 
 Mounts change no folder either. The daemon holds `/proc/self/mountinfo` open and
 wakes only when the kernel flags a change on it: a disk mounted or unmounted
@@ -696,9 +695,9 @@ or `0`, `false`, `no` or `off`, in any case; any other value is ignored.
 
 Debug builds and tests also read `BIG_SEARCH_CATALOG_CONTENT_BATCH`,
 `BIG_SEARCH_DAEMON_CONTENT_BATCH`, `BIG_SEARCH_DAEMON_CONTENT_BATCH_MB`,
-`BIG_SEARCH_DAEMON_CONTENT_IDLE_MS` and `BIG_SEARCH_SAVED_START_CHECK_MS`,
-which shrink batches and waits, and `BIG_SEARCH_KEEP_PRIORITY`, which keeps
-the indexer at normal priority; a release build ignores them.
+`BIG_SEARCH_DAEMON_CONTENT_IDLE_MS`, which shrink batches and waits,
+and `BIG_SEARCH_KEEP_PRIORITY`, which keeps the indexer at normal priority; a
+release build ignores them.
 
 ## 10. Dependencies
 
@@ -752,8 +751,13 @@ D-Bus. `deny.toml` admits crates.io only, and `Cargo.lock` is committed.
   paths. It never keeps a version of a file reached through a folder
   replaced by a link, and checks a reindex again before it reads.
 - Versions are optional (`big-search config set history false` starts no
-  worker and no thread). Origin and browser downloads are optional the same
-  way (`origin`, `origin-browser-history`).
+  worker and no thread). A start from the saved folder list does not walk the
+  catalogue to give every document its first version: that pass runs after a
+  walking start (the first one included), on `big-search rescan`, on resume
+  and after an inotify overflow. A document created while the service was
+  stopped, or present when versions are turned on, gets its first version at
+  the next rescan or its first heard save. Origin and browser downloads are
+  optional the same way (`origin`, `origin-browser-history`).
 - Extraction subprocesses get argv arrays, never `sh -c`; a failure or a
   timeout skips the file and is logged, and never stops the daemon.
 - The socket lives in `$XDG_RUNTIME_DIR`, mode `0600`, `AF_UNIX` only, same UID.

@@ -191,7 +191,6 @@ fn stopping_loop<'a>(
     let inotify = start_inotify(tx.clone(), roots.to_vec()).unwrap();
     let watches = Watches::new(inotify.watcher, &runtime, watch_list, None);
     let watch_loop = WatchLoop {
-        check_sources_at: None,
         content_backfill: ContentBackfill::new(Arc::default()),
         stop_status: None,
         history_pass_done: true,
@@ -213,6 +212,57 @@ fn stopping_loop<'a>(
         index,
     };
     (watch_loop, tx, history_rx)
+}
+
+/// A rescan offers every document to the versions worker and has every
+/// file's content checked.
+#[test]
+fn rescan_begins_both_passes() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let base = scratch_dir("bs-history-pass");
+    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
+    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let roots = [base.join("docs")];
+    std::fs::create_dir_all(&roots[0]).unwrap();
+    let (mut watch_loop, _tx, history_rx) = stopping_loop(&base, &roots);
+    watch_loop.content_backfill.full = false;
+    watch_loop
+        .handle(WatchMessage::ControlCommand(WatchControlCommand::Rescan))
+        .unwrap();
+    assert!(!watch_loop.history_pass_done, "a rescan did not begin it");
+    assert!(
+        watch_loop.content_backfill.full,
+        "a rescan read only the listed files"
+    );
+    watch_loop.state.set(&roots[0].join("a.odt"), 1, 2);
+    watch_loop.state.persist().unwrap();
+    assert!(
+        watch_loop.history_page(),
+        "one page holds the whole catalogue"
+    );
+    assert!(
+        matches!(history_rx.try_recv(), Ok(HistoryEvent::Catalogued(documents)) if documents.len() == 1),
+        "the pass did not hand the document over"
+    );
+}
+
+/// Saves lost with an overflowed kernel queue are offered again by the
+/// versions pass the rescan begins.
+#[test]
+fn overflow_begins_versions_pass() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let base = scratch_dir("bs-overflow-pass");
+    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
+    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let roots = [base.join("docs")];
+    std::fs::create_dir_all(&roots[0]).unwrap();
+    let (mut watch_loop, _tx, _history_rx) = stopping_loop(&base, &roots);
+    watch_loop
+        .heard
+        .hear(Err(notify::Error::generic("queue overflow")));
+    let batch = watch_loop.heard.take().unwrap();
+    watch_loop.apply_batch(batch).unwrap();
+    assert!(!watch_loop.history_pass_done);
 }
 
 /// Guards: performance: with versions turned off a start spawns no versions

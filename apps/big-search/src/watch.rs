@@ -42,16 +42,6 @@ pub const ACTIVITY_IDLE: u8 = 0;
 pub const ACTIVITY_INDEXING: u8 = 1;
 pub const ACTIVITY_BACKFILLING: u8 = 2;
 
-/// How long after a start from the saved folder list the sources are walked
-/// once, for what changed while the daemon was stopped and moved no folder: a
-/// file rewritten in place, an edited `.gitignore`. The walk waits out the
-/// busiest minute of a session's start.
-fn saved_start_check_delay() -> Duration {
-    crate::settings::test_seam("BIG_SEARCH_SAVED_START_CHECK_MS")
-        .and_then(|value| value.parse::<u64>().ok())
-        .map_or(Duration::from_secs(60), Duration::from_millis)
-}
-
 pub fn activity_label(paused: bool, activity: u8) -> &'static str {
     if paused {
         "paused"
@@ -177,8 +167,6 @@ pub fn run(
     // uses, so the two cannot disagree about what belongs in the index.
     let path_scope = scan::Scope::compile();
 
-    let check_sources_at = matches!(scope.dirs, StartDirs::Saved(..))
-        .then(|| Instant::now() + saved_start_check_delay());
     let (history_tx, history_worker) = spawn_history_worker(&history);
     let mut watches = Watches::new(
         inotify.watcher,
@@ -186,6 +174,9 @@ pub fn run(
         scope.watch_list,
         scope.fingerprint,
     );
+    // A walking start found what changed without hearing it: a first index,
+    // or a run that was not recorded. The versions pass covers its saves.
+    let walked = matches!(scope.dirs, StartDirs::Walked(..));
     let catch_up = watch_initial_dirs(&mut watches, scope.roots, scope.dirs, scope.started);
     catch_up_at_start(
         &mut writer,
@@ -206,10 +197,9 @@ pub fn run(
     runtime.activity.store(ACTIVITY_IDLE, Ordering::Relaxed);
 
     let status = WatchLoop {
-        check_sources_at,
         content_backfill,
         stop_status: None,
-        history_pass_done: false,
+        history_pass_done: !walked,
         history_cursor: None,
         history_tx,
         origin_writer,
@@ -287,8 +277,9 @@ fn open_origin_writer() -> origin::OriginWriter {
 /// cache this service can rebuild.
 ///
 /// Called before any watch: what changed while the service was stopped is
-/// settled here before a change is heard, and the start's walk catches the
-/// rest. The worker returns once the sender is dropped and the queue drained.
+/// settled here before a change is heard, and the versions pass of a walking
+/// start or a rescan offers the rest. The worker returns once the sender is
+/// dropped and the queue drained.
 fn spawn_history_worker(
     history: &crate::history::SharedHistory,
 ) -> (
@@ -325,17 +316,14 @@ fn spawn_history_worker(
 
 /// What the watcher loop owns between messages.
 struct WatchLoop<'a> {
-    /// When a start from the saved list walks the sources once
-    /// ([`saved_start_check_delay`]).
-    check_sources_at: Option<Instant>,
     content_backfill: ContentBackfill,
     /// The exit status of the [`WatchMessage::Stop`] taken, which ends the loop.
     stop_status: Option<i32>,
     history_pass_done: bool,
     /// Where the pass over the catalogue has got to. It covers what no event
-    /// could: the bursts that overflowed the kernel's queue, and saves made
-    /// while the service was not running that a walk or the start's catch-up
-    /// recorded in the catalogue.
+    /// could: the bursts that overflowed the kernel's queue, the saves a pause
+    /// dropped, and those made while the service was not running, which a
+    /// walking start or a rescan offers.
     history_cursor: Option<String>,
     history_tx: Option<Sender<crate::history::HistoryEvent>>,
     origin_writer: origin::OriginWriter,
@@ -366,18 +354,9 @@ impl WatchLoop<'_> {
     }
 
     /// Wait for the next message, doing idle work (a content backfill batch,
-    /// a page of the versions pass) each time the wait runs out, and the walk
-    /// a start from the saved list owes once its time comes.
+    /// a page of the versions pass) each time the wait runs out.
     fn next_message(&mut self) -> Result<WatchMessage> {
         loop {
-            if self.check_due() {
-                self.check_sources_at = None;
-                // A paused watcher drops events; `resume` walks.
-                if !self.runtime.paused.load(Ordering::Relaxed) {
-                    log::info!("checking the sources for changes made while stopped");
-                    self.walk_sources()?;
-                }
-            }
             let backfill = self
                 .content_backfill
                 .should_run_when_idle(&self.runtime.paused);
@@ -395,10 +374,7 @@ impl WatchLoop<'_> {
             } else {
                 None
             };
-            let check_wait = self
-                .check_sources_at
-                .map(|at| at.saturating_duration_since(Instant::now()));
-            let received = match idle_wait.into_iter().chain(check_wait).min() {
+            let received = match idle_wait {
                 Some(wait) => self.rx.recv_timeout(wait),
                 None => self.rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
@@ -407,8 +383,6 @@ impl WatchLoop<'_> {
                 Err(RecvTimeoutError::Disconnected) => {
                     anyhow::bail!("every sender of the watcher's messages is gone")
                 }
-                // The wait ran out for the walk, not for idle work.
-                Err(RecvTimeoutError::Timeout) if self.check_due() => {}
                 Err(RecvTimeoutError::Timeout) if backfill => self.idle_backfill_turn(),
                 Err(RecvTimeoutError::Timeout) if history_page => {
                     self.history_pass_done = self.history_page();
@@ -418,8 +392,11 @@ impl WatchLoop<'_> {
         }
     }
 
-    fn check_due(&self) -> bool {
-        self.check_sources_at.is_some_and(|at| at <= Instant::now())
+    /// Offer every document of the catalogue to the versions worker again, one
+    /// page per idle turn.
+    fn begin_versions_pass(&mut self) {
+        self.history_pass_done = false;
+        self.history_cursor = None;
     }
 
     /// One page of the versions pass; true when it is over, which is also the
@@ -491,6 +468,8 @@ impl WatchLoop<'_> {
                     return Ok(());
                 }
                 log::info!("indexing resumed: reconciling the sources with the catalogue");
+                // A pause dropped the saves it heard.
+                self.begin_versions_pass();
                 return self.walk_sources();
             }
             WatchMessage::ControlCommand(WatchControlCommand::Rescan) => {
@@ -502,8 +481,9 @@ impl WatchLoop<'_> {
                     return Ok(());
                 }
                 log::info!("rescan requested: reconciling the sources with the catalogue");
-                // The recovery a person asks for: every file's content is
-                // checked.
+                // The recovery a person asks for: every document is offered to
+                // the versions worker, and every file's content is checked.
+                self.begin_versions_pass();
                 self.walk_sources()?;
                 self.content_backfill.request_full();
                 return Ok(());
@@ -686,6 +666,8 @@ impl WatchLoop<'_> {
                     log::info!("changes in over {MAX_FOLDERS} folders at once: full rescan");
                 }
             }
+            // The saves in what was given up went unheard.
+            self.begin_versions_pass();
             Some(self.rescan_sources(&mut outcome)?)
         } else {
             None
@@ -728,12 +710,6 @@ impl WatchLoop<'_> {
     fn rescan_sources(&mut self, outcome: &mut scan::ReconcileOutcome) -> Result<SystemTime> {
         let started = SystemTime::now();
         self.watches.walk_begins()?;
-        // This walk is the one a start from the saved list owes.
-        self.check_sources_at = None;
-        // The versions worker cannot trust what it heard either, so its pass
-        // over the catalogue starts again from the top.
-        self.history_pass_done = false;
-        self.history_cursor = None;
         let roots = self.roots;
         let walked = self
             .watches
@@ -895,9 +871,9 @@ fn rebuild(
 /// Offer the versions worker one page of the catalogue.
 ///
 /// Returns whether the pass is finished. This is what covers the saves the
-/// watcher could not hear: the kernel's queue overflowed, or the service was
-/// not running and a walk or the start's catch-up recorded the change in the
-/// catalogue. The worker compares each catalogue entry against the newest
+/// watcher could not hear: the kernel's queue overflowed, a pause dropped
+/// them, or the service was not running and a walking start or a rescan asked
+/// for the pass. The worker compares each catalogue entry against the newest
 /// version, so a document that has not changed costs one lookup.
 fn send_history_page(
     state: &State,

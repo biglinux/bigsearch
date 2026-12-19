@@ -431,10 +431,11 @@ fn queue_event(history: &SharedHistory, pending: &mut Pending, event: HistoryEve
             note_change(history, &to);
             pending.note(to, QUIET_PERIOD);
         }
-        // The pass that covers what no event could: the queue overflowed, or
-        // somebody saved while the service was not running and a walk or the
-        // start's catch-up recorded it. A document whose newest version
-        // matches its catalogue entry is skipped without touching the disk.
+        // The pass that covers what no event could: the queue overflowed, a
+        // pause dropped the saves, or somebody saved while the service was not
+        // running and a walking start or a rescan found it. A document whose
+        // newest version matches its catalogue entry is skipped without
+        // touching the disk.
         HistoryEvent::Catalogued(entries) => {
             let unkept = history.lock().unkept(entries);
             for path in unkept {
