@@ -602,9 +602,11 @@ changed, so a login costs what changed and not the size of the home.
 Mounts change no folder either. The daemon holds `/proc/self/mountinfo` open and
 wakes only when the kernel flags a change on it: a disk mounted or unmounted
 in or above a source starts a rescan, unless it sits in a folder the walk
-leaves out (a hidden one such as `~/.cache`). A source that comes or goes (a
-removable disk plugged in) changes the roots the daemon started with, so it
-exits with status 75 and the unit starts it again
+leaves out (a hidden one such as `~/.cache`). A burst of mounts queues one
+rescan, not one each: while a rescan waits, further changes ask for none, and
+it does not begin the versions pass a person's rescan does. A source that comes
+or goes (a removable disk plugged in) changes the roots the daemon started
+with, so it exits with status 75 and the unit starts it again
 (`RestartForceExitStatus=75`).
 
 That exit and a stop (SIGTERM from the service manager, or SIGINT) wait for the

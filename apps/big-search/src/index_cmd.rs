@@ -2,6 +2,8 @@
 //! writers and the daemon lock.
 
 use super::*;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 pub(super) fn cmd_reindex(roots: &[String]) -> Result<()> {
     // The daemon's lock: a running daemon holds the index writers and the state
@@ -372,9 +374,11 @@ fn stop(commands: &std::sync::mpsc::Sender<watch::WatchMessage>, status: i32) ->
 }
 
 /// Follow the mount table. A disk mounted or unmounted inside a source asks the
-/// watcher for a rescan, since inotify reports neither. A source that comes or
-/// goes (a removable disk plugged in) changes the roots the daemon started
-/// with, so it exits for systemd to start it again with the new set.
+/// watcher for a rescan, since inotify reports neither; while one waits in the
+/// queue, a further change asks for none, as that walk covers it. A source
+/// that comes or goes (a removable disk plugged in) changes the roots the
+/// daemon started with, so it exits for systemd to start it again with the
+/// new set.
 fn spawn_mount_watch(
     commands: std::sync::mpsc::Sender<watch::WatchMessage>,
     started: Vec<PathBuf>,
@@ -390,6 +394,7 @@ fn spawn_mount_watch(
     let spawned = std::thread::Builder::new()
         .name("mounts".into())
         .spawn(move || {
+            let pending = Arc::new(AtomicBool::new(false));
             let mut now = before.clone();
             // Checked before the first wait too: a source that came after the
             // sources were read raises no later event.
@@ -403,13 +408,10 @@ fn spawn_mount_watch(
                 // The rules are compiled at a change inside a source: the
                 // watcher writes them at its start, after this thread began.
                 let scope = std::cell::LazyCell::new(scan::Scope::compile);
-                if mounts::source_mounts_changed(&before, &now, &started, scope) {
-                    log::info!("a disk was mounted or unmounted in or above a source; rescanning");
-                    let rescan =
-                        watch::WatchMessage::ControlCommand(watch::WatchControlCommand::Rescan);
-                    if commands.send(rescan).is_err() {
-                        return;
-                    }
+                if mounts::source_mounts_changed(&before, &now, &started, scope)
+                    && !queue_mount_walk(&commands, &pending)
+                {
+                    return;
                 }
                 before = now;
                 now = match table.wait().and_then(|()| table.points()) {
@@ -424,6 +426,23 @@ fn spawn_mount_watch(
     if let Err(e) = spawned {
         log::warn!("mounts are not followed: {e}");
     }
+}
+
+/// Ask the watcher for one walk after a mount change. While an earlier request
+/// waits, `pending` is set and nothing is sent: that walk covers this change.
+/// False when the watcher is gone.
+fn queue_mount_walk(
+    commands: &std::sync::mpsc::Sender<watch::WatchMessage>,
+    pending: &Arc<AtomicBool>,
+) -> bool {
+    if pending.swap(true, Ordering::Relaxed) {
+        return true;
+    }
+    // allow-noisy-log: one line per queued walk, at most one waiting at a time
+    log::info!("a disk was mounted or unmounted in or above a source; rescanning");
+    commands
+        .send(watch::WatchMessage::MountsChanged(Arc::clone(pending)))
+        .is_ok()
 }
 
 /// Start the watcher thread: the startup sync, then incremental indexing for
@@ -865,4 +884,35 @@ fn recover_inflated_index(index: &mut tantivy::Index) -> Result<()> {
     cached_state.clear();
     cached_state.persist()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::queue_mount_walk;
+    use big_search::watch::WatchMessage;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Guards: performance: a burst of mount changes queues one walk, and the
+    /// watcher taking it lets the next change queue another.
+    #[test]
+    fn mount_burst_queues_one_walk() {
+        let (commands, received) = std::sync::mpsc::channel();
+        let pending = Arc::new(AtomicBool::new(false));
+        for _ in 0..3 {
+            assert!(queue_mount_walk(&commands, &pending));
+        }
+        let queued: Vec<_> = received.try_iter().collect();
+        assert_eq!(queued.len(), 1, "a burst queued more than one walk");
+        let Some(WatchMessage::MountsChanged(taken)) = queued.into_iter().next() else {
+            panic!("the queued message is not a mount walk");
+        };
+        taken.store(false, Ordering::Relaxed);
+        assert!(queue_mount_walk(&commands, &pending));
+        assert_eq!(
+            received.try_iter().count(),
+            1,
+            "a later change queued no walk"
+        );
+    }
 }

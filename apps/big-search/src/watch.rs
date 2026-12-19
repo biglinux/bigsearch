@@ -127,6 +127,10 @@ pub enum WatchMessage {
     /// what it heard.
     Heard,
     ControlCommand(WatchControlCommand),
+    /// A disk was mounted or unmounted inside a source or above one: walk the
+    /// sources. The sender sets the flag when it sends and sends nothing more
+    /// while it is set; the walk clears it as it begins.
+    MountsChanged(Arc<AtomicBool>),
     /// End [`run`], which returns this exit status, once the events heard
     /// before the stop are applied and the versions worker has noted them.
     Stop(i32),
@@ -487,6 +491,14 @@ impl WatchLoop<'_> {
                 self.walk_sources()?;
                 self.content_backfill.request_full();
                 return Ok(());
+            }
+            WatchMessage::MountsChanged(pending) => {
+                pending.store(false, Ordering::Relaxed);
+                // Resume walks the sources, mounts included.
+                if self.runtime.paused.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                return self.walk_sources();
             }
             WatchMessage::ControlCommand(command) => return self.apply_control(command),
             WatchMessage::Stop(status) => {

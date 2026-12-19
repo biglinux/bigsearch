@@ -246,6 +246,51 @@ fn rescan_begins_both_passes() {
     );
 }
 
+/// Guards: performance: a disk mounted in a source walks the sources once,
+/// frees the mount watch to ask again, and leaves the versions pass alone.
+#[test]
+fn mount_walk_clears_its_request() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let base = scratch_dir("bs-mount-walk");
+    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
+    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let roots = [base.join("docs")];
+    std::fs::create_dir_all(roots[0].join("disk")).unwrap();
+    std::fs::write(roots[0].join("disk/report.txt"), b"x").unwrap();
+    let (mut watch_loop, _tx, _history_rx) = stopping_loop(&base, &roots);
+    let pending = Arc::new(AtomicBool::new(true));
+    // Paused, the request is let go without a walk: resume walks.
+    watch_loop.runtime.paused.store(true, Ordering::Relaxed);
+    watch_loop
+        .handle(WatchMessage::MountsChanged(Arc::clone(&pending)))
+        .unwrap();
+    assert!(
+        !pending.load(Ordering::Relaxed),
+        "a paused watcher kept the request"
+    );
+    assert!(
+        !watch_loop.state.contains(&roots[0].join("disk/report.txt")),
+        "a paused watcher walked"
+    );
+    watch_loop.runtime.paused.store(false, Ordering::Relaxed);
+    pending.store(true, Ordering::Relaxed);
+    watch_loop
+        .handle(WatchMessage::MountsChanged(Arc::clone(&pending)))
+        .unwrap();
+    assert!(
+        !pending.load(Ordering::Relaxed),
+        "the request stayed pending"
+    );
+    assert!(
+        watch_loop.state.contains(&roots[0].join("disk/report.txt")),
+        "the walk did not find the mounted file"
+    );
+    assert!(
+        watch_loop.history_pass_done,
+        "a mount began the versions pass"
+    );
+}
+
 /// Saves lost with an overflowed kernel queue are offered again by the
 /// versions pass the rescan begins.
 #[test]
