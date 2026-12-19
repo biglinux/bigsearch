@@ -765,11 +765,11 @@ fn backfill_first_batch(
             log::debug!(
                 "content backfill: {} files this start, {} deferred by cooldown (limit {content_limit} files / {} MiB)",
                 pending_batch.files.len(),
-                pending_batch.deferred,
+                pending_batch.deferred.len(),
                 content::daemon_batch_byte_limit() / (1 << 20),
             );
             pending_content.store(
-                pending_batch.deferred as u64,
+                pending_batch.deferred.len() as u64,
                 std::sync::atomic::Ordering::Relaxed,
             );
             activity.store(
@@ -785,7 +785,7 @@ fn backfill_first_batch(
             }
             activity.store(watch::ACTIVITY_IDLE, std::sync::atomic::Ordering::Relaxed);
             if !pending_batch.has_more
-                && pending_batch.deferred == 0
+                && pending_batch.deferred.is_empty()
                 && let Err(e) = index::mark_content_state_synced(&config::content_index_dir())
             {
                 log::warn!("mark content index synced: {e:#}");

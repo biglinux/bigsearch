@@ -11,7 +11,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+mod changes;
 mod rows;
+pub use changes::{Changes, MAX_LISTED};
 use rows::{merge_scan_rows, write_pending};
 
 /// Namespace of the content-extraction state inside the shared state database.
@@ -33,6 +35,7 @@ pub struct State {
     removed_trees: Vec<String>,
     clear_before_persist: bool,
     dirty: bool,
+    changes: Changes,
 }
 
 /// A difference a reconciliation pass found (see `State::scan_changes_after`).
@@ -71,6 +74,7 @@ impl State {
             removed_trees: Vec::new(),
             clear_before_persist: false,
             dirty: false,
+            changes: Changes::default(),
         })
     }
 
@@ -675,6 +679,7 @@ impl State {
         }
         write_pending(&tx, &self.namespace, &self.pending)?;
         tx.commit().context("commit state transaction")?;
+        self.note_changes();
         self.pending.clear();
         self.removed_trees.clear();
         self.clear_before_persist = false;
@@ -701,6 +706,7 @@ impl State {
             removed_trees: Vec::new(),
             clear_before_persist: false,
             dirty: false,
+            changes: Changes::default(),
         }
     }
 

@@ -344,7 +344,7 @@ hidden and gitignored churn never wakes the daemon.
   folder moved away, to the trash included, is one event naming the folder and
   none for what it held, so the tree goes as one `dir` term in the name index
   and one key range in the catalogue, never read into memory; its content
-  documents follow through the orphan prune of the next backfill passes.
+  documents follow through the orphan comparison of the next backfill pass.
 - What the inotify thread hears waits in one batch the watcher takes whole,
   one entry per path however often it changes, in memory only: what a stop
   loses, the next start's catch-up or walk finds. Past 16,384 paths
@@ -626,11 +626,26 @@ Peak memory does not grow with the catalogue:
   pending state changes are flushed every 2048 rows.
 - The roots of offline removable and network sources are marked seen before
   that comparison, so an unplugged device keeps its catalogue.
-- The content backfill picks each batch with one SQL join of the name and
-  content catalogues, resumed from a cursor
-  (`content::pending_catalog_batch_after`) and bounded by count and by
-  estimated bytes to read, so expensive PDFs and office files cannot take over
-  the memory.
+- The content backfill picks each batch from one of two sources, bounded by
+  count and by estimated bytes to read, so expensive PDFs and office files
+  cannot take over the memory. The first pass after a start, and any pass
+  after a rescan, a rebuild or more than 4096 changes, joins the name and
+  content catalogues in SQL, resumed from a cursor
+  (`content::pending_catalog_batch_after`): its cost is the catalogue's size,
+  about half a second of CPU at a million files, however little changed.
+  Every other pass reads only the paths `State::take_changes` listed after the
+  watcher persisted them (`content::pending_listed_batch`), so a burst of
+  edits costs a lookup per file. Only the files the cooldown or another
+  process left unread, by a joining pass too, are listed for the retry; past
+  4096 of them the retry joins the catalogues instead. A file whose
+  extraction thread panicked is not listed and waits for its next change or
+  joining pass. The list lives in memory: a crash loses it, and the next
+  start's joining pass finds the same files.
+- Content documents of a deleted file go the same way: a listed path the
+  catalogue no longer holds loses its document and content row
+  (`content::prune_gone_paths`); a deleted folder, or too many deletions to
+  list, sets one comparison of every content row with the catalogue at the
+  next pass.
 - `big-search count` without `--under` reads tantivy's document count.
 - PDF page lookup uses the same capped `pdftotext` reader as indexing.
 

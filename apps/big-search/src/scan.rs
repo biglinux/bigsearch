@@ -138,8 +138,6 @@ pub fn path_term(field: tantivy::schema::Field, path: &Path) -> Term {
 pub struct ReconcileOutcome {
     pub index_changed: bool,
     pub state_changed: bool,
-    /// A catalogue row was dropped; only then can the orphan prune find work.
-    pub deleted: bool,
     /// Changed files whose content or metadata may need extracting, for the log.
     pub content_candidates: usize,
     /// A folder the walk could not read for a reason other than permission:
@@ -152,7 +150,6 @@ impl ReconcileOutcome {
     pub fn removed(&mut self) {
         self.index_changed = true;
         self.state_changed = true;
-        self.deleted = true;
     }
 
     pub fn any(self) -> bool {
@@ -162,7 +159,6 @@ impl ReconcileOutcome {
     pub fn absorb(&mut self, other: ReconcileOutcome) {
         self.index_changed |= other.index_changed;
         self.state_changed |= other.state_changed;
-        self.deleted |= other.deleted;
         self.unread |= other.unread;
         self.content_candidates = self
             .content_candidates

@@ -4,9 +4,12 @@
 //! a batch runs; this module decides what one batch does and when the next is
 //! due.
 use super::{close_index_writer, open_content_writer};
+use crate::catalogue::MAX_LISTED;
 use crate::content;
 use crate::index::ContentFields;
 use anyhow::{Context, Result};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -16,6 +19,15 @@ use tantivy::{Index, IndexWriter};
 /// descriptors): the daemon must not wake every few seconds to fail again.
 const MAX_BACKFILL_RETRY: Duration = Duration::from_secs(600);
 
+/// Where a pass takes its files from.
+enum Pass {
+    /// Every catalogue entry, compared with the content state in one join:
+    /// costs the catalogue's size however little changed.
+    Catalogue,
+    /// The paths changes were reported for: costs their number.
+    Listed(BTreeSet<String>),
+}
+
 pub(super) struct ContentBackfill {
     batch_limit: usize,
     idle_delay: Duration,
@@ -23,9 +35,15 @@ pub(super) struct ContentBackfill {
     /// Keyset position inside the current pass over the catalogue (`None` at
     /// pass boundaries). Batches resume here instead of rescanning from the start.
     cursor: content::CatalogCursor,
-    /// A change arrived while a pass was already running: run one more full
-    /// pass after the current one ends, so nothing behind the cursor is missed.
-    rescan_requested: bool,
+    /// The running pass; `None` between passes.
+    pass: Option<Pass>,
+    /// The next pass compares the whole catalogue: after a start, a rescan, a
+    /// rebuild, or more changes than [`MAX_LISTED`].
+    pub(super) full: bool,
+    /// Paths changed or left unread since the last pass started.
+    changed: BTreeSet<String>,
+    /// Paths dropped from the catalogue since the last pass started.
+    gone: BTreeSet<String>,
     /// Extract even files still inside the edit cooldown (a content search
     /// wants them now). Reset when a pass completes with nothing deferred.
     bypass_cooldown: bool,
@@ -42,6 +60,10 @@ pub(super) struct ContentBackfill {
     /// batch left.
     pass_deferred: usize,
     pass_busy: usize,
+    /// The files counted in `pass_deferred` and `pass_busy`, which the next
+    /// pass lists rather than comparing the whole catalogue again; `None` past
+    /// [`MAX_LISTED`] of them, when it compares the whole catalogue.
+    pass_unread: Option<BTreeSet<String>>,
     /// This pass read or refused at least one file rather than leaving it busy.
     pass_settled_any: bool,
     /// Passes in a row that left files busy and settled none; each one doubles
@@ -53,8 +75,9 @@ pub(super) struct ContentBackfill {
     /// cooldown or because another process held them busy (the "content
     /// results may be incomplete" hint).
     deferred_gauge: Arc<AtomicU64>,
-    /// A catalogue row was removed since the last orphan prune, so there may be
-    /// content documents left behind. Nothing else can create an orphan.
+    /// Documents may be left behind by deletions that were not listed (a whole
+    /// folder, or too many): the next pass compares every content row with the
+    /// catalogue.
     deletion_seen: bool,
     /// Batches that failed in a row; each one doubles the wait before the next.
     pub(super) failures: u32,
@@ -67,18 +90,22 @@ impl ContentBackfill {
             idle_delay: content::daemon_idle_delay(),
             is_pending: false,
             cursor: None,
-            rescan_requested: false,
+            pass: None,
+            full: true,
+            changed: BTreeSet::new(),
+            gone: BTreeSet::new(),
             bypass_cooldown: false,
             snooze_until: None,
             next_batch_at: None,
             pass_deferred: 0,
             pass_busy: 0,
+            pass_unread: Some(BTreeSet::new()),
             pass_settled_any: false,
             busy_passes: 0,
             pass_retry_in: None,
             deferred_gauge,
-            // The first pass after a start prunes unconditionally: deletions may
-            // have happened while the daemon was down.
+            // The first pass after a start compares everything: files may have
+            // changed or gone while the daemon was down.
             deletion_seen: true,
             failures: 0,
         }
@@ -87,6 +114,13 @@ impl ContentBackfill {
     /// A batch failed: try again later, waiting longer after each failure in a
     /// row. A file change in between asks again at the normal cadence.
     pub(super) fn retry_after_failure(&mut self) {
+        // The cursor already passed the failed batch: read the pass again from
+        // its start, which skips the files already read, and count its
+        // deferred and busy files once.
+        self.cursor = None;
+        self.pass_deferred = 0;
+        self.pass_busy = 0;
+        self.pass_retry_in = None;
         self.request();
         self.failures = self.failures.saturating_add(1);
         self.snooze_until = Some(Instant::now() + self.doubled_delay(self.failures));
@@ -99,8 +133,61 @@ impl ContentBackfill {
             .min(MAX_BACKFILL_RETRY)
     }
 
-    pub(super) fn note_deletion(&mut self) {
-        self.deletion_seen = true;
+    /// Take in what the name catalogue changed. A path set and removed across
+    /// persists stays in both lists: the pass and the prune each ask the
+    /// catalogue whether it still holds it.
+    pub(super) fn note_changes(&mut self, changes: crate::catalogue::Changes) {
+        self.deletion_seen |= changes.tree_removed || changes.overflow;
+        if changes.overflow {
+            self.full = true;
+            self.changed.clear();
+            self.gone.clear();
+        } else {
+            for path in changes.set {
+                self.touch(&path);
+            }
+            for path in changes.gone {
+                self.gone.insert(path.to_string_lossy().into_owned());
+            }
+        }
+        self.cap_listed();
+        self.request();
+    }
+
+    /// List `path` for the next pass, which reads it when its content row
+    /// differs from the catalogue.
+    pub(super) fn touch(&mut self, path: &Path) {
+        let key = path.to_string_lossy().into_owned();
+        self.gone.remove(&key);
+        self.changed.insert(key);
+        self.cap_listed();
+        self.request();
+    }
+
+    /// Note files the running pass leaves unread, for the next pass to list.
+    fn leave_unread(&mut self, paths: &[PathBuf]) {
+        let Some(unread) = &mut self.pass_unread else {
+            return;
+        };
+        unread.extend(paths.iter().map(|path| path.to_string_lossy().into_owned()));
+        if unread.len() > MAX_LISTED {
+            self.pass_unread = None;
+        }
+    }
+
+    fn cap_listed(&mut self) {
+        if self.changed.len() + self.gone.len() > MAX_LISTED {
+            self.full = true;
+            self.deletion_seen = true;
+            self.changed.clear();
+            self.gone.clear();
+        }
+    }
+
+    /// The next pass compares the whole catalogue.
+    pub(super) fn request_full(&mut self) {
+        self.full = true;
+        self.request();
     }
 
     /// Whether to prune now, clearing the flag.
@@ -109,11 +196,7 @@ impl ContentBackfill {
     }
 
     pub(super) fn request(&mut self) {
-        if self.is_pending {
-            self.rescan_requested = true;
-        } else {
-            self.is_pending = true;
-        }
+        self.is_pending = true;
         // New work may be older than the deferred set: wake at the normal cadence.
         self.snooze_until = None;
     }
@@ -122,6 +205,9 @@ impl ContentBackfill {
     /// has passed since the first search. A deadline: searches typed faster
     /// than the delay must not keep pushing the pass back.
     pub(super) fn warm(&mut self) {
+        if !self.is_pending {
+            return; // every file the catalogue holds is read already
+        }
         self.bypass_cooldown = true;
         self.request();
         self.next_batch_at
@@ -132,21 +218,28 @@ impl ContentBackfill {
         self.is_pending = false;
     }
 
-    fn reset_pass(&mut self) {
+    /// Close the running pass, returning its source.
+    fn reset_pass(&mut self) -> Option<Pass> {
         self.cursor = None;
         self.bypass_cooldown = false;
         self.pass_deferred = 0;
         self.pass_busy = 0;
+        self.pass_unread = Some(BTreeSet::new());
         self.pass_settled_any = false;
         self.pass_retry_in = None;
+        self.pass.take()
+    }
+
+    /// Work reported since the running pass took its list.
+    fn has_fresh_work(&self) -> bool {
+        self.full || self.deletion_seen || !self.changed.is_empty() || !self.gone.is_empty()
     }
 
     /// End-of-pass bookkeeping: `true` when the backfill is fully done, `false`
     /// when a change arrived mid-pass and one more pass must run.
     fn finish_pass(&mut self) -> bool {
         self.reset_pass();
-        if self.rescan_requested {
-            self.rescan_requested = false;
+        if self.has_fresh_work() {
             return false;
         }
         self.clear();
@@ -156,10 +249,23 @@ impl ContentBackfill {
     /// End of a pass that left files unread: stay pending and sleep for
     /// `retry_in`.
     fn finish_pass_deferred(&mut self, retry_in: Duration) {
+        let fresh = self.has_fresh_work();
+        // What the pass left unread is read again by the next one. Too many
+        // to list, the next pass compares the whole catalogue; no deletion
+        // went unlisted, so nothing asks for the orphan prune.
+        let unread = self.pass_unread.take();
         self.reset_pass();
-        if self.rescan_requested {
-            self.rescan_requested = false;
-            return; // fresh work exists; the next idle tick runs at normal cadence
+        match unread {
+            Some(paths) if self.changed.len() + paths.len() <= MAX_LISTED => {
+                self.changed.extend(paths);
+            }
+            _ => {
+                self.full = true;
+                self.changed.clear();
+            }
+        }
+        if fresh {
+            return; // the next idle tick runs at normal cadence
         }
         self.snooze_until = Some(Instant::now() + retry_in.max(self.idle_delay));
     }
@@ -191,7 +297,7 @@ pub(super) fn run_content_backfill_batch(
 ) -> Result<bool> {
     let started = Instant::now();
     crate::throttle::begin_cpu_window();
-    prune_orphans_after_deletion(content_index, writer, content_backfill)?;
+    prune_orphans_after_deletion(content_index, writer, f, content_backfill)?;
 
     let batch = next_batch(content_backfill)?;
 
@@ -206,8 +312,9 @@ pub(super) fn run_content_backfill_batch(
             Some(content_backfill.batch_limit),
         )?;
         crate::throttle::release_idle_memory();
-        content_backfill.pass_busy += read.busy;
-        content_backfill.pass_settled_any |= read.busy < attempted;
+        content_backfill.pass_busy += read.busy.len();
+        content_backfill.pass_settled_any |= read.busy.len() < attempted;
+        content_backfill.leave_unread(&read.busy);
         Some((attempted, read.indexed))
     };
     content_backfill.deferred_gauge.store(
@@ -245,13 +352,22 @@ fn next_batch(content_backfill: &mut ContentBackfill) -> Result<content::Pending
     } else {
         crate::settings::content_cooldown()
     };
-    let (batch, next_cursor) = content::pending_catalog_batch_after(
-        content_backfill.cursor.take(),
-        content_backfill.batch_limit,
-        cooldown,
-    )?;
+    let pass = content_backfill.pass.get_or_insert_with(|| {
+        if std::mem::take(&mut content_backfill.full) {
+            Pass::Catalogue
+        } else {
+            Pass::Listed(std::mem::take(&mut content_backfill.changed))
+        }
+    });
+    let cursor = content_backfill.cursor.take();
+    let limit = content_backfill.batch_limit;
+    let (batch, next_cursor) = match pass {
+        Pass::Catalogue => content::pending_catalog_batch_after(cursor, limit, cooldown)?,
+        Pass::Listed(paths) => content::pending_listed_batch(paths, cursor, limit, cooldown)?,
+    };
     content_backfill.cursor = next_cursor;
-    content_backfill.pass_deferred += batch.deferred;
+    content_backfill.pass_deferred += batch.deferred.len();
+    content_backfill.leave_unread(&batch.deferred);
     content_backfill.pass_retry_in = content_backfill
         .pass_retry_in
         .into_iter()
@@ -263,16 +379,32 @@ fn next_batch(content_backfill: &mut ContentBackfill) -> Result<content::Pending
 }
 
 /// At the start of a pass, drop content documents whose files left the
-/// catalogue, when a deletion was seen since the last prune.
+/// catalogue: the listed ones, or every one found by comparing the content
+/// rows with the catalogue when a deletion went unlisted.
 fn prune_orphans_after_deletion(
     content_index: &Index,
     writer: &mut Option<IndexWriter>,
+    f: &ContentFields,
     content_backfill: &mut ContentBackfill,
 ) -> Result<()> {
-    // Only when something was actually deleted. Proving "no orphans" still costs
-    // a full scan of the content namespace, and at the start of every pass it
-    // would be paid after every burst of file changes.
-    if content_backfill.cursor.is_none() && content_backfill.take_deletion_seen() {
+    if content_backfill.cursor.is_some() {
+        return Ok(());
+    }
+    if !content_backfill.gone.is_empty() {
+        let removed = content::prune_gone_paths(
+            open_content_writer(content_index, writer)?,
+            f,
+            &content_backfill.gone,
+        )?;
+        content_backfill.gone.clear();
+        if removed > 0 {
+            // allow-noisy-log: one line per prune that removed documents
+            log::info!("content prune: dropped {removed} document(s) for deleted files");
+        }
+    }
+    // Proving "no orphans" costs a full scan of the content namespace, so it
+    // runs only when a deletion went unlisted.
+    if content_backfill.take_deletion_seen() {
         close_index_writer(writer).context("close content writer before prune")?;
         match content::prune_orphaned_content(content_index, content::ORPHAN_PRUNE_STEADY_LIMIT) {
             Ok((0, _)) => {}
@@ -284,7 +416,7 @@ fn prune_orphans_after_deletion(
                 // The prune runs at a pass's start only: ask for another pass,
                 // or a large deleted tree would leave orphans until a restart.
                 if more {
-                    content_backfill.note_deletion();
+                    content_backfill.deletion_seen = true;
                     content_backfill.request();
                 }
             }
@@ -492,11 +624,241 @@ mod tests {
         assert!(backfill.should_run_when_idle(&AtomicBool::new(false)));
     }
 
+    /// A pass over the whole catalogue that the cooldown leaves unfinished is
+    /// retried with the files it left, not with the whole catalogue again: a
+    /// file being edited must not make every change cost the catalogue.
+    #[test]
+    fn deferred_catalogue_pass_retries_its_files() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let base = crate::test_env::scratch_dir("bs-backfill-retry-listed");
+        let _env = backfill_env(&base, "250", "3600");
+        let edited = base.join("edited.md");
+        let settled = base.join("settled.md");
+        std::fs::write(&edited, b"draft body").unwrap();
+        std::fs::write(&settled, b"final body").unwrap();
+        let long_ago = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&settled)
+            .unwrap()
+            .set_modified(long_ago)
+            .unwrap();
+        catalogue_files(&[edited.clone(), settled]);
+        let index =
+            crate::index::open_content_or_create(&crate::config::content_index_dir()).unwrap();
+        let f = crate::index::content_fields(&index).unwrap();
+        let mut backfill = ContentBackfill::new(Arc::default());
+        backfill.request();
+        let mut writer = None;
+
+        assert!(!run_content_backfill_batch(&index, &mut writer, &f, &mut backfill).unwrap());
+        assert!(backfill.pass.is_none(), "the pass did not end");
+        assert!(!backfill.full, "the retry compares the whole catalogue");
+        assert_eq!(
+            backfill.changed,
+            BTreeSet::from([edited.to_string_lossy().into_owned()])
+        );
+        assert_eq!(content_hits(&index, "final"), 1);
+
+        // The retry lists: a catalogue entry nobody reported stays unread.
+        let unreported = base.join("unreported.md");
+        std::fs::write(&unreported, b"silent body").unwrap();
+        catalogue_files(std::slice::from_ref(&unreported));
+        backfill.warm();
+        run_until_done(&index, &mut writer, &f, &mut backfill);
+        assert_eq!(content_hits(&index, "draft"), 1);
+        assert_eq!(content_hits(&index, "silent"), 0);
+    }
+
+    /// A listed pass puts back only what it left unread, not the files it
+    /// read, or a file kept inside the cooldown would grow the list forever.
+    #[test]
+    fn listed_pass_retries_only_unread() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let base = crate::test_env::scratch_dir("bs-backfill-listed-unread");
+        let _env = backfill_env(&base, "250", "3600");
+        let index =
+            crate::index::open_content_or_create(&crate::config::content_index_dir()).unwrap();
+        let f = crate::index::content_fields(&index).unwrap();
+        let mut backfill = ContentBackfill::new(Arc::default());
+        let mut writer = None;
+        run_until_done(&index, &mut writer, &f, &mut backfill);
+
+        let edited = base.join("edited.md");
+        let settled = base.join("settled.md");
+        std::fs::write(&edited, b"draft body").unwrap();
+        std::fs::write(&settled, b"final body").unwrap();
+        let long_ago = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&settled)
+            .unwrap()
+            .set_modified(long_ago)
+            .unwrap();
+        catalogue_files(&[edited.clone(), settled.clone()]);
+        backfill.touch(&edited);
+        backfill.touch(&settled);
+        assert!(!run_content_backfill_batch(&index, &mut writer, &f, &mut backfill).unwrap());
+
+        assert!(backfill.pass.is_none(), "the pass did not end");
+        assert_eq!(content_hits(&index, "final"), 1);
+        assert_eq!(
+            backfill.changed,
+            BTreeSet::from([edited.to_string_lossy().into_owned()])
+        );
+    }
+
+    /// More files left unread than a list holds: the retry compares the whole
+    /// catalogue, without the orphan prune that only a lost deletion needs.
+    #[test]
+    fn too_many_unread_retries_whole_catalogue() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let base = crate::test_env::scratch_dir("bs-backfill-unread-overflow");
+        let _env = backfill_env(&base, "250", "3600");
+        let files: Vec<PathBuf> = (0..=MAX_LISTED)
+            .map(|n| base.join(format!("{n}.md")))
+            .collect();
+        for path in &files {
+            std::fs::write(path, b"x").unwrap();
+        }
+        catalogue_files(&files);
+        let index =
+            crate::index::open_content_or_create(&crate::config::content_index_dir()).unwrap();
+        let f = crate::index::content_fields(&index).unwrap();
+        let mut backfill = ContentBackfill::new(Arc::default());
+        let mut writer = None;
+        assert!(!run_content_backfill_batch(&index, &mut writer, &f, &mut backfill).unwrap());
+        while backfill.pass.is_some() {
+            assert!(!run_content_backfill_batch(&index, &mut writer, &f, &mut backfill).unwrap());
+        }
+
+        assert!(backfill.full, "the retry lists more than MAX_LISTED files");
+        assert!(backfill.changed.is_empty());
+        assert!(!backfill.deletion_seen, "no deletion went unlisted");
+    }
+
+    /// Runs batches until a pass completes.
+    fn run_until_done(
+        index: &Index,
+        writer: &mut Option<IndexWriter>,
+        f: &ContentFields,
+        backfill: &mut ContentBackfill,
+    ) {
+        while !run_content_backfill_batch(index, writer, f, backfill).unwrap() {}
+    }
+
+    fn name_state() -> catalogue::State {
+        catalogue::State::load(&crate::config::state_db_path(), NAME_NAMESPACE)
+    }
+
+    fn content_hits(index: &Index, word: &str) -> usize {
+        crate::query::search_content(&index.reader().unwrap(), word, 10)
+            .unwrap()
+            .len()
+    }
+
+    /// After the first pass only the files a change was reported for are
+    /// read: a catalogue entry nobody reported proves no pass compares the
+    /// whole catalogue.
+    #[test]
+    fn reported_changes_only_are_read() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let base = crate::test_env::scratch_dir("bs-backfill-listed");
+        let _env = backfill_env(&base, "250", "0");
+        let first = base.join("first.md");
+        let second = base.join("second.md");
+        std::fs::write(&first, b"alpha body").unwrap();
+        std::fs::write(&second, b"beta body").unwrap();
+        let index =
+            crate::index::open_content_or_create(&crate::config::content_index_dir()).unwrap();
+        let f = crate::index::content_fields(&index).unwrap();
+        let mut backfill = ContentBackfill::new(Arc::default());
+        let mut writer = None;
+        run_until_done(&index, &mut writer, &f, &mut backfill);
+
+        catalogue_files(&[first.clone(), second]);
+        let mut state = name_state();
+        state.set(&first, 1, 1);
+        state.persist().unwrap();
+        backfill.note_changes(state.take_changes());
+        run_until_done(&index, &mut writer, &f, &mut backfill);
+
+        assert_eq!(content_hits(&index, "alpha"), 1);
+        assert_eq!(content_hits(&index, "beta"), 0);
+        assert!(!backfill.full);
+    }
+
+    /// A file the catalogue dropped loses its document without comparing every
+    /// content row with the catalogue; one removed and written again before the
+    /// pass is read again.
+    #[test]
+    fn listed_deletion_drops_the_document() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let base = crate::test_env::scratch_dir("bs-backfill-gone");
+        let _env = backfill_env(&base, "250", "0");
+        let gone = base.join("gone.md");
+        let back = base.join("back.md");
+        std::fs::write(&gone, b"vanished body").unwrap();
+        std::fs::write(&back, b"returned body").unwrap();
+        catalogue_files(&[gone.clone(), back.clone()]);
+        let index =
+            crate::index::open_content_or_create(&crate::config::content_index_dir()).unwrap();
+        let f = crate::index::content_fields(&index).unwrap();
+        let mut backfill = ContentBackfill::new(Arc::default());
+        let mut writer = None;
+        run_until_done(&index, &mut writer, &f, &mut backfill);
+        assert_eq!(content_hits(&index, "vanished"), 1);
+
+        // One take after two persists: both files removed, then `back`
+        // written again, so it is listed as gone and as set.
+        let mut state = name_state();
+        state.remove(&gone);
+        state.remove(&back);
+        state.persist().unwrap();
+        std::fs::write(&back, b"returned again body").unwrap();
+        let (mtime, size) = catalogue::meta(&back).unwrap();
+        state.set(&back, mtime, size);
+        state.persist().unwrap();
+        backfill.note_changes(state.take_changes());
+        assert!(!backfill.deletion_seen && !backfill.full);
+        run_until_done(&index, &mut writer, &f, &mut backfill);
+
+        assert_eq!(content_hits(&index, "vanished"), 0);
+        assert_eq!(content_hits(&index, "again"), 1);
+    }
+
+    /// A batch that fails is read again by the retry, although the pass's
+    /// cursor had already moved past it.
+    #[test]
+    fn failed_batch_is_read_again() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let base = crate::test_env::scratch_dir("bs-backfill-retry");
+        let _env = backfill_env(&base, "1", "0");
+        let first = base.join("a.md");
+        let second = base.join("b.md");
+        std::fs::write(&first, b"earlier body").unwrap();
+        std::fs::write(&second, b"later body").unwrap();
+        catalogue_files(&[first, second]);
+        let index =
+            crate::index::open_content_or_create(&crate::config::content_index_dir()).unwrap();
+        let f = crate::index::content_fields(&index).unwrap();
+        let mut backfill = ContentBackfill::new(Arc::default());
+        let mut writer = None;
+        // The batch is taken, then its read fails before a file is indexed.
+        assert_eq!(next_batch(&mut backfill).unwrap().files.len(), 1);
+        backfill.retry_after_failure();
+        run_until_done(&index, &mut writer, &f, &mut backfill);
+
+        assert_eq!(content_hits(&index, "earlier"), 1);
+        assert_eq!(content_hits(&index, "later"), 1);
+    }
+
     /// Searches typed faster than the idle delay must not keep restarting it,
     /// or the bodies they ask for are never extracted.
     #[test]
     fn repeated_warm_keeps_the_deadline() {
         let mut backfill = ContentBackfill::new(Arc::new(AtomicU64::new(0)));
+        backfill.request();
         backfill.warm();
         let first = backfill.wait_before_batch();
         std::thread::sleep(Duration::from_millis(20));

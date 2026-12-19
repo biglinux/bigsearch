@@ -196,6 +196,9 @@ pub fn run(
         catch_up,
     )?;
     watches.record_run(scope.started)?;
+    // The first pass compares the whole catalogue: the catch-up's list adds
+    // nothing to it.
+    let _ = state.take_changes();
     let origin_writer = open_origin_writer();
 
     let mut content_backfill = ContentBackfill::new(runtime.pending_content.clone());
@@ -480,7 +483,11 @@ impl WatchLoop<'_> {
                     return Ok(());
                 }
                 log::info!("rescan requested: reconciling the sources with the catalogue");
-                return self.walk_sources();
+                // The recovery a person asks for: every file's content is
+                // checked.
+                self.walk_sources()?;
+                self.content_backfill.request_full();
+                return Ok(());
             }
             WatchMessage::ControlCommand(command) => return self.apply_control(command),
             WatchMessage::Stop(status) => {
@@ -555,14 +562,14 @@ impl WatchLoop<'_> {
             recycle_background_writer(&self.index, &mut self.writer)
                 .context("recycle index writer")?;
         }
-        if outcome.deleted {
-            self.content_backfill.note_deletion();
-        }
         self.watches.persist()?;
         if outcome.state_changed {
             self.state.persist()?;
         }
-        self.content_backfill.request();
+        // Its content row was marked stale above, so the listed pass reads it.
+        self.content_backfill.touch(&path);
+        self.content_backfill
+            .note_changes(self.state.take_changes());
         self.runtime
             .activity
             .store(ACTIVITY_IDLE, Ordering::Relaxed);
@@ -585,7 +592,9 @@ impl WatchLoop<'_> {
         )? {
             recycle_background_writer(&self.index, &mut self.writer)
                 .context("recycle index writer")?;
-            self.content_backfill.request();
+            // The full pass below covers what the rebuild listed.
+            let _ = self.state.take_changes();
+            self.content_backfill.request_full();
             crate::throttle::release_idle_memory();
         }
         Ok(())
@@ -743,13 +752,11 @@ impl WatchLoop<'_> {
             recycle_background_writer(&self.index, &mut self.writer)
                 .context("recycle index writer")?;
         }
-        if outcome.deleted {
-            self.content_backfill.note_deletion();
-        }
         self.watches.persist()?;
         if outcome.any() {
             self.state.persist()?;
-            self.content_backfill.request();
+            self.content_backfill
+                .note_changes(self.state.take_changes());
             crate::throttle::release_idle_memory();
         }
         if let Some(started) = walk_started {
