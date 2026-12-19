@@ -318,7 +318,11 @@ leaves out; then the first ignore file with an opinion decides: the `.ignore`
 files of the folders above the entry, nearest first, then, inside a work tree
 (a folder holding `.git`, or `.jj` for a Jujutsu repository), its `.gitignore`
 files, its `info/exclude` and the global excludes file, which git anchors at
-the root of the work tree. The effective rules are anchored at
+the root of the work tree. A `src/` and a `pkg/` side by side next to a
+`PKGBUILD` are a makepkg build, extracted sources and staged package, and are
+left out unless the effective rules re-include them (`!src/`). makepkg makes
+`src/` first: the watcher indexes it, and takes it out when `pkg/` appears. The effective
+rules are anchored at
 the source holding each entry, so a source nested in another reads
 `/Archive/` as its own `Archive`. A source itself is always in scope and
 nothing above it is tested: a `.gitignore` above a source speaks only for what

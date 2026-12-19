@@ -106,7 +106,8 @@ then on; `big-search rebuild` reads the indexed ones again under it.
 
 Extra exclusions go in `~/.config/big-search/ignore`, in gitignore syntax. A
 `!` line brings back something the built-in rules skip (`node_modules/`,
-`target/`, minified files and the like).
+`target/`, the `src/` and `pkg/` folders of a makepkg build, minified files
+and the like).
 
 The indexes and state live in `~/.local/share/big-search/`; the socket is
 `$XDG_RUNTIME_DIR/biglinux/indexd.sock`, mode `0600`.

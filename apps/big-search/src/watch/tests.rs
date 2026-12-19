@@ -326,3 +326,37 @@ fn no_versions_means_no_worker() {
     let (sender, worker) = spawn_history_worker(&history);
     assert!(sender.is_none() && worker.is_none());
 }
+
+/// makepkg extracts `src/` before it makes `pkg/`: the watcher indexes the
+/// sources, and `pkg/` appearing beside the `PKGBUILD` takes them out.
+#[test]
+fn makepkg_pkg_evicts_its_sources() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let base = scratch_dir("bs-makepkg-live");
+    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
+    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let roots = [base.join("docs")];
+    let build = roots[0].join("kernel");
+    let source = build.join("src/linux/main.c");
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    std::fs::write(build.join("PKGBUILD"), "pkgname=linux\n").unwrap();
+    std::fs::write(&source, "int main;").unwrap();
+    let (mut watch_loop, _tx, _history_rx) = stopping_loop(&base, &roots);
+    watch_loop.heard.hear(Ok(created(build.clone())));
+    let batch = watch_loop.heard.take().unwrap();
+    watch_loop.apply_batch(batch).unwrap();
+    assert!(
+        watch_loop.state.contains(&source),
+        "the sources were not indexed"
+    );
+
+    std::fs::create_dir(build.join("pkg")).unwrap();
+    watch_loop.heard.hear(Ok(created(build.join("pkg"))));
+    let batch = watch_loop.heard.take().unwrap();
+    watch_loop.apply_batch(batch).unwrap();
+    assert!(
+        !watch_loop.state.contains(&source),
+        "the sources stayed after pkg/ made the pair a build"
+    );
+    assert!(!watch_loop.state.contains(&build.join("src")));
+}

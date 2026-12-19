@@ -843,4 +843,50 @@ mod tests {
             "build directories should be pruned: {paths:?}"
         );
     }
+
+    /// Guards: performance: makepkg's sources and staged package stay out of
+    /// the index, a `src/` with no `PKGBUILD` or no `pkg/` beside it stays in,
+    /// and `!src/` in the personal rules brings one back.
+    #[test]
+    fn makepkg_build_dirs_left_out() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let base = scratch_dir("lsearch-makepkg");
+        let home = base.join("home");
+        let config = base.join("config");
+        for dir in [
+            "kernel/src/linux",
+            "kernel/pkg/linux",
+            "code/src",
+            "code/pkg",
+            "tool/src",
+        ] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        std::fs::write(home.join("kernel/PKGBUILD"), "pkgname=linux\n").unwrap();
+        // A project with its own code in src/ and a PKGBUILD, never built here.
+        std::fs::write(home.join("tool/PKGBUILD"), "pkgname=tool\n").unwrap();
+        let _env = [
+            EnvVarGuard::set("XDG_CONFIG_HOME", config.to_str().unwrap()),
+            EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap()),
+        ];
+        let walked = || -> Vec<PathBuf> {
+            write_effective_ignore().unwrap();
+            visible_dirs(&home).into_iter().collect()
+        };
+
+        let dirs = walked();
+        for gone in ["kernel/src", "kernel/src/linux", "kernel/pkg"] {
+            assert!(!dirs.contains(&home.join(gone)), "{gone} walked: {dirs:?}");
+        }
+        for kept in ["kernel", "code/src", "code/pkg", "tool/src"] {
+            assert!(dirs.contains(&home.join(kept)), "{kept} left out: {dirs:?}");
+        }
+        assert!(Scope::compile().walk_skips(&home.join("kernel/pkg"), true));
+
+        std::fs::create_dir_all(config.join("big-search")).unwrap();
+        std::fs::write(crate::config::user_ignore(), "!src/\n").unwrap();
+        let dirs = walked();
+        assert!(dirs.contains(&home.join("kernel/src/linux")), "{dirs:?}");
+        assert!(!dirs.contains(&home.join("kernel/pkg")), "{dirs:?}");
+    }
 }
