@@ -337,6 +337,12 @@ policy so are operating-system trees. The walk runs at background priority
 `watch.rs` holds one non-recursive inotify watch per visible folder, so the
 hidden and gitignored churn never wakes the daemon.
 
+- Every visible folder is watched. On a home of 133,000 folders, against
+  watching only the 32,768 most recently changed, this costs the daemon about
+  70 MB more, plus about 1 KB of kernel slab per watch that the memory limit
+  cannot reclaim, and a start from the saved list 1.2 s more of CPU (measured).
+  A cap would leave changes in the other folders unseen until something read
+  them again.
 - A new visible folder gets a watch and a scoped rescan, which closes the race
   between its creation and the watch.
 - Events are coalesced over 250 ms (`DEBOUNCE`), then reconciled by existence:
