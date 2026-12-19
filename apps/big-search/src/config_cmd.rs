@@ -8,13 +8,16 @@ const APPLY_HINT: &str = "The service applies it when it restarts, which big-sea
 
 /// `config`: inspect and modify the documented config.toml without requiring a text editor.
 pub(super) fn cmd_config(tokens: &[String]) -> Result<()> {
-    settings::seed_config_template();
+    // Only commands that write seed the template: a new file restarts the
+    // service through big-search-config.path.
     match tokens.first().map(String::as_str) {
         None | Some("-h") | Some("--help") => {
             print_config_help();
             Ok(())
         }
         Some("path") => {
+            // Asked before an edit: the documented template is what opens.
+            settings::seed_config_template();
             println!("{}", config::config_file().display());
             Ok(())
         }
