@@ -901,6 +901,7 @@ fn send_history_page(
         .last()
         .map(|(path, _, _)| path.to_string_lossy().into_owned());
     let done = entries.len() < PAGE;
+    crate::throttle::release_page_cache(&crate::config::state_db_path());
     // The catalogue is mostly not documents, and the worker would learn that one
     // path at a time, after a clone and a queue insert each.
     let documents: Vec<(PathBuf, i64, u64)> = entries
