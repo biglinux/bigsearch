@@ -955,7 +955,12 @@ fn send_history_page(
     if !documents.is_empty() {
         // Before the page: the worker raises it once it has taken this one.
         has_room.store(false, Ordering::Relaxed);
-        let _ = history.send(crate::history::HistoryEvent::Catalogued(documents));
+        let page = crate::history::HistoryEvent::Catalogued(documents);
+        if history.send(page).is_err() {
+            // No worker, so nobody to wait for.
+            has_room.store(true, Ordering::Relaxed);
+            return true;
+        }
     }
     done
 }
