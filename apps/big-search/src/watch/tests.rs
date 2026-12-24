@@ -133,6 +133,14 @@ fn full_worker_paces_history_pass() {
         assert_eq!(history_rx.try_iter().count(), pages);
         assert!(!watch_loop.history_has_room.load(Ordering::Relaxed));
     }
+    // A page without documents never reaches the worker, which would not ask
+    // for the next.
+    let pictures = roots[0].join("zz.png");
+    watch_loop.state.set(&pictures, 1, 1);
+    watch_loop.state.persist().unwrap();
+    watch_loop.history_has_room.store(true, Ordering::Relaxed);
+    watch_loop.offer_history_page();
+    assert!(watch_loop.history_has_room.load(Ordering::Relaxed));
 }
 
 /// A burst past [`MAX_PATHS`] collapses into the folders that hold its

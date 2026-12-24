@@ -1,5 +1,5 @@
 //! Lifecycle commands over the v2 protocol: pause flips the reported state, resume
-//! clears it, rebuild walks the disk again.
+//! clears it, rebuild walks the disk again and is refused while paused.
 #![cfg(not(miri))]
 #![expect(
     clippy::unwrap_used,
@@ -64,23 +64,29 @@ fn pause_resume_rebuild_cycle() {
         "rescan ran on a paused daemon"
     );
     assert!(await_paused(&sock, true), "daemon did not report paused");
-    let rescan = env_cmd(&["rescan"], &home, &xdg_storage_home, &run)
+    for command in ["rescan", "rebuild"] {
+        let output = env_cmd(&[command], &home, &xdg_storage_home, &run)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{command} ran on a paused daemon");
+    }
+    // README: a pause stops indexing; searches still answer.
+    let search = env_cmd(&["conf"], &home, &xdg_storage_home, &run)
         .output()
         .unwrap();
-    assert!(!rescan.status.success(), "rescan ran on a paused daemon");
+    assert!(String::from_utf8_lossy(&search.stdout).contains("conf.txt"));
 
-    // A file written while paused produces no indexing; only the rebuild's
-    // walk can catalogue it.
+    // A file written while paused is catalogued by the walk of the resume.
     std::fs::write(home.join("docs/added.txt"), "beta").unwrap();
-    assert!(command_accepted(&sock, "rebuild"));
-    assert!(
-        await_indexed(&sock, before + 1),
-        "rebuild did not catalogue the file written while paused"
-    );
-
-    // Resume → status reports running again.
     assert!(command_accepted(&sock, "resume"));
     assert!(await_paused(&sock, false), "daemon did not report resumed");
+    assert!(
+        await_indexed(&sock, before + 1),
+        "resume did not catalogue the file written while paused"
+    );
+
+    assert!(command_accepted(&sock, "rebuild"));
+    assert!(await_indexed(&sock, before + 1), "rebuild lost a file");
 }
 
 /// Debug builds only: a release binary ignores the batch size this test sets.

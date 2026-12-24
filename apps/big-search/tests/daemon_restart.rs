@@ -16,7 +16,6 @@ mod scratch;
 
 use daemon::*;
 use std::path::Path;
-use std::thread::sleep;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// A restart watches the saved folders without walking: a file rewritten in
@@ -508,40 +507,6 @@ fn catch_up_skips_watched_subtrees() {
     sandbox.await_docs_watched();
     assert_eq!(sandbox.name_hits("added"), 1);
     assert_eq!(sandbox.catalogued_size(&inner), Some(5));
-    let _ = std::fs::remove_dir_all(&sandbox.base);
-}
-
-/// A rebuild while paused records no run: events are dropped while paused, so
-/// the next start walks.
-#[test]
-fn rebuild_while_paused_records_nothing() {
-    let sandbox = Sandbox::new("bs-paused-rebuild");
-    // Out of `docs`, whose time the restart's catch-up must find unchanged.
-    let side = sandbox.home.join("side");
-    std::fs::create_dir(&side).unwrap();
-    sandbox.age_folders();
-    let first = sandbox.docs.join("first.txt");
-    let daemon = sandbox.start();
-    assert!(settles(|| sandbox.run_recorded()), "the run never recorded");
-    assert!(command_accepted(&sandbox.sock, "pause"));
-    let during = side.join("during.txt");
-    std::fs::write(&during, "beta").unwrap();
-    assert!(command_accepted(&sandbox.sock, "rebuild"));
-    assert!(
-        settles(|| sandbox.catalogued_size(&during).is_some()),
-        "the rebuild did not finish"
-    );
-    // The rebuild records its run, when it does, right after the catalogue.
-    sleep(Duration::from_millis(300));
-    std::fs::write(&first, "alphabet").unwrap();
-    drop(daemon);
-    let _ = std::fs::remove_file(&sandbox.sock);
-
-    let _daemon = sandbox.start();
-    assert!(
-        settles(|| sandbox.catalogued_size(&first) == Some(8)),
-        "the start after a paused rebuild did not walk"
-    );
     let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 

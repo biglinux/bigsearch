@@ -120,6 +120,7 @@ pub enum WatchControlCommand {
     Resume,
     /// Walk the sources against the catalogue; refused while paused.
     Rescan,
+    /// Clear the indexes and read every source again; refused while paused.
     Rebuild,
     /// Reindex one path whose size and mtime did not change, e.g. after a tag
     /// (extended attribute) write. Requested explicitly by the tagging program,
@@ -484,14 +485,17 @@ impl WatchLoop<'_> {
                 log::info!("indexing resumed: reconciling the sources with the catalogue");
                 return self.walk_sources();
             }
+            // The socket refuses both while paused; this guards the queue. A
+            // paused watcher drops events, so no walk may record its run as
+            // covered, and reads no text, so nothing would fill the content index
+            // a rebuild clears: `resume` walks.
+            WatchMessage::ControlCommand(
+                WatchControlCommand::Rescan | WatchControlCommand::Rebuild,
+            ) if self.runtime.paused.load(Ordering::Relaxed) => {
+                log::warn!("walk of the sources refused: indexing is paused");
+                return Ok(());
+            }
             WatchMessage::ControlCommand(WatchControlCommand::Rescan) => {
-                // The socket refuses it while paused; this guards the queue. A
-                // paused watcher drops events, so no walk may record its run
-                // as covered: `resume` walks.
-                if self.runtime.paused.load(Ordering::Relaxed) {
-                    log::warn!("rescan refused: indexing is paused");
-                    return Ok(());
-                }
                 log::info!("rescan requested: reconciling the sources with the catalogue");
                 return self.walk_sources();
             }
@@ -720,9 +724,13 @@ impl WatchLoop<'_> {
 
     /// Send the versions worker one page of the catalogue, if it can take it.
     fn offer_history_page(&mut self) {
-        if self.history_has_room.swap(false, Ordering::Relaxed) {
-            self.history_pass_done =
-                send_history_page(&self.state, &self.history_tx, &mut self.history_cursor);
+        if self.history_has_room.load(Ordering::Relaxed) {
+            self.history_pass_done = send_history_page(
+                &self.state,
+                &self.history_tx,
+                &self.history_has_room,
+                &mut self.history_cursor,
+            );
         }
     }
 
@@ -920,6 +928,7 @@ fn rebuild(
 fn send_history_page(
     state: &State,
     history: &Sender<crate::history::HistoryEvent>,
+    has_room: &AtomicBool,
     cursor: &mut Option<String>,
 ) -> bool {
     const PAGE: usize = 256;
@@ -944,6 +953,8 @@ fn send_history_page(
         .filter(|(path, _, _)| crate::history::may_be_a_document(path))
         .collect();
     if !documents.is_empty() {
+        // Before the page: the worker raises it once it has taken this one.
+        has_room.store(false, Ordering::Relaxed);
         let _ = history.send(crate::history::HistoryEvent::Catalogued(documents));
     }
     done
