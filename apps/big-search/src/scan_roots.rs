@@ -139,18 +139,15 @@ fn personal_local_targets(target: &Path) -> Vec<PathBuf> {
     if is_rejected_system_target(target) {
         return Vec::new();
     }
+    if !looks_like_operating_system_root(target) {
+        return vec![target.to_path_buf()];
+    }
     let mut derived = windows_personal_targets(target);
     derived.extend(linux_home_targets(target));
     // Whoever wrote the disk chose its links: one on the way would bring in a
     // folder that none of these checks saw.
     derived.retain(|dir| std::fs::canonicalize(dir).is_ok_and(|real| real == *dir));
-    if !derived.is_empty() {
-        return derived;
-    }
-    if looks_like_operating_system_root(target) {
-        return Vec::new();
-    }
-    vec![target.to_path_buf()]
+    derived
 }
 
 fn windows_personal_targets(target: &Path) -> Vec<PathBuf> {
@@ -431,6 +428,9 @@ mod tests {
         for dir in [
             "home/.ssh/keys",
             "home/.cfg",
+            "disk/etc",
+            "disk/usr",
+            "disk/var",
             "disk/home/ana",
             "disk/Users/Ana",
         ] {
@@ -523,7 +523,9 @@ mod tests {
         let home = base.join("home");
         let local_photos_target = base.join("DataDisk/Photos");
         std::fs::create_dir_all(&home).unwrap();
-        std::fs::create_dir_all(&local_photos_target).unwrap();
+        // Folders named as a system's are, on a disk that holds no system.
+        std::fs::create_dir_all(local_photos_target.join("home/reforma")).unwrap();
+        std::fs::create_dir_all(local_photos_target.join("Users/Ana/Documents")).unwrap();
         symlink(&local_photos_target, home.join("photos")).unwrap();
 
         let roots = resolve_roots_with_mount_classifier(
@@ -534,10 +536,8 @@ mod tests {
         );
         let canonical_local_photos_target = std::fs::canonicalize(&local_photos_target).unwrap();
 
-        assert!(
-            roots.contains(&canonical_local_photos_target),
-            "plain local data accepted: {roots:?}"
-        );
+        let home = std::fs::canonicalize(&home).unwrap();
+        assert_eq!(roots, [canonical_local_photos_target, home]);
     }
 
     #[test]
