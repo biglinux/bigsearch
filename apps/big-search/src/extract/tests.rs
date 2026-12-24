@@ -1,3 +1,4 @@
+use super::epub::{MAX_EPUB_PARTS, epub_spine};
 use super::*;
 use std::io::Write;
 
@@ -108,6 +109,37 @@ fn html_page_indexed_as_text() {
     assert_eq!(page.declared_title.as_deref(), Some("Ata"));
     assert_eq!(page.prominent, ["Reunião"]);
     assert!(page.text.contains("Relatório"));
+}
+
+/// Expected values from the HTML standard: tag open state, comments and the
+/// numeric character reference table.
+#[test]
+fn html_comments_dropped_text_kept() {
+    for (html, text) in [
+        ("if a < b then <b>c</b>", "if a < b then c"),
+        ("1<2", "1<2"),
+        ("end <", "end <"),
+        ("x<!-- old <p>secret</p> text -->y", "xy"),
+        ("x<!-->y", "xy"),
+        ("x<!--->y", "xy"),
+        ("x<!-- never closed <p>y</p>", "x"),
+        ("don&#146;t &#x80;5 &#129;", "don\u{2019}t \u{20ac}5 \u{81}"),
+        ("a<!-- x --!>b", "ab"),
+        (
+            "<title>Using <!-- in HTML</title><p>body<!-- note -->",
+            "\nUsing <!-- in HTML\n\nbody",
+        ),
+        ("<textarea><!--</textarea>c", " <!-- c"),
+        ("<title/>a<!-- note -->b", "\nab"),
+        (
+            "&#0;&#xD800;&#x110000;&#99999999999;",
+            "\u{fffd}\u{fffd}\u{fffd}\u{fffd}",
+        ),
+        ("&#+65; &#x; &#;", "&#+65; &#x; &#;"),
+        ("&#159;&#160;&#127;", "\u{178}\u{a0}\u{7f}"),
+    ] {
+        assert_eq!(html_text(html), text, "{html}");
+    }
 }
 
 #[test]
@@ -407,6 +439,47 @@ fn epub_reads_spine_in_order() {
     );
 }
 
+/// A web page exported as a Word file, as web applications do.
+#[test]
+fn html_in_doc_reads_as_page() {
+    let dir = temporary_extract_dir("htmldoc");
+    let path = dir.join("relatorio.doc");
+    std::fs::write(
+        &path,
+        "\n<HTML xmlns:o=\"x\"><title>Notas</title><p>segredo</p></HTML>",
+    )
+    .unwrap();
+    let Described {
+        text,
+        declared_title,
+        ..
+    } = described(&path).unwrap();
+    assert_eq!(declared_title.as_deref(), Some("Notas"));
+    assert!(
+        text.contains("segredo") && !text.contains("xmlns"),
+        "{text:?}"
+    );
+}
+
+/// Guards: bound: a spine naming one long file over and over costs that file
+/// once, and an endless one stops at the limit.
+#[test]
+fn epub_spine_is_bounded() {
+    let long = "a".repeat(10_000);
+    let repeated = "<itemref idref=\"c\"/>".repeat(5_000);
+    let package =
+        format!(r#"<package><item id="c" href="{long}"/><spine>{repeated}</spine></package>"#);
+    assert_eq!(epub_spine(package.as_bytes()).1, [long]);
+
+    let (mut items, mut refs) = (String::new(), String::new());
+    for i in 0..=MAX_EPUB_PARTS {
+        items.push_str(&format!(r#"<item id="c{i}" href="{i}.xhtml"/>"#));
+        refs.push_str(&format!(r#"<itemref idref="c{i}"/>"#));
+    }
+    let package = format!("<package>{items}<spine>{refs}</spine></package>");
+    assert_eq!(epub_spine(package.as_bytes()).1.len(), MAX_EPUB_PARTS);
+}
+
 #[test]
 fn docx_page_split_by_rendered_break() {
     let dir = temporary_extract_dir("docxpages");
@@ -489,4 +562,27 @@ fn zip_entries_match_stored_bytes() {
     assert!(zip.by_name("Çü.xml").is_ok());
     assert!(zip_entry(&mut zip, "Çü.xml").is_err());
     assert!(zip_entry(&mut zip, "plain.xml").is_ok());
+}
+
+/// Bytes before the header do not make a document its own source.
+#[test]
+fn late_header_is_no_text() {
+    let dir = temporary_extract_dir("late-header");
+    let pdf = dir.join("scan.pdf");
+    std::fs::write(&pdf, "\n%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n").unwrap();
+    assert_eq!(content(&pdf), None);
+    let rtf = dir.join("letter.rtf");
+    std::fs::write(&rtf, "\n{\\rtf1 segredo}").unwrap();
+    assert_eq!(content(&rtf).as_deref().map(str::trim), Some("segredo"));
+}
+
+/// Guards: bound: looking for a repeated name compares it with every one before
+/// it, minutes of a CPU for a crafted element.
+#[test]
+fn repeated_attributes_read_plainly() {
+    let element = quick_xml::events::BytesStart::from_content(r#"c a="1" a="2" t="str""#, 1);
+    let names: Vec<_> = attributes(&element)
+        .map(|attribute| attribute.key.as_ref().to_owned())
+        .collect();
+    assert_eq!(names, ["a", "a", "t"]);
 }

@@ -557,3 +557,26 @@ fn newest_page_uses_mtime_index() {
         "{steps:?}"
     );
 }
+
+/// Guards: persisted data: rows of a pass that failed name work the index never
+/// got.
+#[test]
+fn failed_pass_leaves_no_rows() {
+    let dir = crate::test_env::scratch_dir("lsearch-failed-pass");
+    let db = dir.join("state.sqlite");
+    let path = Path::new("/d/a.txt");
+    let mut state = State::open(&db, NAME_NAMESPACE).unwrap();
+    for (fails, kept) in [(true, false), (false, true)] {
+        let passed = state.scan_pass(|state| {
+            state.set(path, 1, 1);
+            state.persist()?;
+            anyhow::ensure!(!fails, "the walk failed");
+            Ok(())
+        });
+        assert_eq!(passed.is_err(), fails);
+        assert_eq!(
+            State::open(&db, NAME_NAMESPACE).unwrap().contains(path),
+            kept
+        );
+    }
+}

@@ -83,6 +83,93 @@ fn paused_loop_keeps_history_events() {
     );
 }
 
+/// Saves past what one batch offers the versions worker are not lost: the
+/// worker is offered the catalogue again, once it holds them.
+#[test]
+fn dropped_saves_restart_history_pass() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let base = scratch_dir("bs-watch-history-overflow");
+    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
+    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let roots = [base.join("docs")];
+    for (saves, pass_done) in [(512, true), (513, false)] {
+        let (mut watch_loop, _tx, _history_rx) = stopping_loop(&base, &roots);
+        for save in 0..saves {
+            let path = roots[0].join(format!("{save}.odt"));
+            watch_loop.heard.hear(Ok(created(path.clone())));
+            watch_loop.heard.hear(Ok(created(path)));
+        }
+        let batch = watch_loop.heard.take().unwrap();
+        watch_loop.apply_batch(batch).unwrap();
+        assert_eq!(watch_loop.history_pass_done, pass_done, "{saves} saves");
+    }
+}
+
+/// A worker still busy with a page gets no other, and is offered the catalogue
+/// again after a file it had no place for.
+#[test]
+fn full_worker_paces_history_pass() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let base = scratch_dir("bs-watch-history-room");
+    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
+    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let roots = [base.join("docs")];
+    let (mut watch_loop, _tx, history_rx) = stopping_loop(&base, &roots);
+    for page in 0..2 {
+        for file in 0..256 {
+            let path = roots[0].join(format!("{page}-{file:03}.odt"));
+            watch_loop.state.set(&path, 1, 1);
+        }
+    }
+    watch_loop.state.persist().unwrap();
+    watch_loop.heard.offer_history_again();
+    watch_loop.handle(WatchMessage::Heard).unwrap();
+    assert!(!watch_loop.history_pass_done);
+    for (has_room, pages) in [(true, 1), (false, 0), (true, 1)] {
+        watch_loop
+            .history_has_room
+            .store(has_room, Ordering::Relaxed);
+        watch_loop.offer_history_page();
+        assert_eq!(history_rx.try_iter().count(), pages);
+        assert!(!watch_loop.history_has_room.load(Ordering::Relaxed));
+    }
+    // A page without documents never reaches the worker, which would not ask
+    // for the next.
+    let pictures = roots[0].join("zz.png");
+    watch_loop.state.set(&pictures, 1, 1);
+    watch_loop.state.persist().unwrap();
+    watch_loop.history_has_room.store(true, Ordering::Relaxed);
+    watch_loop.offer_history_page();
+    assert!(watch_loop.history_has_room.load(Ordering::Relaxed));
+}
+
+/// Files just saved wait fifteen minutes to be read again; their first versions
+/// do not.
+#[test]
+fn history_pass_runs_during_cooldown() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let base = scratch_dir("bs-watch-history-cooldown");
+    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
+    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let roots = [base.join("docs")];
+    let (mut watch_loop, tx, history_rx) = stopping_loop(&base, &roots);
+    watch_loop.state.set(&roots[0].join("a.odt"), 1, 1);
+    watch_loop.state.persist().unwrap();
+    watch_loop.history_pass_done = false;
+    watch_loop.content_backfill.request();
+    watch_loop.content_backfill.snooze_until = Some(Instant::now() + Duration::from_secs(900));
+    let stop = std::thread::spawn(move || {
+        std::thread::sleep(HISTORY_PASS_TICK * 2);
+        tx.send(WatchMessage::Stop(0)).unwrap();
+    });
+    assert!(matches!(
+        watch_loop.next_message().unwrap(),
+        WatchMessage::Stop(0)
+    ));
+    stop.join().unwrap();
+    assert_eq!(history_rx.try_iter().count(), 1);
+}
+
 /// A burst past [`MAX_PATHS`] collapses into the folders that hold its
 /// paths, a source standing for itself, and past [`MAX_FOLDERS`] into a walk
 /// of the sources, told apart from a kernel overflow; the loop is woken once
@@ -91,7 +178,7 @@ fn paused_loop_keeps_history_events() {
 fn heard_paths_collapse_then_rescan() {
     let root = PathBuf::from("/r");
     let (tx, rx) = std::sync::mpsc::channel();
-    let heard = Heard::new(vec![root.clone()], tx);
+    let heard = Heard::new(vec![root.clone()], tx.clone());
     let hear = |path: PathBuf| heard.hear(Ok(created(path)));
     let folders =
         |paths: &[&str]| -> BTreeSet<PathBuf> { paths.iter().map(PathBuf::from).collect() };
@@ -111,6 +198,15 @@ fn heard_paths_collapse_then_rescan() {
     }
     let batch = heard.take().unwrap();
     assert_eq!(batch.folders, folders(&["/r"]));
+
+    let nested = root.join("build/manual");
+    let nested_heard = Heard::new(vec![root.clone(), nested.clone()], tx);
+    nested_heard.hear(Ok(created(nested)));
+    for n in 0..MAX_PATHS {
+        nested_heard.hear(Ok(created(root.join("a").join(format!("f{n}")))));
+    }
+    let batch = nested_heard.take().unwrap();
+    assert_eq!(batch.folders, folders(&["/r/a", "/r/build/manual"]));
 
     for n in 0..=MAX_PATHS {
         hear(root.join(format!("d{}/f{n}", n % (MAX_FOLDERS + 1))));
@@ -161,6 +257,91 @@ fn collapsed_folder_reads_changes() {
     assert_eq!(size(&watch_loop), Some(6));
 }
 
+/// Guards: recovery: a pause handled after its resume was accepted still
+/// drops the run record, or a stop before the resume's walk leaves one that
+/// vouches for the changes dropped while paused.
+#[test]
+fn overtaken_pause_forgets_the_run() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let base = scratch_dir("bs-watch-overtaken-pause");
+    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
+    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let roots = [base.join("docs")];
+    let (mut watch_loop, _tx, _history_rx) = stopping_loop(&base, &roots);
+    let watch_list = State::empty(&base.join("state.db"), crate::catalogue::WATCH_NAMESPACE);
+    let inotify = start_inotify(std::sync::mpsc::channel().0, roots.to_vec()).unwrap();
+    watch_loop.watches = Watches::new(
+        inotify.watcher,
+        &watch_loop.runtime,
+        watch_list.unwrap(),
+        Some(7),
+    );
+    watch_loop.watches.record_run(SystemTime::now()).unwrap();
+    let recorded =
+        |watch_loop: &WatchLoop<'_>| saved_run_started(&watch_loop.watches.dirs, 7).is_some();
+    assert!(recorded(&watch_loop));
+    watch_loop
+        .handle(WatchMessage::ControlCommand(WatchControlCommand::Pause))
+        .unwrap();
+    assert!(!recorded(&watch_loop));
+
+    // Nor may a walk cut short, or a run that failed to watch a folder.
+    watch_loop.watches.record_run(SystemTime::now()).unwrap();
+    assert!(recorded(&watch_loop));
+    watch_loop.watches.walk_begins().unwrap();
+    assert!(!recorded(&watch_loop));
+    watch_loop.watches.failed.store(1, Ordering::Relaxed);
+    watch_loop.watches.record_run(SystemTime::now()).unwrap();
+    assert!(!recorded(&watch_loop));
+}
+
+/// Nothing heard while paused is indexed.
+#[test]
+fn pause_stops_indexing() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let base = scratch_dir("bs-watch-pause-indexing");
+    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
+    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let roots = [base.join("docs")];
+    std::fs::create_dir_all(&roots[0]).unwrap();
+    let file = roots[0].join("a.txt");
+    std::fs::write(&file, "alpha").unwrap();
+    let (mut watch_loop, _tx, _history_rx) = stopping_loop(&base, &roots);
+    for paused in [true, false] {
+        watch_loop.runtime.paused.store(paused, Ordering::Relaxed);
+        watch_loop.heard.hear(Ok(created(file.clone())));
+        watch_loop.handle(WatchMessage::Heard).unwrap();
+        assert_eq!(watch_loop.state.contains(&file), !paused);
+    }
+}
+
+/// A rebuild answered `ok` survives a pause that overtakes it.
+#[test]
+fn overtaken_rebuild_runs_on_resume() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let base = scratch_dir("bs-watch-rebuild-resume");
+    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
+    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let roots = [base.join("docs")];
+    std::fs::create_dir_all(&roots[0]).unwrap();
+    let (mut watch_loop, _tx, _history_rx) = stopping_loop(&base, &roots);
+    // A document the catalogue does not know, which only a rebuild clears.
+    let writer = watch_loop.writer.as_mut().unwrap();
+    writer
+        .add_document(tantivy::doc!(watch_loop.f.path => "/elsewhere/a.txt"))
+        .unwrap();
+    writer.commit().unwrap();
+    let mut documents_after = |paused, command| {
+        watch_loop.runtime.paused.store(paused, Ordering::Relaxed);
+        watch_loop
+            .handle(WatchMessage::ControlCommand(command))
+            .unwrap();
+        watch_loop.index.reader().unwrap().searcher().num_docs()
+    };
+    assert_eq!(documents_after(true, WatchControlCommand::Rebuild), 1);
+    assert_eq!(documents_after(false, WatchControlCommand::Resume), 0);
+}
+
 fn created(path: PathBuf) -> notify::Event {
     notify::Event::new(EventKind::Create(CreateKind::File)).add_path(path)
 }
@@ -194,8 +375,10 @@ fn stopping_loop<'a>(
         check_sources_at: None,
         content_backfill: ContentBackfill::new(Arc::default()),
         stop_status: None,
+        rebuild_on_resume: false,
         history_pass_done: true,
         history_cursor: None,
+        history_has_room: Arc::new(AtomicBool::new(true)),
         history_tx,
         origin_writer: origin::OriginWriter::disabled(),
         watches,

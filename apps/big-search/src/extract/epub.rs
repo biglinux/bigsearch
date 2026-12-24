@@ -8,7 +8,7 @@ use std::io::Read;
 use std::path::Path;
 
 /// Spine documents read from one EPUB, against a book built to be endless.
-const MAX_EPUB_PARTS: usize = 2_000;
+pub(super) const MAX_EPUB_PARTS: usize = 2_000;
 
 /// An EPUB's text, its chapters in reading order, and its `dc:title`.
 ///
@@ -20,27 +20,29 @@ pub(super) fn read_epub(path: &Path) -> Option<(String, Option<String>)> {
     }
     let mut zip = open_archive(path)?;
     let cap = max_extract_bytes();
-    let mut part = |name: &str, limit: usize| -> Option<String> {
+    // Chapters of markup alone yield no text, so the output cap never stops a
+    // spine of them; this bounds what the whole book may inflate, a part that
+    // turns out damaged included.
+    let mut inflate_budget = cap.saturating_mul(4);
+    let mut part = |name: &str| -> Option<String> {
         let mut entry = zip_entry(&mut zip, name).ok()?;
         let mut bytes = Vec::new();
-        entry
+        let read = entry
             .by_ref()
-            .take(limit as u64)
-            .read_to_end(&mut bytes)
-            .ok()?;
+            .take(cap.min(inflate_budget) as u64)
+            .read_to_end(&mut bytes);
+        inflate_budget -= bytes.len();
+        read.ok()?;
         Some(crate::extract::lossy_utf8(bytes))
     };
-    let container = part("META-INF/container.xml", cap)?;
+    let container = part("META-INF/container.xml")?;
     let opf_path = epub_package(container.as_bytes())?;
-    let opf = part(&opf_path, cap)?;
+    let opf = part(&opf_path)?;
     let base = opf_path.rsplit_once('/').map_or("", |(dir, _)| dir);
     let (title, spine) = epub_spine(opf.as_bytes());
     let mut text = String::new();
-    // Chapters of markup alone yield no text, so the output cap never stops a
-    // spine of them; this bounds what the whole book may inflate.
-    let mut inflate_budget = cap.saturating_mul(2);
     let mut seen = std::collections::HashSet::new();
-    for href in spine.iter().take(MAX_EPUB_PARTS) {
+    for href in &spine {
         if !seen.insert(href.as_str()) {
             continue;
         }
@@ -49,12 +51,11 @@ pub(super) fn read_epub(path: &Path) -> Option<(String, Option<String>)> {
         } else {
             format!("{base}/{}", percent_decoded(href))
         };
-        if let Some(chapter) = part(&name, cap.min(inflate_budget)) {
-            inflate_budget -= chapter.len().min(inflate_budget);
+        if let Some(chapter) = part(&name) {
             text.push_str(&html_text(&chapter));
             text.push('\n');
         }
-        if text.len() >= cap || inflate_budget == 0 {
+        if text.len() >= cap {
             truncate_to_char_boundary(&mut text, cap);
             break;
         }
@@ -68,8 +69,7 @@ fn local_name(e: &quick_xml::events::BytesStart<'_>) -> String {
 }
 
 fn xml_attribute(e: &quick_xml::events::BytesStart<'_>, name: &str) -> Option<String> {
-    e.attributes()
-        .flatten()
+    crate::extract::attributes(e)
         .find(|a| a.key.local_name().as_ref() == name)
         .map(|a| decode_entities(a.value.into_owned()))
 }
@@ -91,8 +91,9 @@ fn epub_package(container: &[u8]) -> Option<String> {
     }
 }
 
-/// A package document's `dc:title` and its spine: the chapter files in reading order.
-fn epub_spine(opf: &[u8]) -> (Option<String>, Vec<String>) {
+/// A package document's `dc:title` and its spine: the chapter files in reading
+/// order, at most [`MAX_EPUB_PARTS`] and each manifest item once.
+pub(super) fn epub_spine(opf: &[u8]) -> (Option<String>, Vec<String>) {
     use quick_xml::events::Event;
     let mut reader = quick_xml::Reader::from_reader(opf);
     let mut buf = Vec::new();
@@ -130,7 +131,8 @@ fn epub_spine(opf: &[u8]) -> (Option<String>, Vec<String>) {
     }
     let spine = order
         .iter()
-        .filter_map(|id| hrefs.get(id).cloned())
+        .filter_map(|id| hrefs.remove(id))
+        .take(MAX_EPUB_PARTS)
         .collect();
     (title, spine)
 }

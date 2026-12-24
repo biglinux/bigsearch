@@ -42,18 +42,27 @@ impl Heard {
     /// Add one event, and wake the loop when it is the first since the loop
     /// last took the batch.
     pub(super) fn hear(&self, watcher_result: notify::Result<notify::Event>) {
+        self.add(|batch| match watcher_result {
+            Ok(event) => batch.ingest(event, &self.roots),
+            // A failed read of the kernel's queue loses what it held.
+            Err(error) => {
+                log::warn!("inotify read failed: {error}");
+                batch.give_up_paths(Rescan::Overflowed);
+            }
+        });
+    }
+
+    /// Have the versions worker offered the catalogue again: it had no place
+    /// for a file.
+    pub(super) fn offer_history_again(&self) {
+        self.add(|batch| batch.history_overflow = true);
+    }
+
+    fn add(&self, change: impl FnOnce(&mut WatchBatch)) {
         let first = {
             let mut batch = self.batch.lock().unwrap_or_else(PoisonError::into_inner);
             let first = batch.is_none();
-            let batch = batch.get_or_insert_with(WatchBatch::new);
-            match watcher_result {
-                Ok(event) => batch.ingest(event, &self.roots),
-                // A failed read of the kernel's queue loses what it held.
-                Err(error) => {
-                    log::warn!("inotify read failed: {error}");
-                    batch.give_up_paths(Rescan::Overflowed);
-                }
-            }
+            change(batch.get_or_insert_with(WatchBatch::new));
             first
         };
         if first {
@@ -96,6 +105,9 @@ pub(super) struct WatchBatch {
     /// Renames as reported pairs: the save that usually follows replaces the
     /// inode, so the destination alone would lose the document's past.
     pub(super) history_renames: Vec<(PathBuf, PathBuf)>,
+    /// Set when a save was left out of `history_paths`: the versions worker is
+    /// then offered the catalogue again.
+    pub(super) history_overflow: bool,
 }
 
 impl WatchBatch {
@@ -108,6 +120,7 @@ impl WatchBatch {
             origin_overflow: false,
             history_paths: HashSet::new(),
             history_renames: Vec::new(),
+            history_overflow: false,
         }
     }
 
@@ -160,10 +173,13 @@ impl WatchBatch {
     fn remember_history_path(&mut self, path: PathBuf) {
         // Filtered here: most changes are not documents, and each would cost a
         // clone and a channel send to reject in the worker.
-        if self.history_paths.len() < Self::HISTORY_LIMIT
-            && crate::history::may_be_a_document(&path)
-        {
+        if !crate::history::may_be_a_document(&path) {
+            return;
+        }
+        if self.history_paths.len() < Self::HISTORY_LIMIT || self.history_paths.contains(&path) {
             self.history_paths.insert(path);
+        } else {
+            self.history_overflow = true;
         }
     }
 
@@ -193,7 +209,10 @@ impl WatchBatch {
             // The walk of a folder reads what changed in it; a source itself
             // has no folder to stand for it.
             let folder = match path.parent() {
-                Some(parent) if roots.iter().any(|root| parent.starts_with(root)) => {
+                Some(parent)
+                    if !roots.contains(&path)
+                        && roots.iter().any(|root| parent.starts_with(root)) =>
+                {
                     parent.to_path_buf()
                 }
                 _ => path,

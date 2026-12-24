@@ -328,7 +328,9 @@ Symlinks are never followed during the walk. With `follow_symlinks` on (off by
 default), a symlinked folder at the top of a root is resolved into a root of
 its own by `scan_roots::resolve_roots_with_policy`: a target on anything but a
 known local filesystem is skipped, and under the default `personal-local`
-policy so are operating-system trees. The walk runs at background priority
+policy so are operating-system trees and anything under a hidden folder. The
+default does not reach a removable or network source, whose links somebody else
+may have written: those need `follow_symlinks` of their own. The walk runs at background priority
 (section 7).
 
 ## 5. Watch
@@ -378,7 +380,12 @@ read once (`content_dedupe.rs`).
 | EPUB | container, package and spine chapters, read as HTML |
 | `eml` | headers and the plain or HTML body: MIME parts, base64, quoted-printable, RFC 2047 (`extract_mail.rs`) |
 | RTF | control words, `\'hh` and `\u` escapes, skipped destinations (`extract_rtf.rs`) |
-| `doc` | refused past `office_max_mb`; OLE2 through the `antiword` subprocess, an RTF file saved as `.doc` through the RTF reader, plain text as text |
+| `doc` | refused past `office_max_mb`; OLE2 through the `antiword` subprocess |
+
+A document that opens as a PDF, an RTF file, a web page or OLE2 goes to that
+reader whatever its extension says, except a page under a text extension, which
+is indexed as its source. One that declares no type is read as plain text when
+the reader of its extension finds nothing (`extract::read_document`).
 
 Every indexed file is untrusted input. Subprocesses get argv arrays, never a
 shell, a null stdin and a capped stdout, with `RLIMIT_AS`, a CPU-time limit and
@@ -435,9 +442,7 @@ against 1.5 ms in-process.
 ### Word 97-2003 through `antiword`
 
 OLE2 is a compound binary format, not zip and XML. `antiword -m UTF-8.txt -w 0`
-runs through the same runner as `pdftotext`. The file is told by its first
-bytes: OLE2 goes to `antiword`, RTF (which Word also saves as `.doc`) to the RTF
-reader. Against `catdoc`, on 19 Word files and 31 saved by LibreOffice, with
+runs through the same runner as `pdftotext`. Against `catdoc`, on 19 Word files and 31 saved by LibreOffice, with
 LibreOffice's text as reference: `antiword` recall 0.99 and 1.00, accented words
 243 of 246 and 10,842 of 10,858; `catdoc` 0.88 and 0.00 (empty on every
 LibreOffice file), 188 of 246, and it reads the text as Cyrillic without
@@ -541,7 +546,9 @@ it. Since the work runs slower and waits for idle CPU, extraction is bounded by
 CPU time (`RLIMIT_CPU`: `pdf_timeout_secs` scaled by 1024/512), not wall-clock
 time: a PDF waiting its turn on a busy machine must not be killed and recorded
 as having no text. The wall-clock deadline, three times that, only catches hangs
-such as a stalled network mount.
+such as a stalled network mount: at each deadline an extractor that ran,
+waited for a CPU or read anything gets another, up to its CPU limit. Without a pidfd
+(`timeout(1)` stands in) the deadline stops a slow one too.
 
 ## 8. State
 
@@ -735,8 +742,9 @@ D-Bus. `deny.toml` admits crates.io only, and `Cargo.lock` is committed.
   the device number, so it serves only to reach a file's rows under other
   paths. It never keeps a version of a file reached through a folder
   replaced by a link, and checks a reindex again before it reads.
-- Extraction subprocesses get argv arrays, never `sh -c`; a failure or a
-  timeout skips the file and is logged, and never stops the daemon.
+- Extraction subprocesses get argv arrays, never `sh -c`. One that fails or
+  reaches a limit leaves the file with the text it had written, and never stops
+  the daemon; a hang is logged.
 - The socket lives in `$XDG_RUNTIME_DIR`, mode `0600`, `AF_UNIX` only, same UID.
 - No network, and logs carry paths and counts, never file contents.
 - The systemd user unit (`packaging/big-search.service`) runs with
@@ -744,11 +752,14 @@ D-Bus. `deny.toml` admits crates.io only, and `Cargo.lock` is committed.
   only the data folder (`~/.local/share/big-search`) and the socket folder
   (`%t/biglinux`), both created by a pre-start step outside the sandbox. A
   parser compromised by an indexed file must not be able to write user units,
-  `.desktop` files or D-Bus service files that run outside it. The unit also
+  `.desktop` files or D-Bus service files that run outside it. Of the runtime
+  directory it sees only that socket folder (`TemporaryFileSystem=`), so no
+  other program's socket, a datagram one included. The unit also
   sets `ProtectControlGroups=private` (the daemon writes only its own delegated
   subtree), `NoNewPrivileges=yes`, `RestrictAddressFamilies=AF_UNIX`,
   `SystemCallFilter=@system-service` minus `@privileged @mount @reboot @swap
-  @obsolete`, `MemoryDenyWriteExecute=yes`, `RestrictNamespaces=yes`,
+  @obsolete`, `connect` and `io_uring_setup` (no reaching the session bus or
+  the user manager, which run commands outside it), `MemoryDenyWriteExecute=yes`, `RestrictNamespaces=yes`,
   `LockPersonality=yes` and `PrivateTmp=yes`.
 - The daemon never writes `config.toml` or the user ignore file; the CLI seeds
   them.

@@ -1,9 +1,11 @@
 //! What lies outside the index: hidden paths, the built-in and personal ignore
 //! rules every source shares, and the ignore files of each folder.
 
+use crate::extract::{open_regular, open_regular_with};
 use anyhow::{Context, Result};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::ffi::OsStr;
+use std::io::Read as _;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -11,20 +13,17 @@ use std::sync::{Arc, OnceLock};
 /// Built-in excludes (build artifacts, vendored deps, generated/lock files) applied
 /// regardless of whether a dir is a git repo. Users extend/override these in
 /// `~/.config/big-search/ignore` (gitignore syntax; `!pattern` re-includes).
+/// A folder is named once, without a `**/name/**` line: nothing inside a folder
+/// left out is ever asked about, and a `!name/` line of the user's then brings
+/// back what it holds too.
 pub(super) const DEFAULT_IGNORE: &str = "\
 # big-search default ignores: edit ~/.config/big-search/ignore to customize.
 target/
-**/target/**
 node_modules/
-**/node_modules/**
 dist/
-**/dist/**
 build/
-**/build/**
 out/
-**/out/**
 vendor/
-**/vendor/**
 AppData/
 ProgramData/
 Program Files/
@@ -35,25 +34,15 @@ System Volume Information/
 Recovery/
 EFI/
 __pycache__/
-**/__pycache__/**
 .venv/
-**/.venv/**
 venv/
-**/venv/**
 bower_components/
-**/bower_components/**
 .next/
-**/.next/**
 .nuxt/
-**/.nuxt/**
 .svelte-kit/
-**/.svelte-kit/**
 .gradle/
-**/.gradle/**
 .tox/
-**/.tox/**
 coverage/
-**/coverage/**
 *.lock
 package-lock.json
 yarn.lock
@@ -117,16 +106,24 @@ pub fn seed_user_ignore() {
 ///
 /// # Errors
 ///
-/// Returns an error when the file or its folder cannot be written.
+/// Returns an error when the file or its folder cannot be written, and when
+/// the user's file exists but cannot be read: the rules written before, if any,
+/// stay.
 pub fn write_effective_ignore() -> Result<String> {
     let path = crate::config::effective_ignore();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
     let mut content = String::from(DEFAULT_IGNORE);
-    if let Ok(user) = std::fs::read_to_string(crate::config::user_ignore()) {
-        content.push_str("\n# --- user overrides ---\n");
-        content.push_str(&user);
+    let user = crate::config::user_ignore();
+    match std::fs::read(&user) {
+        Ok(rules) => {
+            content.push_str("\n# --- user overrides ---\n");
+            // A byte that is not UTF-8 spoils its own line, not the others.
+            content.push_str(&String::from_utf8_lossy(&rules));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).with_context(|| format!("read {}", user.display())),
     }
     std::fs::write(&path, &content).context("write effective ignore")?;
     Ok(content)
@@ -339,10 +336,10 @@ fn walk_down(
 /// folder's first.
 #[derive(Clone, Default)]
 struct FolderFiles {
-    dot_ignores: Vec<Arc<Gitignore>>,
+    dot_ignores: Vec<Arc<IgnoreFile>>,
     /// The `.gitignore` files up to the root of the work tree, then its
     /// `info/exclude`; empty outside a work tree, as git reads them.
-    gitignores: Vec<Arc<Gitignore>>,
+    gitignores: Vec<Arc<IgnoreFile>>,
     /// Where a path below the work tree's root starts, for the global
     /// excludes; `None` outside a work tree.
     work_tree_len: Option<usize>,
@@ -367,9 +364,26 @@ impl FolderFiles {
     fn enter(&self, dir: &Path) -> Option<Self> {
         let root = work_tree_root(dir);
         let work_tree_root = root.is_some();
-        let dot_ignore = read_ignore_file(dir, &dir.join(".ignore"));
+        // A work tree inside another (a submodule, a nested clone) has only its
+        // own git rules.
+        let gitignores_above = if work_tree_root {
+            &[][..]
+        } else {
+            &self.gitignores
+        };
+        let mut left = MAX_IGNORE_BYTES;
+        for file in self.dot_ignores.iter().chain(gitignores_above) {
+            left = left.saturating_sub(file.bytes);
+        }
+        let mut read = |file: &Path, flags| {
+            let rules = read_ignore_file(dir, file, flags, left)?;
+            left = left.saturating_sub(rules.bytes);
+            Some(rules)
+        };
+        let dot_ignore = read(&dir.join(".ignore"), 0);
         let gitignore = if work_tree_root || self.work_tree_len.is_some() {
-            read_ignore_file(dir, &dir.join(".gitignore"))
+            // Git reads no `.gitignore` through a link.
+            read(&dir.join(".gitignore"), libc::O_NOFOLLOW)
         } else {
             None
         };
@@ -381,12 +395,10 @@ impl FolderFiles {
             files.dot_ignores.insert(0, rules);
         }
         if work_tree_root {
-            // A work tree inside another (a submodule, a nested clone) has
-            // only its own git rules.
             files.gitignores.clear();
             if let Some(WorkTreeRoot::Git { dot_git_is_file }) = root {
                 let exclude = git_common_dir(dir, dot_git_is_file).join("info/exclude");
-                files.gitignores.extend(read_ignore_file(dir, &exclude));
+                files.gitignores.extend(read(&exclude, 0));
             }
             files.work_tree_len = Some(below_offset(dir));
         }
@@ -414,28 +426,62 @@ impl FolderFiles {
     }
 }
 
-fn first_opinion(files: &[Arc<Gitignore>], path: &Path, is_dir: bool) -> Option<bool> {
+fn first_opinion(files: &[Arc<IgnoreFile>], path: &Path, is_dir: bool) -> Option<bool> {
     files
         .iter()
-        .map(|rules| rules.matched(path, is_dir))
+        .map(|file| file.rules.matched(path, is_dir))
         .find(|matched| !matched.is_none())
         .map(|matched| matched.is_ignore())
 }
 
-/// The rules of an ignore file, matched below `dir`; `None` when there is no
-/// such file or it holds no rule.
-fn read_ignore_file(dir: &Path, file: &Path) -> Option<Arc<Gitignore>> {
-    if !file.is_file() {
-        return None;
+/// Most bytes of ignore files that speak for one folder, its own and those of
+/// the folders above. Compiled rules take many times the memory of their text,
+/// each name is matched against all of them, and any folder scanned may hold
+/// such files.
+const MAX_IGNORE_BYTES: usize = 256 * 1024;
+
+/// The rules of one ignore file and the bytes they were read from.
+struct IgnoreFile {
+    rules: Gitignore,
+    bytes: usize,
+}
+
+/// The rules of an ignore file, opened with `flags` and matched below `dir`;
+/// `None` when there is no such file or its first `limit` bytes hold no rule.
+fn read_ignore_file(
+    dir: &Path,
+    file: &Path,
+    flags: libc::c_int,
+    limit: usize,
+) -> Option<Arc<IgnoreFile>> {
+    let mut bytes = Vec::new();
+    let read = open_regular_with(file, flags)
+        .ok()?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes);
+    if let Err(error) = read {
+        log::warn!("{}: {error}", file.display());
     }
+    if bytes.len() > limit {
+        log::warn!(
+            "{}: only the rules in its first {limit} bytes apply",
+            file.display()
+        );
+        // The line the limit cuts would be another rule.
+        bytes.truncate(memchr::memrchr(b'\n', &bytes).unwrap_or(0));
+    }
+    // A byte that is not UTF-8 spoils its own line, not the others.
+    let rules = String::from_utf8_lossy(&bytes);
     let mut builder = GitignoreBuilder::new(dir);
-    // A line that does not parse leaves the others in force, as in the walk.
-    let _ = builder.add(file);
-    builder
-        .build()
-        .ok()
-        .filter(|rules| !rules.is_empty())
-        .map(Arc::new)
+    for line in rules.trim_prefix('\u{feff}').lines() {
+        // A line that does not parse leaves the others in force.
+        let _ = builder.add_line(None, line);
+    }
+    let rules = builder.build().ok().filter(|rules| !rules.is_empty())?;
+    Some(Arc::new(IgnoreFile {
+        rules,
+        bytes: bytes.len(),
+    }))
 }
 
 /// The global git excludes file, compiled at `.` and matched below the root of
@@ -477,7 +523,7 @@ fn git_common_dir(work_tree: &Path, dot_git_is_file: bool) -> PathBuf {
     if !dot_git_is_file {
         return dot_git;
     }
-    let Some(git_dir) = std::fs::read_to_string(&dot_git).ok().and_then(|text| {
+    let Some(git_dir) = read_git_pointer(&dot_git).and_then(|text| {
         text.lines()
             .find_map(|line| line.strip_prefix("gitdir:"))
             .map(|named| work_tree.join(named.trim()))
@@ -485,10 +531,24 @@ fn git_common_dir(work_tree: &Path, dot_git_is_file: bool) -> PathBuf {
         return dot_git;
     };
     // A submodule's git folder holds its own files and no `commondir`.
-    match std::fs::read_to_string(git_dir.join("commondir")) {
-        Ok(common) => git_dir.join(common.trim()),
-        Err(_) => git_dir,
+    match read_git_pointer(&git_dir.join("commondir")) {
+        Some(common) => git_dir.join(common.trim()),
+        None => git_dir,
     }
+}
+
+/// Longest `.git` or `commondir` file read: one path and its `gitdir:` label.
+const MAX_GIT_POINTER_BYTES: u64 = 8 * 1024;
+
+/// The text of a file by which git names a folder. Any folder scanned may hold
+/// one, and it may name any path.
+fn read_git_pointer(file: &Path) -> Option<String> {
+    let mut text = String::new();
+    open_regular(file)?
+        .take(MAX_GIT_POINTER_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
+    Some(text)
 }
 
 /// Where the ignore rules are anchored for `path`: the source holding it, so a

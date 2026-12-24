@@ -8,7 +8,6 @@
 use anyhow::{Context, Result};
 use rusqlite::params;
 
-use super::store::now_secs;
 use super::{History, Reason};
 
 /// Most of the budget one document may hold.
@@ -17,6 +16,9 @@ use super::{History, Reason};
 /// and evicts the small letter somebody actually wanted back. Age alone is the
 /// wrong yardstick when sizes differ a thousandfold.
 const MAX_BUDGET_SHARE_PERCENT: u64 = 10;
+
+const HOUR: i64 = 60 * 60;
+const DAY: i64 = 24 * HOUR;
 
 /// The rows that actually cost space: every version except the newest of its
 /// document, which shares the live file's blocks.
@@ -29,18 +31,18 @@ impl History {
     ///
     /// Ten presses of Ctrl+S in five minutes are ten nearly identical versions,
     /// and keeping "the newest ten" would throw away yesterday's, the one that
-    /// mattered. So: the last hour keeps one, today keeps one per hour, this
-    /// week one per day, then one per week. The count is a ceiling that is
-    /// rarely reached.
-    pub(super) fn prune_file(&self, file_id: i64) -> Result<()> {
+    /// mattered. So: the last day keeps one per clock hour, this week one per
+    /// day, then one per week. The hours take at most half of the count, or a day
+    /// of work would push out the days before it.
+    pub(super) fn prune_file(&self, file_id: i64, now: i64) -> Result<()> {
         let Some(conn) = &self.conn else {
             return Ok(());
         };
         let mut kept: Vec<(i64, String)> = Vec::new();
         let mut dropped: Vec<(i64, String)> = Vec::new();
         let mut seen_buckets: Vec<i64> = Vec::new();
-        let now = now_secs();
-        let oldest_allowed = now - i64::from(self.keep_days) * 24 * 60 * 60;
+        let mut kept_hours = 0;
+        let oldest_allowed = now - i64::from(self.keep_days) * DAY;
 
         let mut statement = conn.prepare(
             "SELECT id, saved_at, object, reason FROM versions
@@ -52,6 +54,10 @@ impl History {
             })?
             .collect::<rusqlite::Result<_>>()?;
         let oldest_index = rows.len().saturating_sub(1);
+        // Age counts from the save that replaced a version, not from the one
+        // that made it: the text of a letter untouched for a year is the only
+        // way back the moment somebody saves over it.
+        let mut replaced_at = now;
 
         for (index, (id, saved_at, object, reason)) in rows.into_iter().enumerate() {
             // The newest is never dropped, whatever its age: a document nobody
@@ -71,8 +77,18 @@ impl History {
             // stays as the undo, and hourly thinning would drop it.
             let is_the_undo = Reason::parse(&reason) == Reason::BeforeRestore;
             let bucket = time_bucket(now, saved_at);
-            let too_old = saved_at < oldest_allowed;
-            let too_many = kept.len() >= self.keep_versions as usize;
+            let too_old = replaced_at < oldest_allowed;
+            replaced_at = saved_at;
+            // Not one of a clock set back since, whose date is to come.
+            let of_last_day = (0..DAY).contains(&(now - saved_at));
+            // Yesterday's last version already stands for its day: as one of the
+            // hours, today's would push it out before it is a day old.
+            let ends_its_day = of_last_day
+                && saved_at / DAY != now / DAY
+                && !seen_buckets.contains(&day_bucket(saved_at));
+            let is_an_hour = of_last_day && !ends_its_day;
+            let too_many = kept.len() >= self.keep_versions as usize
+                || (is_an_hour && kept_hours >= self.keep_versions.div_ceil(2));
             if newest
                 || (!too_old
                     && (first_ever
@@ -80,6 +96,10 @@ impl History {
                         || (!too_many && !seen_buckets.contains(&bucket))))
             {
                 seen_buckets.push(bucket);
+                if ends_its_day {
+                    seen_buckets.push(day_bucket(saved_at));
+                }
+                kept_hours += u32::from(is_an_hour);
                 kept.push((id, object));
             } else {
                 dropped.push((id, object));
@@ -165,7 +185,7 @@ impl History {
         Ok(total.max(0) as u64)
     }
 
-    /// The oldest superseded versions, enough of them to cover `bytes`, in one
+    /// The versions replaced longest ago, enough of them to cover `bytes`, in one
     /// query rather than a full-table sum per version evicted.
     pub(super) fn oldest_versions_totaling(&self, bytes: u64) -> Result<Vec<(i64, String)>> {
         let Some(conn) = &self.conn else {
@@ -173,7 +193,10 @@ impl History {
         };
         let mut statement = conn.prepare(&format!(
             "SELECT v.id, v.object, v.size FROM versions v
-              WHERE {NOT_THE_NEWEST} ORDER BY v.saved_at ASC"
+              WHERE {NOT_THE_NEWEST}
+              ORDER BY (SELECT MIN(newer.saved_at) FROM versions newer
+                         WHERE newer.file_id = v.file_id
+                           AND (newer.saved_at, newer.id) > (v.saved_at, v.id)), v.saved_at"
         ))?;
         let rows = statement.query_map([], |row| {
             Ok((
@@ -256,22 +279,23 @@ impl History {
 
 /// Which coarse slot in time a version falls in, so only one is kept per slot.
 ///
-/// Hours today, days this week, weeks after that. Older versions are worth
-/// keeping further apart: nobody wants the eleven o'clock and the noon copies of
-/// something they wrote three weeks ago.
+/// Clock hours for the last day, days this week, weeks after that: fixed slots,
+/// since one that moved with `now` would be shared with each new save. Older
+/// versions are worth keeping further apart: nobody wants the eleven o'clock and
+/// the noon copies of something they wrote three weeks ago.
 fn time_bucket(now: i64, saved_at: i64) -> i64 {
-    const HOUR: i64 = 3600;
-    const DAY: i64 = 24 * HOUR;
-    let age = (now - saved_at).max(0);
-    if age < HOUR {
-        0
-    } else if age < DAY {
-        1 + saved_at / HOUR
+    let age = now - saved_at;
+    if age < DAY {
+        saved_at / HOUR
     } else if age < 7 * DAY {
-        1_000_000 + saved_at / DAY
+        day_bucket(saved_at)
     } else {
         2_000_000 + saved_at / (7 * DAY)
     }
+}
+
+fn day_bucket(saved_at: i64) -> i64 {
+    1_000_000 + saved_at / DAY
 }
 
 #[cfg(test)]
@@ -282,7 +306,7 @@ mod tests {
     /// yesterday's version, which sits in a slot of its own.
     #[test]
     fn save_burst_keeps_yesterday() {
-        let now = 1_800_000_000;
+        let now = 1_800_000_000 + HOUR / 2;
         let burst: Vec<i64> = (0..10).map(|minute| now - minute * 30).collect();
         let buckets: Vec<i64> = burst.iter().map(|at| time_bucket(now, *at)).collect();
         assert!(
@@ -298,8 +322,6 @@ mod tests {
     #[test]
     fn versions_thin_out_with_age() {
         let now = 1_800_000_000;
-        const HOUR: i64 = 3600;
-        const DAY: i64 = 24 * HOUR;
         // Two saves three hours ago and two hours ago are different slots.
         assert_ne!(
             time_bucket(now, now - 3 * HOUR),

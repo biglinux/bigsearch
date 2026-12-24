@@ -414,6 +414,7 @@ fn run_extraction_worker(
             continue;
         };
         let (mtime, size) = catalogue::meta_pair(&metadata);
+        let mut unreadable = false;
         // Only a regular file is read: a link would duplicate its target's body.
         // The descriptor is held through the extraction: while it is open no
         // other process can take a write lease, so no reader below skips the file.
@@ -435,13 +436,18 @@ fn run_extraction_worker(
                 busy += 1;
                 continue;
             }
-            Err(extract::Unopened::Refused) => None,
+            Err(extract::Unopened::NotAFile) => None,
+            Err(extract::Unopened::Unreadable) => {
+                unreadable = true;
+                None
+            }
         };
         let _ = tx.send(ContentResult {
             path,
             mtime,
             size,
             body,
+            unreadable,
         });
     }
     busy
@@ -494,6 +500,11 @@ fn write_content_results(
             upsert_with_body(writer, f, &result.path, &body)?;
             indexed += 1;
             uncommitted = true;
+        } else if !result.unreadable {
+            // What it held before must not answer for it. Without a row there
+            // was most likely no document, and the delete waits for a commit.
+            writer.delete_term(crate::scan::path_term(f.path, &result.path));
+            uncommitted |= content_state.contains(&result.path);
         }
         content_state.set(&result.path, result.mtime, result.size);
         since_checkpoint += 1;
@@ -596,12 +607,13 @@ pub(crate) fn mark_content_stale(path: &Path) -> Result<()> {
     content_state.persist()
 }
 
-/// Forgets every content state row, so every file is extracted again.
+/// Forgets every content state row but those of the folders `kept` and below,
+/// so every other file is extracted again.
 ///
 /// # Errors
 ///
 /// Returns an error when the content state cannot be cleared.
-pub fn clear_content_state() -> Result<()> {
+pub fn clear_content_state(kept: &[PathBuf]) -> Result<()> {
     // These rows are the only thing referencing the content documents, so
     // dropping them is exactly what strands documents. Re-arm the sweep.
     crate::index::clear_unreferenced_pruned(&crate::config::content_index_dir());
@@ -609,7 +621,7 @@ pub fn clear_content_state() -> Result<()> {
         &crate::config::state_db_path(),
         crate::catalogue::CONTENT_NAMESPACE,
     );
-    content_state.clear();
+    content_state.clear_except(kept);
     content_state.persist()?;
     let mut signatures = ContentSignatures::load(crate::config::content_signature_path());
     signatures.clear();
@@ -864,6 +876,9 @@ struct ContentResult {
     mtime: i64,
     size: u64,
     body: Option<String>,
+    /// It could not be opened, which says nothing of its text: what was read
+    /// before stays.
+    unreadable: bool,
 }
 
 /// Replace a content doc with one carrying path + body.

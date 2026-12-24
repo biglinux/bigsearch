@@ -7,11 +7,14 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
 
-use super::disk::{clone_file, disk_capacity, low_disk_threshold, recovered_disk_target};
+use super::disk::{
+    clone_file, disk_capacity, low_disk_threshold, recovered_disk_target, shortfall,
+};
 use super::store::{Kept, all_rows, kept_at, now_secs, park};
 use super::{Reason, SharedHistory, Support, Unavailable};
 
@@ -143,6 +146,8 @@ fn note_presence(
 /// What the worker is waiting to save, and until when.
 pub struct Pending {
     deadlines: HashMap<PathBuf, std::time::Instant>,
+    /// A file found no place and is not waiting.
+    refused: bool,
     limit: usize,
 }
 
@@ -154,6 +159,7 @@ impl Pending {
     pub fn new() -> Self {
         Self {
             deadlines: HashMap::new(),
+            refused: false,
             limit: Self::LIMIT,
         }
     }
@@ -165,10 +171,16 @@ impl Pending {
     /// the file has been quiet.
     pub fn note(&mut self, path: PathBuf, wait: std::time::Duration) {
         if self.deadlines.len() >= self.limit && !self.deadlines.contains_key(&path) {
+            self.refused = true;
             return;
         }
         self.deadlines
             .insert(path, std::time::Instant::now() + wait);
+    }
+
+    /// Whether a page of the catalogue fits beside the saves heard meanwhile.
+    fn has_room(&self) -> bool {
+        self.deadlines.len() < self.limit / 2
     }
 
     /// Ready paths, oldest first, removed only when consumed by the worker.
@@ -299,26 +311,22 @@ fn watch_free_space(history: &SharedHistory) -> Result<()> {
     }
     history.lock().paused_for_space = true;
     log::info!("little disk space left: giving kept versions back");
-    let (available, target) = give_space_back(history, capacity.available_bytes, cost)?;
-    if available >= target {
+    if give_space_back(history, capacity.available_bytes, cost)? {
         history.lock().paused_for_space = false;
     }
     Ok(())
 }
 
 /// Drop the oldest versions until the disk is back at the recovered target,
-/// or nothing more comes back. Returns the free space and the target it ended
-/// at.
-fn give_space_back(history: &SharedHistory, mut available: u64, cost: u64) -> Result<(u64, u64)> {
-    let mut target = recovered_disk_target(cost);
-    while available < target {
+/// or nothing more comes back. Returns whether it got there.
+fn give_space_back(history: &SharedHistory, mut available: u64, cost: u64) -> Result<bool> {
+    let mut missing = shortfall(available, cost);
+    while missing > 0 {
         // Asked for the shortfall, not for one version: but the disk is
         // measured again after each batch, because a version only frees the
         // blocks it does *not* share with the live file. Its size is a
         // ceiling on what comes back, never the amount.
-        let dropped = history
-            .lock()
-            .oldest_versions_totaling(target - available)?;
+        let dropped = history.lock().oldest_versions_totaling(missing)?;
         if dropped.is_empty() {
             break;
         }
@@ -330,17 +338,24 @@ fn give_space_back(history: &SharedHistory, mut available: u64, cost: u64) -> Re
             break; // nothing came back; stop rather than spin
         }
         available = now.available_bytes;
-        // Fewer versions lower what they need left free.
-        target = recovered_disk_target(history.lock().total_bytes()?);
+        missing = shortfall(available, history.lock().total_bytes()?);
     }
-    Ok((available, target))
+    Ok(missing == 0)
 }
 
 /// Run the versions worker until the sender goes away.
 ///
 /// Its own thread on purpose: the search must never wait for a version, and a
 /// failure here must never be able to stop the watcher.
-pub fn run_worker(history: &SharedHistory, events: std::sync::mpsc::Receiver<HistoryEvent>) {
+///
+/// `has_room` is raised while the worker can take a page of the catalogue, and
+/// `offer_again` called, once it can, after a file it had no place for.
+pub fn run_worker(
+    history: &SharedHistory,
+    events: std::sync::mpsc::Receiver<HistoryEvent>,
+    has_room: &AtomicBool,
+    offer_again: impl Fn(),
+) {
     crate::throttle::lower_priority();
     run_step(|| report_and_tidy(history));
     let mut pending = Pending::new();
@@ -373,6 +388,12 @@ pub fn run_worker(history: &SharedHistory, events: std::sync::mpsc::Receiver<His
                 keep_house(history, &mut next_missing_sweep);
             }
         });
+        if pending.has_room() {
+            has_room.store(true, Ordering::Relaxed);
+            if std::mem::take(&mut pending.refused) {
+                offer_again();
+            }
+        }
     }
 }
 
@@ -487,7 +508,7 @@ fn save_version_unlocked(history: &SharedHistory, path: &Path) -> Result<bool> {
     let prepared = history.lock().prepare_version(path, Reason::Saved);
     match prepared {
         Ok(Some(version)) => {
-            let copied = clone_file(path, &version.object);
+            let copied = clone_file(path, &version.metadata, &version.object);
             history.lock().finish_version(version, copied)
         }
         Ok(None) => Ok(false),
@@ -700,6 +721,33 @@ mod tests {
             swept = true;
         });
         assert!(swept);
+    }
+
+    /// A file past what may wait is asked for again once there is room.
+    #[test]
+    fn refused_file_offered_again() {
+        let dir = crate::test_env::scratch_dir("bs-history-full-queue");
+        let conn = open_store(&dir.join("history.sqlite")).unwrap();
+        let history = SharedHistory::new(store_with(conn, &dir));
+        for (files, offers) in [(Pending::LIMIT, 0), (Pending::LIMIT + 1, 1)] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let page = (0..files).map(|n| (dir.join(format!("{n}.odt")), 1, 1));
+            tx.send(HistoryEvent::Catalogued(page.collect())).unwrap();
+            let has_room = AtomicBool::new(false);
+            let offered = std::cell::Cell::new(0);
+            // The worker ends with its sender, so only once it is done.
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    while !has_room.load(Ordering::Relaxed) {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    std::thread::sleep(BACKLOG_PAUSE);
+                    drop(tx);
+                });
+                run_worker(&history, rx, &has_room, || offered.set(offered.get() + 1));
+            });
+            assert_eq!(offered.get(), offers, "{files} files");
+        }
     }
 
     #[test]

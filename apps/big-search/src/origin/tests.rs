@@ -201,6 +201,31 @@ fn renamed_file_found_by_identity() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
+/// Forgetting reaches the disk while another connection stays open, as the
+/// watcher's does.
+#[test]
+fn forgotten_origins_leave_the_files() {
+    let db = temporary_origin_path("forgotten");
+    let watcher = open_writer(&db).unwrap();
+    let arrived = OriginRecord::arrived(
+        Path::new("/home/me/segredo.pdf"),
+        OriginKind::WebDownload,
+        OriginConfidence::High,
+        1,
+    );
+    upsert_record(&watcher, &arrived).unwrap();
+    forget_all(&db).unwrap();
+    for entry in std::fs::read_dir(db.parent().unwrap()).unwrap() {
+        let path = entry.unwrap().path();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(
+            memchr::memmem::find(&bytes, b"segredo.pdf").is_none(),
+            "{}",
+            path.display()
+        );
+    }
+}
+
 /// The store as it was while rows recorded `st_dev`.
 const STORE_RECORDING_DEVICES: &str = "
     CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);

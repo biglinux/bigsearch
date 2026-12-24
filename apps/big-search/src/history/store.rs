@@ -182,7 +182,7 @@ pub(super) fn parked_from(conn: &Connection, keys: &[&Path]) -> Result<Vec<i64>>
     Ok(parked)
 }
 
-/// Move each `from`'s catalogue row to its `to`, in one transaction.
+/// Move each `from`'s catalogue row to its `to`, in the caller's transaction.
 ///
 /// When `to` has a row of its own (`mv a.md b.md` over a document with
 /// history), its versions join `from`'s: they hold what the rename overwrote.
@@ -193,13 +193,13 @@ pub(super) fn parked_from(conn: &Connection, keys: &[&Path]) -> Result<Vec<i64>>
 ///
 /// # Errors
 ///
-/// Returns an error, moving nothing, when a `to` with a row to receive is not
-/// UTF-8: its key would name no file. Also when the database cannot be written.
+/// Returns an error when a `to` with a row to receive is not UTF-8 (its key
+/// would name no file) or the database cannot be written; the caller's
+/// transaction, dropped, moves nothing.
 pub(super) fn follow_renames<'a>(
-    conn: &Connection,
+    conn: &rusqlite::Transaction<'_>,
     moves: impl IntoIterator<Item = (&'a Path, &'a Path)>,
 ) -> Result<()> {
-    let transaction = conn.unchecked_transaction()?;
     for (from, to) in moves {
         let Some(moved) = kept_at(conn, from)? else {
             continue;
@@ -229,7 +229,6 @@ pub(super) fn follow_renames<'a>(
             params![from_id, key],
         )?;
     }
-    transaction.commit()?;
     Ok(())
 }
 

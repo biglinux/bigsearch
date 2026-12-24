@@ -21,7 +21,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use big_search::history::{History, Reason, SharedHistory, Support, check_kept_paths};
+use big_search::history::{History, Reason, SharedHistory, Support, Unavailable, check_kept_paths};
 use big_search::settings::{normalized_client_path, sources};
 use rusqlite::{Connection, params};
 
@@ -652,6 +652,20 @@ impl World {
             .as_ref()
             .filter(|resolved| std::fs::symlink_metadata(resolved).is_ok())
             .map(|resolved| identity(resolved));
+        let mut asked: Vec<i64> = spellings
+            .iter()
+            .flat_map(|path| {
+                let at_path = row_at(&self.store, path);
+                parked_from(&self.store, path).into_iter().chain(at_path)
+            })
+            .collect();
+        asked.extend(file.iter().flat_map(|&file| rows_of(&self.store, file)));
+        let asked: HashSet<String> = asked
+            .into_iter()
+            .flat_map(|id| objects(&self.store, Some(id)))
+            .collect();
+        let mut others = objects(&self.store, None);
+        others.retain(|object| !asked.contains(object));
         let lineages_before = self.lineages_kept();
         self.history
             .as_ref()
@@ -666,6 +680,10 @@ impl World {
         self.kept.retain(|lineage| !forgotten.contains(lineage));
 
         let conn = &self.store;
+        let left = objects(conn, None);
+        if let Some(lost) = others.iter().find(|object| !left.contains(object)) {
+            self.fail(&format!("the forget also erased {lost}"));
+        }
         for path in &spellings {
             if row_at(conn, path).is_some() {
                 self.fail(&format!(
@@ -906,6 +924,14 @@ fn every_sequence_keeps_the_promises() {
     // Asked before the checks open the store, which an unsupported disk never gets.
     let support = started().lock().support();
     if let Support::Unavailable(reason) = support {
+        assert!(
+            matches!(
+                reason,
+                Unavailable::NoReflink | Unavailable::OldKernel | Unavailable::LiveSession
+            ),
+            "unexpected reason: {}",
+            reason.as_str()
+        );
         eprintln!(
             "this filesystem keeps no versions ({}); test declared unsupported",
             reason.as_str()

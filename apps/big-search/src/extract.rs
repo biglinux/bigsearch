@@ -1,5 +1,5 @@
 //! Content extraction. Plain text in-process; PDF via a `pdftotext` subprocess
-//! (argv array, hard wall-clock timeout, capped output), which is faster and
+//! (argv array, CPU-time limit, capped output), which is faster and
 //! lighter than in-process Rust PDF libraries (DESIGN.md, "Extraction").
 //! Word 97-2003 `.doc` the same way through `antiword`.
 mod epub;
@@ -22,8 +22,11 @@ pub(crate) fn open_regular(path: &Path) -> Option<std::fs::File> {
 
 /// Why [`open_regular_with`] gave no file.
 pub(crate) enum Unopened {
-    /// Not a regular file, or not readable: read it again once it changes.
-    Refused,
+    /// Not a regular file: it has no text.
+    NotAFile,
+    /// The disk, the network or its permissions refused it: read it again once
+    /// it changes.
+    Unreadable,
     /// Under another process's write lease, or no descriptor free: a later pass may read it.
     Busy,
 }
@@ -32,7 +35,7 @@ impl From<std::io::Error> for Unopened {
     fn from(error: std::io::Error) -> Self {
         match error.raw_os_error() {
             Some(libc::EWOULDBLOCK | libc::EMFILE | libc::ENFILE) => Self::Busy,
-            _ => Self::Refused,
+            _ => Self::Unreadable,
         }
     }
 }
@@ -56,7 +59,7 @@ pub(crate) fn open_regular_with(
         .custom_flags(flags | libc::O_PATH)
         .open(path)?;
     if !handle.metadata()?.is_file() {
-        return Err(Unopened::Refused);
+        return Err(Unopened::NotAFile);
     }
     let reopen_path = format!("/proc/self/fd/{}", handle.as_raw_fd());
     std::fs::OpenOptions::new()
@@ -100,56 +103,116 @@ fn is_text_ext(ext: &str) -> bool {
     )
 }
 
-/// Pages indexed by their readable text, not their markup.
-fn is_html_ext(ext: &str) -> bool {
-    matches!(ext, "html" | "htm" | "xhtml")
-}
-
-fn is_office_ext(ext: &str) -> bool {
-    matches!(ext, "docx" | "odt" | "ods" | "odp" | "pptx" | "xlsx")
-}
-
 pub(crate) fn is_text_like_ext(ext: &str) -> bool {
     is_text_ext(ext) || ext == "pdf"
 }
 
 /// Whether `path` is a file we attempt content extraction for.
 pub fn is_content_path(path: &Path) -> bool {
-    matches!(ext_of(path).as_deref(), Some(e) if is_text_like_ext(e) || is_office_ext(e) || is_titled_ext(e))
+    ext_of(path).is_some_and(|ext| Reader::of_ext(&ext).is_some())
 }
 
-/// Formats read whole by their own reader, which also gives the title the file
-/// declares when it has one: EPUB books, saved e-mail, RTF and Word 97-2003.
-fn is_titled_ext(ext: &str) -> bool {
-    matches!(ext, "epub" | "eml" | "rtf" | "doc")
+/// What reads a document's text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reader {
+    Text,
+    Html,
+    Pdf,
+    Office,
+    Epub,
+    Mail,
+    Rtf,
+    /// Word 97-2003.
+    Word,
 }
 
-/// The text of an EPUB, e-mail, RTF or `.doc` file and the title it declares.
-fn read_titled(path: &Path, ext: &str) -> Option<(String, Option<String>)> {
-    match ext {
-        "epub" => read_epub(path),
-        "eml" => mail_text(&read_capped_bytes(path)?),
-        "rtf" => rtf_text(&read_capped_bytes(path)?),
-        "doc" => read_doc(path),
+/// First bytes read to tell a document's type: poppler looks for a PDF's header
+/// as far.
+const OPENING_BYTES: u64 = 1024;
+
+impl Reader {
+    fn of_ext(ext: &str) -> Option<Self> {
+        Some(match ext {
+            "html" | "htm" | "xhtml" => Self::Html,
+            "pdf" => Self::Pdf,
+            "docx" | "odt" | "ods" | "odp" | "pptx" | "xlsx" => Self::Office,
+            "epub" => Self::Epub,
+            "eml" => Self::Mail,
+            "rtf" => Self::Rtf,
+            "doc" => Self::Word,
+            ext if is_text_ext(ext) => Self::Text,
+            _ => return None,
+        })
+    }
+
+    /// The type a document's first bytes declare.
+    fn of_opening(opening: &[u8]) -> Option<Self> {
+        if opening.starts_with(b"%PDF-") {
+            return Some(Self::Pdf);
+        }
+        if opening.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) {
+            return Some(Self::Word);
+        }
+        let page = opening
+            .trim_prefix(b"\xEF\xBB\xBF".as_slice())
+            .trim_ascii_start();
+        if page.starts_with(b"{\\rtf") {
+            return Some(Self::Rtf);
+        }
+        [&b"<!doctype html"[..], b"<html"]
+            .iter()
+            .any(|tag| {
+                page.get(..tag.len())
+                    .is_some_and(|start| start.eq_ignore_ascii_case(tag))
+            })
+            .then_some(Self::Html)
+    }
+}
+
+/// What `read` gives for `path` with the reader its first bytes ask for, or
+/// else its extension: programs save web pages, RTF and PDF under `.doc`, and
+/// downloads keep a wrong name. A document that declares no type, or whose
+/// extension says text, is read as plain text when that reader finds nothing.
+/// Every document with a known extension is read through here, so that its text
+/// is read once; [`content_for_mime`] reads the others.
+fn read_document<T>(path: &Path, ext: &str, read: impl Fn(Reader) -> Option<T>) -> Option<T> {
+    let by_ext = Reader::of_ext(ext)?;
+    let mut opening = Vec::new();
+    open_regular(path)?
+        .take(OPENING_BYTES)
+        .read_to_end(&mut opening)
+        .ok()?;
+    let declared = Reader::of_opening(&opening).or_else(|| {
+        // Scanners and mail gateways leave bytes before the header.
+        (by_ext == Reader::Pdf && memchr::memmem::find(&opening, b"%PDF-").is_some())
+            .then_some(Reader::Pdf)
+    });
+    let reader = match (declared, by_ext) {
+        // A page under a text name (a template, a script) is its source.
+        (Some(Reader::Html), Reader::Text) => Reader::Text,
+        (Some(declared), _) => declared,
+        // Nothing but OLE2 is for `antiword`; old README files end in `.doc` too.
+        (None, Reader::Word) => Reader::Text,
+        (None, by_ext) => by_ext,
+    };
+    read(reader).or_else(|| {
+        let may_be_text = (declared.is_none() || by_ext == Reader::Text) && !looks_binary(&opening);
+        (may_be_text && reader != Reader::Text)
+            .then(|| read(Reader::Text))
+            .flatten()
+    })
+}
+
+/// The text of a document read whole by `reader`, and the title it declares.
+fn read_titled(path: &Path, reader: Reader) -> Option<(String, Option<String>)> {
+    match reader {
+        Reader::Epub => read_epub(path),
+        Reader::Mail => mail_text(&read_capped_bytes(path)?),
+        Reader::Rtf => rtf_text(&read_capped_bytes(path)?),
+        Reader::Word if !exceeds_input_cap(path) => {
+            crate::extract_pdf::read_word(path).map(|text| (text, None))
+        }
         _ => None,
-    }
-}
-
-/// A `.doc` by what it holds: a Word 97-2003 file (OLE2) through `antiword`,
-/// RTF, which Word also saves under `.doc` and `antiword` refuses, or plain text
-/// (old README-style `.doc` files).
-fn read_doc(path: &Path) -> Option<(String, Option<String>)> {
-    if exceeds_input_cap(path) {
-        return None;
-    }
-    let mut magic = [0u8; 8];
-    open_regular(path)?.read_exact(&mut magic).ok()?;
-    if magic == [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1] {
-        crate::extract_pdf::read_word(path).map(|text| (text, None))
-    } else if magic.starts_with(b"{\\rtf") {
-        rtf_text(&read_capped_bytes(path)?)
-    } else {
-        read_text(path).map(|text| (text, None))
     }
 }
 
@@ -186,19 +249,15 @@ pub(crate) fn ext_of(path: &Path) -> Option<String> {
 /// Extracted text for `path`, or `None` if not eligible / not extractable.
 pub fn content(path: &Path) -> Option<String> {
     let ext = ext_of(path)?;
-    if is_html_ext(&ext) {
-        read_text(path).map(|html| html_text(&html))
-    } else if is_text_ext(&ext) {
-        read_text(path)
-    } else if ext == "pdf" {
-        read_pdf(path)
-    } else if is_office_ext(&ext) {
-        read_office(path, &ext)
-    } else if is_titled_ext(&ext) {
-        read_titled(path, &ext).map(|(text, _)| text)
-    } else {
-        None
-    }
+    read_document(path, &ext, |reader| match reader {
+        Reader::Text => read_text(path),
+        Reader::Html => read_text(path).map(|html| html_text(&html)),
+        Reader::Pdf => read_pdf(path),
+        Reader::Office => read_office(path, &ext),
+        Reader::Epub | Reader::Mail | Reader::Rtf | Reader::Word => {
+            read_titled(path, reader).map(|(text, _)| text)
+        }
+    })
 }
 
 /// What `big-docinfo` reads from a file: its text with paragraphs as lines, the
@@ -214,27 +273,43 @@ pub struct Described {
 /// own title.
 pub fn described(path: &Path) -> Option<Described> {
     let ext = ext_of(path)?;
-    if is_html_ext(&ext) {
-        let html = read_text(path)?;
-        return Some(Described {
-            text: html_text(&html),
-            declared_title: html_element(&html, "title"),
-            prominent: html_element(&html, "h1").into_iter().collect(),
-        });
-    }
-    let (text, declared_title) = match ext.as_str() {
-        "pdf" => crate::extract_pdf::read_pdf_titled(path)?,
-        e if is_titled_ext(e) => read_titled(path, e)?,
-        _ => (content(path)?, office_declared_title(path, &ext)),
-    };
-    let prominent = match ext.as_str() {
-        "md" | "markdown" => markdown_headings(&text),
-        _ => crate::prominent::prominent_lines(path, &ext),
-    };
-    Some(Described {
-        text,
-        declared_title,
-        prominent,
+    read_document(path, &ext, |reader| {
+        let (text, declared_title, prominent) = match reader {
+            Reader::Text => {
+                let text = read_text(path)?;
+                let headings = match ext.as_str() {
+                    "md" | "markdown" => markdown_headings(&text),
+                    _ => Vec::new(),
+                };
+                (text, None, headings)
+            }
+            Reader::Html => {
+                let html = read_text(path)?;
+                (
+                    html_text(&html),
+                    html_element(&html, "title"),
+                    html_element(&html, "h1").into_iter().collect(),
+                )
+            }
+            Reader::Pdf => {
+                let (text, title) = crate::extract_pdf::read_pdf_titled(path)?;
+                (text, title, crate::prominent::prominent_lines(path, "pdf"))
+            }
+            Reader::Office => (
+                read_office(path, &ext)?,
+                office_declared_title(path, &ext),
+                crate::prominent::prominent_lines(path, &ext),
+            ),
+            Reader::Epub | Reader::Mail | Reader::Rtf | Reader::Word => {
+                let (text, title) = read_titled(path, reader)?;
+                (text, title, Vec::new())
+            }
+        };
+        Some(Described {
+            text,
+            declared_title,
+            prominent,
+        })
     })
 }
 
@@ -354,6 +429,21 @@ fn exceeds_input_cap(path: &Path) -> bool {
         && std::fs::metadata(path)
             .map(|m| m.len() > cap)
             .unwrap_or(false)
+}
+
+/// The attributes of an element that read well. A repeated name is not looked
+/// for: telling it costs a comparison with every name before it, minutes of a
+/// CPU for a crafted element.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the owner of reading attributes without that check"
+)]
+pub(crate) fn attributes<'a>(
+    element: &'a quick_xml::events::BytesStart<'_>,
+) -> impl Iterator<Item = quick_xml::events::attributes::Attribute<'a>> {
+    let mut attributes = element.attributes();
+    attributes.with_checks(false);
+    attributes.flatten()
 }
 
 /// Entries an office archive may declare before we refuse it. Generous against
@@ -653,10 +743,7 @@ fn is_page_break(e: &quick_xml::events::BytesStart, break_tag: &str) -> bool {
         return true;
     }
     if name.as_ref() == "w:br" {
-        return e
-            .attributes()
-            .flatten()
-            .any(|a| a.key.as_ref() == "w:type" && a.value.as_ref() == "page");
+        return attributes(e).any(|a| a.key.as_ref() == "w:type" && a.value.as_ref() == "page");
     }
     false
 }
@@ -770,7 +857,7 @@ fn xlsx_sheet_text(xml: &[u8], out: &mut String) {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => match e.local_name().as_ref() {
                 "c" => {
-                    text_cell = e.attributes().flatten().any(|a| {
+                    text_cell = attributes(&e).any(|a| {
                         a.key.local_name().as_ref() == "t"
                             && matches!(a.value.as_ref(), "inlineStr" | "str")
                     });

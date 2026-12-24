@@ -177,6 +177,21 @@ fn deleted_files_stop_answering_content_searches() {
         2
     );
 
+    // A file emptied, or overwritten with bytes that are no text, stops too.
+    let erased = [base.join("files/vazio.md"), base.join("files/binario.md")];
+    for (text, hits) in [(Some(&b"segredo aqui"[..]), 2), (None, 0)] {
+        for (at, path) in erased.iter().enumerate() {
+            let fallback = if at == 0 { &b""[..] } else { &[0_u8; 64][..] };
+            std::fs::write(path, text.unwrap_or(fallback)).unwrap();
+            let (mtime, size) = catalogue::meta(path).unwrap();
+            catalog.set(path, mtime, size);
+        }
+        catalog.persist().unwrap();
+        index_pending_catalog(&index).unwrap();
+        let found = crate::query::search_content(&index.reader().unwrap(), "segredo", 10).unwrap();
+        assert_eq!(found.len(), hits);
+    }
+
     // The file goes, and so does its catalogue row, as the
     // watcher and the scan sweeps do on a delete.
     std::fs::remove_file(&removed).unwrap();
@@ -199,6 +214,26 @@ fn deleted_files_stop_answering_content_searches() {
     assert_eq!(prune_orphaned_content(&index, 100).unwrap(), (0, false));
 }
 
+/// Guards: recovery: a state database that will not open reads as empty, and
+/// must not make the sweep delete every document.
+#[test]
+fn empty_catalogue_sweeps_nothing() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let base = crate::test_env::scratch_dir("lsearch-empty-catalogue");
+    let _env = [
+        EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap()),
+        EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap()),
+    ];
+    let index = crate::index::open_content_or_create(&crate::config::content_index_dir()).unwrap();
+    let fields = content_fields(&index).unwrap();
+    let mut writer = crate::index::content_writer(&index).unwrap();
+    upsert_with_body(&writer, &fields, Path::new("/d/a.txt"), "zebra").unwrap();
+    writer.commit().unwrap();
+    drop(writer);
+    assert_eq!(prune_unreferenced_content_docs(&index).unwrap(), 0);
+    assert_eq!(crate::index::document_count(&index.reader().unwrap()), 1);
+}
+
 /// The sweep must not become a one-shot: clearing content state is exactly
 /// what strands documents, so it has to re-arm the sweep that finds them.
 #[test]
@@ -215,7 +250,7 @@ fn clearing_state_rearms_unreferenced_sweep() {
     crate::index::mark_unreferenced_pruned(&dir).unwrap();
     assert!(crate::index::is_unreferenced_pruned(&dir), "marcado");
 
-    clear_content_state().unwrap();
+    clear_content_state(&[]).unwrap();
     assert!(
         !crate::index::is_unreferenced_pruned(&dir),
         "limpar o estado de conteudo tem de re-armar a varredura"
@@ -561,6 +596,63 @@ fn catalog_pass_indexes_every_batch() {
         index_content_limited(&index, extra.to_vec(), None).unwrap(),
         2
     );
+}
+
+/// A file that cannot be opened for a while keeps the text it had: its disk or
+/// its permissions come back without changing it.
+#[test]
+fn unreadable_file_keeps_its_text() {
+    use std::os::unix::fs::PermissionsExt;
+    if crate::test_env::runs_as_root() {
+        eprintln!("skipped: root reads any file");
+        return;
+    }
+    let _lock = ENV_LOCK.lock().unwrap();
+    let base = crate::test_env::scratch_dir("lsearch-unreadable");
+    let _env = [
+        EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap()),
+        EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap()),
+    ];
+    let path = base.join("a.md");
+    let index = crate::index::open_content_or_create(&base.join("content")).unwrap();
+    for (text, mode) in [("zebra", 0o644), ("zebra and more", 0o000)] {
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, PermissionsExt::from_mode(mode)).unwrap();
+        let (mtime, size) = catalogue::meta(&path).unwrap();
+        let mut catalog = catalogue::State::load(
+            &crate::config::state_db_path(),
+            crate::catalogue::NAME_NAMESPACE,
+        );
+        catalog.set(&path, mtime, size);
+        catalog.persist().unwrap();
+        index_pending_catalog(&index).unwrap();
+        let found = crate::query::search_content(&index.reader().unwrap(), "zebra", 10).unwrap();
+        assert_eq!(found.len(), 1, "mode {mode:o}");
+    }
+}
+
+/// The text is read once: by the extension, or by what the bytes are when the
+/// extension is wrong.
+#[test]
+fn document_text_indexed_once() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let dir = crate::test_env::scratch_dir("lsearch-body-once");
+    let page = "<!DOCTYPE html><html><body>segredo</body></html>";
+    let marked = format!("\u{feff}\n{page}");
+    for (name, page) in [
+        ("page.html", page),
+        ("page", page),
+        ("page.docx", page),
+        ("page.pdf", page),
+        ("page.doc", page),
+        ("marked.doc", &marked),
+    ] {
+        let path = dir.join(name);
+        std::fs::write(&path, page).unwrap();
+        let body = extract_body(&path).unwrap_or_default();
+        assert_eq!(body.matches("segredo").count(), 1, "{name}: {body:?}");
+        assert!(!body.contains("<body>"), "{name}: {body:?}");
+    }
 }
 
 #[test]

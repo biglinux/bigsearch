@@ -556,9 +556,12 @@ fn expand_source_configuration(
     defaults: &Defaults,
     default_follow: bool,
 ) -> Vec<SourceConfiguration> {
+    // What a removable disk or a server links to is the choice of whoever wrote
+    // it: followed only when its own source says so.
+    let written_elsewhere = source_configuration.removable || source_configuration.network;
     let follow = source_configuration
         .follow_symlinks
-        .unwrap_or(default_follow);
+        .unwrap_or(default_follow && !written_elsewhere);
     let policy = source_configuration
         .symlink_policy
         .unwrap_or(defaults.symlink_policy);
@@ -582,8 +585,7 @@ fn expand_source_configuration(
 }
 
 fn resolve(source_configuration: SourceConfiguration, defaults: &Defaults) -> Source {
-    let path =
-        std::fs::canonicalize(&source_configuration.path).unwrap_or(source_configuration.path);
+    let path = crate::scan_roots::resolved(&source_configuration.path);
     let (uuid, label) = device_uuid_label(&path);
     let id = uuid.unwrap_or_else(|| path.to_string_lossy().into_owned());
     let name = source_configuration.name.or(label).unwrap_or_else(|| {
@@ -645,7 +647,8 @@ symlink_policy = \"personal-local\" # personal-local | local-exact
 
 # Sources = the directories to index. With NONE listed, big-search indexes your
 # home (plus, when follow_symlinks is on, safe personal-local targets of its
-# top-level symlinked dirs).
+# top-level symlinked dirs). A removable or network source follows links only
+# with a follow_symlinks = true of its own.
 #
 # Each [[source]] can override content/metadata, and be marked removable or
 # network: those keep their catalogue when unplugged/unmounted, and a hit on an
@@ -687,8 +690,8 @@ symlink_policy = \"personal-local\" # personal-local | local-exact
 # Earlier versions of your documents.
 # [history]
 # enabled = true          # keep earlier versions where the disk can
-# keep_versions = 10      # most versions kept per document
-# keep_days = 30          # oldest version kept, in days
+# keep_versions = 10      # most versions kept per document, half for the last day
+# keep_days = 30          # days a version is kept after a newer one replaced it
 # max_total_gib = 0       # disk the history may use. 0 = 1/20 of the disk, at most 10 GiB
 # skip_git_repositories = true # keep nothing inside a git or jj work tree
 # respect_gitignore = true     # when not skipped, still skip what .gitignore excludes
@@ -978,6 +981,41 @@ mod tests {
                     .and_then(Path::to_str),
                 key,
                 "{asked}"
+            );
+        }
+    }
+
+    /// Guards: privacy: a link on a disk others write to must not add a folder of
+    /// this computer unless that disk's own source asks for it.
+    #[test]
+    fn links_on_foreign_disks_need_consent() {
+        // Following links also resolves the source's own path, on any file system.
+        let base = crate::test_env::scratch_dir("lsearch-foreign-links");
+        let (disk, link) = (base.join("disk"), base.join("link"));
+        std::fs::create_dir_all(&disk).unwrap();
+        std::os::unix::fs::symlink(&disk, &link).unwrap();
+        let disk = std::fs::canonicalize(&disk).unwrap();
+        for (removable, network, asked, followed) in [
+            (false, false, None, true),
+            (true, false, None, false),
+            (false, true, None, false),
+            (true, false, Some(true), true),
+        ] {
+            let source = SourceConfiguration {
+                path: link.clone(),
+                name: None,
+                content: None,
+                metadata: None,
+                follow_symlinks: asked,
+                symlink_policy: None,
+                removable,
+                network,
+            };
+            let roots = expand_source_configuration(source, &Defaults::default(), true);
+            assert_eq!(
+                roots[0].path,
+                if followed { &disk } else { &link }.as_path(),
+                "removable {removable}, network {network}, asked {asked:?}"
             );
         }
     }

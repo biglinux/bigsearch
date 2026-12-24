@@ -168,6 +168,12 @@ impl ContentBackfill {
         self.is_pending && !paused.load(Ordering::Relaxed)
     }
 
+    /// Whether every file left is put off for longer than `wait`.
+    pub(super) fn sleeps_past(&self, wait: Duration) -> bool {
+        self.snooze_until
+            .is_some_and(|deadline| deadline > Instant::now() + wait)
+    }
+
     /// How long the watcher may sleep before the next backfill attempt.
     pub(super) fn wait_before_batch(&self) -> Duration {
         match self.snooze_until {

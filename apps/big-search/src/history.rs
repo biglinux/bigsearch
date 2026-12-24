@@ -143,6 +143,16 @@ struct VersionToCopy {
     reason: Reason,
 }
 
+/// Delete a copy somebody asked to forget: its row stays while it is on disk.
+fn remove_object(object: &Path) -> Result<()> {
+    match std::fs::remove_file(object) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            Err(error).with_context(|| format!("remove {}", object.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
 fn not_kept_error(why: &'static str) -> anyhow::Error {
     anyhow::Error::msg(why).context("the current state was not kept")
 }
@@ -281,12 +291,13 @@ impl History {
             log::info!("every kept version was forgotten");
             return Ok(());
         };
-        for name in &self.all_object_names()? {
-            let _ = std::fs::remove_file(self.objects.join(name));
-        }
-        conn.execute("DELETE FROM versions", [])?;
-        conn.execute("DELETE FROM files", [])?;
-        conn.execute_batch("VACUUM")?;
+        let every_row: Vec<i64> = conn
+            .prepare("SELECT id FROM files")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let erased = self.erase_rows(conn, &every_row);
+        crate::catalogue::erase_deleted_rows(conn)?;
+        erased?;
         self.paused_for_space = false;
         log::info!("every kept version was forgotten");
         Ok(())
@@ -321,30 +332,53 @@ impl History {
         if let Some(file_at) = file_at
             && let Ok(metadata) = std::fs::symlink_metadata(file_at)
         {
-            let file = identity(file_at, &metadata)
-                .with_context(|| format!("read {}", file_at.display()))?;
-            file_ids.extend(rows_of_file(conn, file)?);
+            match identity(file_at, &metadata) {
+                Ok(file) => file_ids.extend(rows_of_file(conn, file)?),
+                // Deleted since the lookup above: the rows found by key still go.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).with_context(|| format!("read {}", file_at.display()));
+                }
+            }
         }
         file_ids.sort_unstable();
         file_ids.dedup();
-        self.erase_rows(conn, &file_ids)
+        if file_ids.is_empty() {
+            return Ok(());
+        }
+        let erased = self.erase_rows(conn, &file_ids);
+        // The document's name goes from the disk with it.
+        crate::catalogue::erase_deleted_rows(conn)?;
+        erased
     }
 
     /// Delete these rows with their versions: the objects first, as
-    /// [`Self::forget_everything`] explains.
+    /// [`Self::forget_everything`] explains. A copy that cannot be deleted
+    /// keeps its rows, keeps none of the others back, and is the error returned.
     fn erase_rows(&self, conn: &Connection, file_ids: &[i64]) -> Result<()> {
+        let mut outcome = Ok(());
+        let transaction = conn.unchecked_transaction()?;
         for &file_id in file_ids {
-            let objects: Vec<String> = conn
-                .prepare("SELECT object FROM versions WHERE file_id = ?1")?
-                .query_map(params![file_id], |row| row.get::<_, String>(0))?
+            let versions: Vec<(i64, String)> = transaction
+                .prepare("SELECT id, object FROM versions WHERE file_id = ?1")?
+                .query_map(params![file_id], |row| Ok((row.get(0)?, row.get(1)?)))?
                 .collect::<rusqlite::Result<_>>()?;
-            for name in &objects {
-                let _ = std::fs::remove_file(self.objects.join(name));
+            for (id, name) in versions {
+                match remove_object(&self.objects.join(name)) {
+                    Ok(()) => {
+                        transaction.execute("DELETE FROM versions WHERE id = ?1", params![id])?;
+                    }
+                    Err(error) => outcome = outcome.and(Err(error)),
+                }
             }
-            conn.execute("DELETE FROM versions WHERE file_id = ?1", params![file_id])?;
-            conn.execute("DELETE FROM files WHERE id = ?1", params![file_id])?;
+            transaction.execute(
+                "DELETE FROM files WHERE id = ?1
+                    AND NOT EXISTS (SELECT 1 FROM versions WHERE file_id = ?1)",
+                params![file_id],
+            )?;
         }
-        Ok(())
+        transaction.commit()?;
+        outcome
     }
 
     /// Follow a renamed document, or every document in a renamed folder: keep
@@ -381,17 +415,18 @@ impl History {
         // below a file, so every row below the destination is a document's
         // that left it, deleted or moved while the service was stopped:
         // parked, never handed to one arriving there.
-        let parked = conn.unchecked_transaction()?;
-        for (file_id, _) in rows_under(conn, to)? {
-            park(conn, file_id)?;
+        let transaction = conn.unchecked_transaction()?;
+        for (file_id, _) in rows_under(&transaction, to)? {
+            park(&transaction, file_id)?;
         }
-        parked.commit()?;
         follow_renames(
-            conn,
+            &transaction,
             moves
                 .iter()
                 .map(|(kept, moved)| (kept.as_path(), moved.as_path())),
-        )
+        )?;
+        transaction.commit()?;
+        Ok(())
     }
 
     /// Settle the row at `path` once the watcher heard a change there, before
@@ -527,7 +562,7 @@ impl History {
         let Some(version) = self.prepare_version(path, reason)? else {
             return Ok(false);
         };
-        let copied = clone_file(path, &version.object);
+        let copied = clone_file(path, &version.metadata, &version.object);
         self.finish_version(version, copied)
     }
 
@@ -598,7 +633,9 @@ impl History {
     }
 
     /// Record a version once its copy was attempted, under the row its path
-    /// has now: a request may have moved or forgotten that row during the copy.
+    /// has now, if that row records the copied file: a request may have moved
+    /// or forgotten the row during the copy, and another document may have
+    /// taken the path.
     fn finish_version(
         &mut self,
         version: VersionToCopy,
@@ -612,11 +649,11 @@ impl History {
                 Ok(false)
             };
         }
-        if self.support == Support::Untested {
-            self.support = Support::Ready;
-        }
+        // Also after a refusal: another filesystem was asked first.
+        self.support = Support::Ready;
         let conn = self.conn.as_ref().expect("checked by the caller");
-        let Some(file_id) = file_id_for_path(conn, &version.path)? else {
+        let kept = kept_at(conn, &version.path)?.filter(|kept| kept.records(&version.metadata));
+        let Some(file_id) = kept.map(|kept| kept.id) else {
             let _ = std::fs::remove_file(&version.object);
             return if version.reason == Reason::BeforeRestore {
                 Err(not_kept_error(
@@ -634,7 +671,11 @@ impl History {
             version.reason,
         )?;
         self.budget_unchecked = true;
-        if let Err(error) = self.prune_file(file_id) {
+        // The person is about to put one of the older versions back: the next
+        // save thins them.
+        if version.reason != Reason::BeforeRestore
+            && let Err(error) = self.prune_file(file_id, store::now_secs())
+        {
             log::warn!(
                 "kept a version of {}, but could not thin its older ones: {error:#}",
                 version.path.display()

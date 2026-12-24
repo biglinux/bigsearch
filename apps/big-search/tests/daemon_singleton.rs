@@ -132,3 +132,50 @@ fn second_daemon_leaves_first_intact() {
 
     drop(d1); // kills the first daemon
 }
+
+/// Guards: recovery: a daemon started while a reindex holds the indexes fails,
+/// so its unit starts it again, and a second reindex is refused also in a
+/// session without a runtime directory.
+#[test]
+fn held_indexes_refuse_daemon_and_reindex() {
+    let base = scratch::scratch_dir("bs-held-index");
+    let (home, data, run) = (base.join("home"), base.join("data"), base.join("run"));
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(data.join("big-search")).unwrap();
+    std::fs::create_dir_all(&run).unwrap();
+    let held = std::fs::File::create(data.join("big-search/indexd.lock")).unwrap();
+    held.lock().unwrap();
+
+    let mut refused = daemon(&home, &data, &run);
+    assert_eq!(wait_for_refusal(&mut refused).code(), Some(1));
+    let reindex = daemon::env_cmd(&["reindex"], &home, &data, &run)
+        .env_remove("XDG_RUNTIME_DIR")
+        .output()
+        .unwrap();
+    assert_eq!(reindex.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&reindex.stderr);
+    assert!(stderr.contains("another reindex"), "{stderr}");
+    assert!(!data.join("big-search/index").exists());
+}
+
+/// Guards: persisted data: a daemon of a version that keeps its lock elsewhere,
+/// still running after an upgrade, is known by its socket.
+#[test]
+fn listening_daemon_excludes_despite_lock() {
+    let base = scratch::scratch_dir("bs-older-daemon");
+    let (home, data, run) = (base.join("home"), base.join("data"), base.join("run"));
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(data.join("big-search")).unwrap();
+    std::fs::create_dir_all(run.join("biglinux")).unwrap();
+    let _older = std::os::unix::net::UnixListener::bind(run.join("biglinux/indexd.sock")).unwrap();
+
+    let mut refused = daemon(&home, &data, &run);
+    assert_eq!(wait_for_refusal(&mut refused).code(), Some(0));
+    let reindex = daemon::env_cmd(&["reindex"], &home, &data, &run)
+        .output()
+        .unwrap();
+    assert_eq!(reindex.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&reindex.stderr);
+    assert!(stderr.contains("service is running"), "{stderr}");
+    assert!(!data.join("big-search/index").exists());
+}

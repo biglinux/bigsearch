@@ -34,6 +34,20 @@ pub(super) fn recovered_disk_target(store_bytes: u64) -> u64 {
     threshold.saturating_add(threshold / 4)
 }
 
+/// Bytes of versions to drop so that the free space reaches the recovered
+/// target of a store that much smaller: a dropped byte is freed, and also lowers
+/// what the rest needs. Zero at the target.
+pub(super) fn shortfall(available: u64, store_bytes: u64) -> u64 {
+    // available + dropped >= 5/4 * FREE_TO_STORE_RATIO * (store_bytes - dropped)
+    let by_ratio = store_bytes
+        .saturating_mul(5 * FREE_TO_STORE_RATIO)
+        .saturating_sub(available.saturating_mul(4))
+        .div_ceil(4 + 5 * FREE_TO_STORE_RATIO);
+    recovered_disk_target(0)
+        .saturating_sub(available)
+        .max(by_ratio)
+}
+
 /// Why a clone was refused, and what the refusal is about.
 pub(crate) enum Refusal {
     /// Nothing on this device can be cloned.
@@ -119,7 +133,8 @@ fn statvfs(path: &Path) -> io::Result<libc::statvfs> {
     }
 }
 
-/// Clone `source` into `destination`, sharing its blocks.
+/// Clone `source` into `destination`, sharing its blocks, if it is still the
+/// file `judged` describes, before and after the copy.
 ///
 /// The destination is created exclusively and read-only: a version somebody can
 /// save over is not a version. Nothing here ever copies bytes: a refusal is a
@@ -128,8 +143,11 @@ fn statvfs(path: &Path) -> io::Result<libc::statvfs> {
     clippy::disallowed_methods,
     reason = "kept: compares one file before and after its copy, on one mount"
 )]
-pub(crate) fn clone_file(source: &Path, destination: &Path) -> std::result::Result<(), Refusal> {
-    let before = std::fs::symlink_metadata(source).map_err(|_| Refusal::File)?;
+pub(crate) fn clone_file(
+    source: &Path,
+    judged: &std::fs::Metadata,
+    destination: &Path,
+) -> std::result::Result<(), Refusal> {
     // `O_NOFOLLOW`: a link is not a document, and following one would keep a
     // version of whatever it points at, filters and all.
     let file = crate::extract::open_regular_with(source, libc::O_NOFOLLOW)
@@ -159,11 +177,11 @@ pub(crate) fn clone_file(source: &Path, destination: &Path) -> std::result::Resu
     // atomic against concurrent writes, but a version captured in the middle of
     // a sequence of saves is a version of a moment nobody meant to keep.
     let after = std::fs::symlink_metadata(source).map_err(|_| Refusal::File)?;
-    if after.dev() != before.dev()
-        || after.ino() != before.ino()
-        || after.len() != before.len()
-        || after.mtime_nsec() != before.mtime_nsec()
-        || after.mtime() != before.mtime()
+    if after.dev() != judged.dev()
+        || after.ino() != judged.ino()
+        || after.len() != judged.len()
+        || after.mtime_nsec() != judged.mtime_nsec()
+        || after.mtime() != judged.mtime()
     {
         let _ = std::fs::remove_file(destination);
         return Err(Refusal::File);
@@ -171,14 +189,28 @@ pub(crate) fn clone_file(source: &Path, destination: &Path) -> std::result::Resu
     Ok(())
 }
 
+/// Whether this kernel clones between mount points of one filesystem: from 5.18.
+fn clones_across_mounts() -> bool {
+    std::fs::read_to_string("/proc/sys/kernel/osrelease").is_ok_and(|release| {
+        let mut numbers = release
+            .split(|c: char| !c.is_ascii_digit())
+            .map_while(|number| number.parse::<u32>().ok());
+        (numbers.next(), numbers.next()) >= (Some(5), Some(18))
+    })
+}
+
 /// What an error from the kernel is really saying.
 fn classify(error: &io::Error) -> Refusal {
     match error.raw_os_error() {
         // The filesystem cannot share blocks at all.
         Some(libc::EOPNOTSUPP) | Some(libc::ENOTTY) => Refusal::Device(Unavailable::NoReflink),
-        // Sharing across mount points, which is what this service always does,
-        // is only allowed from Linux 5.18.
-        Some(libc::EXDEV) => Refusal::Device(Unavailable::OldKernel),
+        // Two filesystems, or, before Linux 5.18, two mount points of one, which
+        // is what this service always has.
+        Some(libc::EXDEV) => Refusal::Device(if clones_across_mounts() {
+            Unavailable::NoReflink
+        } else {
+            Unavailable::OldKernel
+        }),
         Some(libc::ENOSPC) | Some(libc::EDQUOT) => Refusal::OutOfSpace,
         // `EINVAL` is what a file with copy-on-write turned off answers. The
         // disk is fine; this file is not.
@@ -201,7 +233,7 @@ mod tests {
         ));
         assert!(matches!(
             of(libc::EXDEV),
-            Refusal::Device(Unavailable::OldKernel)
+            Refusal::Device(Unavailable::NoReflink)
         ));
         assert!(matches!(of(libc::ENOSPC), Refusal::OutOfSpace));
         assert!(matches!(of(libc::EDQUOT), Refusal::OutOfSpace));
@@ -220,14 +252,69 @@ mod tests {
         let destination = dir.join("versions").join("a");
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let target = destination.clone();
+        let judged = std::fs::symlink_metadata(&fifo).unwrap();
         std::thread::spawn(move || {
-            let _ = done_tx.send(matches!(clone_file(&fifo, &target), Err(Refusal::File)));
+            let refused = matches!(clone_file(&fifo, &judged, &target), Err(Refusal::File));
+            let _ = done_tx.send(refused);
         });
         let refused = done_rx
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("clone_file waits on the FIFO");
         assert!(refused);
         assert!(!destination.exists());
+    }
+
+    /// Guards: persisted data: a file that took the path after its document was
+    /// judged is not cloned as that document's version.
+    #[test]
+    fn clone_refuses_replaced_source() {
+        // In the checkout: a temporary directory is often on tmpfs, which
+        // cannot share blocks.
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join(format!("history-clone-replaced-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("a.odt");
+        std::fs::write(&source, "judged").unwrap();
+        let judged = std::fs::symlink_metadata(&source).unwrap();
+        if let Err(Refusal::Device(_)) = clone_file(&source, &judged, &dir.join("probe")) {
+            let _ = std::fs::remove_dir_all(&dir);
+            eprintln!("skipped: this filesystem cannot clone files");
+            return;
+        }
+        std::fs::write(dir.join("b.odt"), "another").unwrap();
+        std::fs::rename(dir.join("b.odt"), &source).unwrap();
+        let destination = dir.join("version");
+        let refused = matches!(
+            clone_file(&source, &judged, &destination),
+            Err(Refusal::File)
+        );
+        let left = destination.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(refused && !left);
+    }
+
+    /// What is given back reaches the target of the store it leaves, and not
+    /// much more: the whole store goes only when the disk itself needs it.
+    #[test]
+    fn shortfall_spares_the_rest() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MARGIN: u64 = 16;
+        let reaches = |free: u64, store: u64, dropped: u64| {
+            free + dropped >= recovered_disk_target(store - dropped)
+        };
+        for (free, store) in [(29 * GIB, 3 * GIB), (60 * GIB, 6 * GIB), (2 * GIB, GIB)] {
+            let dropped = shortfall(free, store);
+            assert!(dropped < store, "{free} free, {store} kept");
+            assert!(reaches(free, store, dropped), "{free} free, {store} kept");
+            assert!(
+                !reaches(free, store, dropped - MARGIN),
+                "{free} free, {store} kept"
+            );
+        }
+        assert_eq!(shortfall(GIB, 0), GIB + GIB / 2);
+        assert_eq!(shortfall(100 * GIB, 8 * GIB), 0);
     }
 
     #[test]

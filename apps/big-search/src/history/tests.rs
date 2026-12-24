@@ -49,7 +49,9 @@ fn rename_over_a_kept_document() {
         )
         .unwrap();
     }
-    follow_renames(&conn, [(Path::new("/d/a.md"), Path::new("/d/b.md"))]).unwrap();
+    let transaction = conn.unchecked_transaction().unwrap();
+    follow_renames(&transaction, [(Path::new("/d/a.md"), Path::new("/d/b.md"))]).unwrap();
+    transaction.commit().unwrap();
     assert_eq!(
         version_owners(&conn),
         [
@@ -77,14 +79,16 @@ fn rename_with_a_missing_document() {
         )
         .unwrap();
     }
+    let transaction = conn.unchecked_transaction().unwrap();
     follow_renames(
-        &conn,
+        &transaction,
         [
             (Path::new("/d/a.md"), Path::new("/d/b.md")),
             (Path::new("/d/c.md"), Path::new("/d/e.md")),
         ],
     )
     .unwrap();
+    transaction.commit().unwrap();
     let rows: Vec<(i64, Option<String>, Option<String>)> = conn
         .prepare("SELECT id, current_path, parked_from FROM files ORDER BY id")
         .unwrap()
@@ -374,11 +378,14 @@ fn copy_follows_rows_changed_meanwhile() {
         kept_under(conn, &real, 2, &real);
     }
     let version = copy_in_flight(&mut store, &dir, &real, "ff/renamed");
-    follow_renames(
-        store.conn.as_ref().unwrap(),
-        [(renamed.as_path(), real.as_path())],
-    )
-    .unwrap();
+    let transaction = store
+        .conn
+        .as_ref()
+        .unwrap()
+        .unchecked_transaction()
+        .unwrap();
+    follow_renames(&transaction, [(renamed.as_path(), real.as_path())]).unwrap();
+    transaction.commit().unwrap();
     assert!(store.finish_version(version, Ok(())).unwrap());
     let owner: i64 = store
         .conn
@@ -398,6 +405,15 @@ fn copy_follows_rows_changed_meanwhile() {
     assert!(!store.finish_version(version, Ok(())).unwrap());
     assert!(!object.exists());
     assert_eq!(kept_objects(&store), Vec::<String>::new());
+
+    let version = copy_in_flight(&mut store, &dir, &real, "ff/replaced");
+    let object = version.object.clone();
+    let other = dir.join("real/other.txt");
+    std::fs::write(&other, "another document").unwrap();
+    kept_under(store.conn.as_ref().unwrap(), &real, 3, &other);
+    assert!(!store.finish_version(version, Ok(())).unwrap());
+    assert!(!object.exists());
+    assert_eq!(kept_objects(&store), ["object-3"]);
 }
 
 /// Guards: persisted data: a version recorded when its older ones cannot be
@@ -426,6 +442,199 @@ fn version_kept_when_thinning_fails() {
         )
         .unwrap();
     assert_eq!(kept, 1);
+}
+
+/// A document untouched for longer than versions are kept, then saved over: what
+/// it said before is the only way back, and its days count from now.
+#[test]
+fn stale_document_keeps_its_way_back() {
+    const DAY: i64 = 24 * 60 * 60;
+    let (_dir, mut store) = store_with_versions("bs-history-stale", &["aa/a", "bb/b", "cc/c"]);
+    store.keep_versions = 10;
+    let now = store::now_secs();
+    let conn = store.conn.as_ref().unwrap();
+    for (object, saved_at) in [
+        ("aa/a", now - 90 * DAY),
+        ("bb/b", now - 40 * DAY),
+        ("cc/c", now),
+    ] {
+        conn.execute(
+            "UPDATE versions SET saved_at = ?2 WHERE object = ?1",
+            params![object, saved_at],
+        )
+        .unwrap();
+    }
+    // The newest costs nothing; of the other two, "bb/b" has the later successor.
+    let first_out = store.oldest_versions_totaling(1).unwrap();
+    assert_eq!(first_out[0].1, "aa/a");
+    let file_id = row_ids(store.conn.as_ref().unwrap())[0];
+    store.prune_file(file_id, now).unwrap();
+    assert_eq!(kept_objects(&store), ["bb/b", "cc/c"]);
+}
+
+/// Somebody who saves every twenty minutes for eight hours can go back hour by
+/// hour, and still to the days before.
+#[test]
+fn working_day_kept_by_the_hour() {
+    const HOUR: i64 = 60 * 60;
+    let days: Vec<String> = (0..8).map(|day| format!("day/{day}")).collect();
+    let days: Vec<&str> = days.iter().map(String::as_str).collect();
+    let (_dir, mut store) = store_with_versions("bs-history-workday", &days);
+    store.keep_versions = 10;
+    store.keep_days = 30;
+    // On a clock hour, so that the saves of an hour share it.
+    let morning = 500_000 * HOUR;
+    let conn = store.conn.as_ref().unwrap();
+    for (age, object) in (2..).zip(&days) {
+        conn.execute(
+            "UPDATE versions SET saved_at = ?2 WHERE object = ?1",
+            params![object, morning - age * 24 * HOUR],
+        )
+        .unwrap();
+    }
+    for save in 0..25 {
+        let now = morning + save * HOUR / 3;
+        conn.execute(
+            "INSERT INTO versions(file_id, saved_at, mtime_s, mtime_ns, size, object, reason)
+             VALUES (1, ?1, 0, 0, 1, ?2, 'saved')",
+            params![now, format!("save/{save:02}")],
+        )
+        .unwrap();
+        store.prune_file(1, now).unwrap();
+    }
+    let kept = kept_objects(&store);
+    // The days before up to the count, and the first state ever kept.
+    assert_eq!(
+        kept[..6],
+        ["day/0", "day/1", "day/2", "day/3", "day/4", "day/7"]
+    );
+    // The last save of each of the last hours, and the newest.
+    assert_eq!(
+        kept[6..],
+        ["save/14", "save/17", "save/20", "save/23", "save/24"]
+    );
+}
+
+/// Five days of work in a row, saved from 09:00 to 17:00: each leaves its last
+/// version, however often it was saved.
+#[test]
+fn working_days_each_keep_one() {
+    const HOUR: i64 = 60 * 60;
+    let label = |at: i64| {
+        let (day, minute) = (at / HOUR / 24 - 20_000, at / 60 % (24 * 60));
+        format!("{day} {:02}:{:02}", minute / 60, minute % 60)
+    };
+    for (minutes, last_day) in [
+        (20, ["13:40", "14:40", "15:40", "16:40", "17:00"]),
+        (60, ["13:00", "14:00", "15:00", "16:00", "17:00"]),
+        (120, ["09:00", "11:00", "13:00", "15:00", "17:00"]),
+    ] {
+        let (_dir, mut store) = store_with_versions("bs-history-workdays", &["aa/a"]);
+        store.keep_versions = 10;
+        store.keep_days = 30;
+        let conn = store.conn.as_ref().unwrap();
+        conn.execute("DELETE FROM versions", []).unwrap();
+        for day in 1..=5 {
+            let morning = (20_000 + day) * 24 * HOUR + 9 * HOUR;
+            for now in (morning..=morning + 8 * HOUR).step_by(minutes * 60) {
+                conn.execute(
+                    "INSERT INTO versions(file_id, saved_at, mtime_s, mtime_ns, size, object, reason)
+                     VALUES (1, ?1, 0, 0, 1, ?2, 'saved')",
+                    params![now, label(now)],
+                )
+                .unwrap();
+                store.prune_file(1, now).unwrap();
+            }
+        }
+        let mut expected = vec!["1 09:00".to_owned()];
+        expected.extend((1..=4).map(|day| format!("{day} 17:00")));
+        expected.extend(last_day.map(|time| format!("5 {time}")));
+        assert_eq!(kept_objects(&store), expected, "every {minutes} minutes");
+    }
+}
+
+/// A computer that starts with its clock years behind drops no version for it.
+#[test]
+fn early_clock_drops_nothing() {
+    const DAY: i64 = 24 * 60 * 60;
+    let days: Vec<String> = (0..8).map(|day| format!("day/{day}")).collect();
+    let days: Vec<&str> = days.iter().map(String::as_str).collect();
+    let (_dir, mut store) = store_with_versions("bs-history-early-clock", &days);
+    store.keep_versions = 10;
+    store.keep_days = 30;
+    let conn = store.conn.as_ref().unwrap();
+    let real_time = store::now_secs();
+    for (age, object) in (1..).zip(&days) {
+        conn.execute(
+            "UPDATE versions SET saved_at = ?2 WHERE object = ?1",
+            params![object, real_time - age * DAY],
+        )
+        .unwrap();
+    }
+    store.prune_file(1, real_time - 3650 * DAY).unwrap();
+    assert_eq!(kept_objects(&store), days);
+}
+
+/// The way back kept before a restore must not take the place of the version the
+/// person chose, which is read next.
+#[test]
+fn restore_keeps_the_chosen_version() {
+    let (dir, mut store, real, _) = alias_fixture("bs-history-chosen");
+    store.keep_versions = 10;
+    let now = store::now_secs();
+    let conn = store.conn.as_ref().unwrap();
+    kept_under(conn, &real, 1, &real);
+    conn.execute("UPDATE versions SET saved_at = ?1", params![now - 7200])
+        .unwrap();
+    conn.execute(
+        "INSERT INTO versions(file_id, saved_at, mtime_s, mtime_ns, size, object, reason)
+         VALUES (1, ?1, 0, 0, 1, 'chosen', 'saved')",
+        params![now - 1],
+    )
+    .unwrap();
+    let mut version = copy_in_flight(&mut store, &dir, &real, "ff/undo");
+    version.reason = Reason::BeforeRestore;
+    assert!(store.finish_version(version, Ok(())).unwrap());
+    assert_eq!(kept_objects(&store), ["chosen", "ff/undo", "object-1"]);
+}
+
+/// Guards: privacy action: the name of a forgotten document is in no file of
+/// the store.
+#[test]
+fn forget_erases_the_name() {
+    let dir = crate::test_env::scratch_dir("bs-history-forget-name");
+    let file = dir.join("divorce-letter.txt");
+    std::fs::write(&file, "kept").unwrap();
+    let mut store = store_with(open_store(&dir.join("history.sqlite")).unwrap(), &dir);
+    kept_under(store.conn.as_ref().unwrap(), &file, 1, &file);
+    let holds_name = || {
+        ["history.sqlite", "history.sqlite-wal"].iter().any(|name| {
+            let bytes = std::fs::read(dir.join(name)).unwrap_or_default();
+            memchr::memmem::find(&bytes, b"divorce-letter").is_some()
+        })
+    };
+    assert!(holds_name());
+    store.forget(&[&file], Some(&file)).unwrap();
+    assert!(!holds_name());
+}
+
+/// Guards: privacy action: a copy that could not be deleted is reported and
+/// stays listed, by a forget of one document or of everything, and the other
+/// copies still go.
+#[test]
+fn undeletable_copy_reported() {
+    let (dir, mut store, real, _) = alias_fixture("bs-history-undeletable");
+    // Not even root removes a folder as a file.
+    std::fs::create_dir_all(dir.join("objects/object-1")).unwrap();
+    let other = dir.join("real/other.txt");
+    std::fs::write(&other, "another document").unwrap();
+    let conn = store.conn.as_ref().unwrap();
+    kept_under(conn, &real, 1, &real);
+    kept_under(conn, &other, 2, &other);
+    assert!(store.forget(&[&real], Some(&real)).is_err());
+    assert_eq!(kept_objects(&store), ["object-1", "object-2"]);
+    assert!(store.forget_everything().is_err());
+    assert_eq!(kept_objects(&store), ["object-1"]);
 }
 
 /// Ids of the rows left, in order.
@@ -493,7 +702,9 @@ fn rename_into_non_utf8_refused() {
     )
     .unwrap();
     let latin1 = Path::new(std::ffi::OsStr::from_bytes(b"/d/Relat\xf3rios.md"));
-    assert!(follow_renames(&conn, [(Path::new("/d/a.md"), latin1)]).is_err());
+    let transaction = conn.unchecked_transaction().unwrap();
+    assert!(follow_renames(&transaction, [(Path::new("/d/a.md"), latin1)]).is_err());
+    drop(transaction);
     assert_eq!(
         file_id_for_path(&conn, Path::new("/d/a.md")).unwrap(),
         Some(1)

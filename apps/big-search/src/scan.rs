@@ -314,8 +314,9 @@ pub(crate) fn reconcile_folder(
 /// `within`, only the catalogue rows below that folder are compared.
 /// `on_dir` gets every directory walked.
 ///
-/// The index is committed inside the pass, before the catalogue: a catalogue
-/// that ran ahead of the index would never report the difference again.
+/// The index is committed inside the pass, before the catalogue, also for what
+/// the caller had not saved yet: a catalogue that ran ahead of the index would
+/// never report the difference again.
 fn reconcile_roots(
     writer: &mut IndexWriter,
     f: &Fields,
@@ -327,6 +328,7 @@ fn reconcile_roots(
     let mut outcome = ReconcileOutcome::default();
     let scope = Scope::compile();
     state.scan_pass(|state| {
+        let caller_unsaved = state.has_unsaved();
         // The comparison reads the catalogue as persisted.
         state.persist()?;
         state.begin_scan()?;
@@ -355,7 +357,7 @@ fn reconcile_roots(
                 persist_state_if_needed(state)?;
             }
         }
-        if outcome.index_changed {
+        if caller_unsaved || outcome.index_changed {
             writer.commit().context("commit reconcile")?;
         }
         Ok(())
@@ -473,7 +475,7 @@ fn apply_scan_change(
     Ok(())
 }
 
-fn retained_offline_roots() -> Vec<PathBuf> {
+pub(crate) fn retained_offline_roots() -> Vec<PathBuf> {
     crate::settings::sources()
         .all()
         .iter()
@@ -549,6 +551,29 @@ mod tests {
         assert_eq!(name_hits(&index, "nested"), 0);
     }
 
+    /// Guards: persisted data: a pass that finds nothing of its own still
+    /// commits the name document behind a catalogue row it saves.
+    #[test]
+    fn pass_commits_callers_names() {
+        let base = scratch_dir("lsearch-scan-caller");
+        let tree = base.join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        let elsewhere = base.join("elsewhere.md");
+        std::fs::write(&elsewhere, b"x").unwrap();
+        let index = open_or_create(&base.join("idx")).unwrap();
+        let f = fields(&index).unwrap();
+        let mut writer = index.writer(15_000_000).unwrap();
+        let mut state =
+            State::empty(&base.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
+        upsert_path(&writer, &f, &elsewhere, None).unwrap();
+        state.set(&elsewhere, 1, 1);
+
+        let outcome = reconcile_folder(&mut writer, &f, &mut state, &tree, &mut |_| {}).unwrap();
+        assert!(!outcome.any());
+        drop(writer); // what a stop before the caller's own commit leaves
+        assert_eq!(name_hits(&index, "elsewhere"), 1);
+    }
+
     #[test]
     fn reconcile_subtree_skips_unchanged_children() {
         let base = scratch_dir("lsearch-scan-reconcile");
@@ -622,6 +647,71 @@ mod tests {
         assert!(report, "a file in an ignored folder came back");
         assert!(secret, "the worktree skipped the shared exclude file");
         assert!(!plain);
+    }
+
+    /// An unpacked archive can hold both files; a plain open of the FIFO waits
+    /// for a writer.
+    #[test]
+    fn fifo_commondir_passed_over() {
+        let base = scratch_dir("lsearch-scan-fifo-commondir");
+        std::fs::create_dir_all(base.join("g")).unwrap();
+        std::fs::write(base.join(".git"), "gitdir: g\n").unwrap();
+        crate::test_env::make_fifo(&base.join("g/commondir"));
+        let (answer, answered) = std::sync::mpsc::channel();
+        let file = base.join("notes.txt");
+        std::thread::spawn(move || answer.send(repo_ignored(&file, false)));
+        assert_eq!(
+            answered.recv_timeout(std::time::Duration::from_secs(20)),
+            Ok(false)
+        );
+    }
+
+    /// Git matches bytes, so a line in another encoding leaves the others in
+    /// force.
+    #[test]
+    fn ignore_file_bytes_and_size_bounded() {
+        let base = scratch_dir("lsearch-scan-ignore-bytes");
+        std::fs::create_dir(base.join(".git")).unwrap();
+        std::fs::write(base.join(".gitignore"), b"# n\xe3o\n*.key\r\n").unwrap();
+        assert!(repo_ignored(&base.join("a.key"), false));
+
+        // The rules before the limit apply; the line it cuts does not.
+        let mut long = b"*.key\n".to_vec();
+        long.extend(b"#\n".repeat(128 * 1024 - 4));
+        long.extend(b"*.txt\n");
+        std::fs::write(base.join(".gitignore"), long).unwrap();
+        assert!(repo_ignored(&base.join("a.key"), false));
+        assert!(!repo_ignored(&base.join("a.t"), false));
+        assert!(!repo_ignored(&base.join("a.txt"), false));
+        // The limit is for the whole path: a folder below adds nothing to it.
+        std::fs::create_dir(base.join("sub")).unwrap();
+        std::fs::write(base.join("sub/.gitignore"), "*.txt\n").unwrap();
+        assert!(!repo_ignored(&base.join("sub/a.txt"), false));
+        // Nor does another file of the same folder.
+        std::fs::create_dir(base.join(".git/info")).unwrap();
+        std::fs::write(base.join(".git/info/exclude"), "*.log\n").unwrap();
+        assert!(!repo_ignored(&base.join("a.log"), false));
+        // A clone inside owes nothing to the rules it does not follow.
+        std::fs::create_dir_all(base.join("clone/.git")).unwrap();
+        std::fs::write(base.join("clone/.gitignore"), "*.txt\n").unwrap();
+        assert!(repo_ignored(&base.join("clone/a.txt"), false));
+        std::fs::write(base.join(".gitignore"), "*.key\n").unwrap();
+        assert!(repo_ignored(&base.join("sub/a.txt"), false));
+    }
+
+    /// gitignore(5): git does not follow a link when it reads a `.gitignore`.
+    #[test]
+    fn linked_gitignore_left_unread() {
+        let base = scratch_dir("lsearch-scan-linked-gitignore");
+        std::fs::create_dir_all(base.join(".git")).unwrap();
+        std::fs::write(base.join("rules"), "\u{feff}*.txt\n*.md\n").unwrap();
+        std::os::unix::fs::symlink("rules", base.join(".gitignore")).unwrap();
+        assert!(!repo_ignored(&base.join("notes.txt"), false));
+        std::fs::remove_file(base.join(".gitignore")).unwrap();
+        std::fs::rename(base.join("rules"), base.join(".gitignore")).unwrap();
+        // A byte order mark is no part of the first rule.
+        assert!(repo_ignored(&base.join("notes.txt"), false));
+        assert!(repo_ignored(&base.join("notes.md"), false));
     }
 
     /// A Jujutsu repository with no `.git` is a work tree, as the `ignore`
@@ -846,5 +936,25 @@ mod tests {
             !paths.iter().any(|path| path.contains("/build/")),
             "build directories should be pruned: {paths:?}"
         );
+
+        // One `!` line of the user's brings a folder back with what it holds,
+        // and a byte that is not UTF-8 spoils only its own line.
+        std::fs::create_dir_all(home.join("Private/diary")).unwrap();
+        let user = crate::config::user_ignore();
+        std::fs::create_dir_all(user.parent().unwrap()).unwrap();
+        std::fs::write(&user, b"# n\xe3o indexar\nPrivate/\n!node_modules/\n").unwrap();
+        write_effective_ignore().unwrap();
+        let paths = visible_dirs(&home);
+        assert!(paths.contains(&home.join("project/node_modules/pkg")));
+        assert!(!paths.contains(&home.join("Private")), "{paths:?}");
+        assert!(
+            !paths.contains(&home.join("project/app/build")),
+            "{paths:?}"
+        );
+
+        // Rules that cannot be read are an error, never an empty list.
+        std::fs::remove_file(&user).unwrap();
+        std::fs::create_dir(&user).unwrap();
+        assert!(write_effective_ignore().is_err());
     }
 }

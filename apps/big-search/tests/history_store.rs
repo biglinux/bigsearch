@@ -355,19 +355,14 @@ fn folder_moved_onto_a_vanished_one(history: &SharedHistory, home: &Path) {
     }
     std::fs::remove_dir_all(docs.join("velha")).expect("delete the folder");
     kept_twice(history, &docs.join("nova/e.odt"));
+    let arriving = listed_objects(history, &docs.join("nova/e.odt"));
     std::fs::rename(docs.join("nova"), docs.join("velha")).expect("move the folder");
     history
         .lock()
         .note_rename(&docs.join("nova"), &docs.join("velha"))
         .expect("note the rename");
-    assert_eq!(
-        history
-            .lock()
-            .versions(&[&vanished])
-            .expect("versions")
-            .len(),
-        1
-    );
+    assert_eq!(arriving.len(), 1);
+    assert_eq!(listed_objects(history, &vanished), arriving);
     std::fs::write(&unmatched, "nova").expect("write");
     heard_save(history, &unmatched);
     assert!(
@@ -499,6 +494,12 @@ fn parked_versions_forgotten(history: &mut SharedHistory, home: &Path) {
     *history = restarted();
     caught_up(history, &[&r, &s]);
     assert!(listed_objects(history, &s).is_empty());
+    let at_r = listed_objects(history, &r);
+    assert!(!of_r.is_empty());
+    for object in &of_r {
+        assert!(object.exists(), "{} is already gone", object.display());
+        assert!(!at_r.contains(object), "{} is listed", object.display());
+    }
     history.lock().forget(&[&r], Some(&r)).expect("forget");
     for object in of_r {
         assert!(!object.exists(), "{} was left behind", object.display());

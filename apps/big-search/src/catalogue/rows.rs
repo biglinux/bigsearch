@@ -1,5 +1,5 @@
 //! Row work on the catalogue table: a page of a scan's rows merged with the
-//! stored ones, and [`State::persist`]'s pending changes applied in one
+//! stored ones, and [`persist`](super::State::persist)'s pending changes applied in one
 //! transaction.
 
 use super::{PendingChange, ScanChange, db_size_to_u64, u64_to_db_size};
