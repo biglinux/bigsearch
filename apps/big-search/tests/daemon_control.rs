@@ -626,13 +626,18 @@ fn inotify_reader_runs_idle() {
     );
     let data_folder = xdg_storage_home.join("big-search");
     let index_folders = [data_folder.join("index"), data_folder.join("content-index")];
-    let readers = || sources_readers(pid, &index_folders);
+    // Asked once per try: a thread leaves the list while it handles an event.
+    let policies = || {
+        sources_readers(pid, &index_folders)
+            .into_iter()
+            .map(|tid| thread_policy(pid, tid))
+            .collect::<Vec<_>>()
+    };
     assert!(
-        settles(|| readers().len() == 1),
-        "not one thread reads the sources' watch: {:?}",
-        readers()
+        settles(|| policies() == [libc::SCHED_IDLE]),
+        "not one idle thread reads the sources' watch: {:?}",
+        policies()
     );
-    assert_eq!(thread_policy(pid, readers()[0]), libc::SCHED_IDLE);
     assert_eq!(thread_policy(pid, pid), libc::SCHED_OTHER);
 }
 
