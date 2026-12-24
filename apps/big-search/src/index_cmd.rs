@@ -243,10 +243,23 @@ fn acquire_index_lock() -> Result<Option<std::fs::File>> {
     }
 }
 
-/// Whether a daemon of this session accepts connections.
+/// Whether a daemon of this session accepts connections, as the kernel lists
+/// its socket: the unit lets the daemon connect to none.
 fn daemon_listens() -> bool {
-    config::socket_path()
-        .is_some_and(|socket| std::os::unix::net::UnixStream::connect(socket).is_ok())
+    /// `__SO_ACCEPTCON`, the flags of a socket that listens.
+    const LISTENS: &str = "00010000";
+    let Some(socket) = config::socket_path() else {
+        return false;
+    };
+    std::fs::read_to_string("/proc/net/unix").is_ok_and(|sockets| {
+        // Num: RefCount Protocol Flags Type St Inode Path
+        sockets.lines().any(|line| {
+            line.split_whitespace().nth(3) == Some(LISTENS)
+                && socket
+                    .to_str()
+                    .is_some_and(|path| line.ends_with(&format!(" {path}")))
+        })
+    })
 }
 
 pub(super) fn cmd_daemon() -> Result<()> {

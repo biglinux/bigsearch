@@ -75,6 +75,11 @@ RestrictAddressFamilies=AF_UNIX
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @mount @reboot @swap @obsolete
+# The daemon serves its socket and connects to none. The session bus, the user
+# manager and other programs' sockets run commands for whoever asks, outside
+# this sandbox, and a read-only mount does not stop a connect; io_uring would
+# connect past the filter.
+SystemCallFilter=~connect:EPERM io_uring_setup:EPERM
 
 [Install]
 WantedBy=default.target
