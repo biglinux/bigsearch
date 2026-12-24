@@ -83,6 +83,28 @@ fn paused_loop_keeps_history_events() {
     );
 }
 
+/// Saves past what one batch offers the versions worker are not lost: the
+/// worker is offered the catalogue again, once it holds them.
+#[test]
+fn dropped_saves_restart_history_pass() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let base = scratch_dir("bs-watch-history-overflow");
+    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
+    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let roots = [base.join("docs")];
+    for (saves, pass_done) in [(512, true), (513, false)] {
+        let (mut watch_loop, _tx, _history_rx) = stopping_loop(&base, &roots);
+        for save in 0..saves {
+            let path = roots[0].join(format!("{save}.odt"));
+            watch_loop.heard.hear(Ok(created(path.clone())));
+            watch_loop.heard.hear(Ok(created(path)));
+        }
+        let batch = watch_loop.heard.take().unwrap();
+        watch_loop.apply_batch(batch).unwrap();
+        assert_eq!(watch_loop.history_pass_done, pass_done, "{saves} saves");
+    }
+}
+
 /// A burst past [`MAX_PATHS`] collapses into the folders that hold its
 /// paths, a source standing for itself, and past [`MAX_FOLDERS`] into a walk
 /// of the sources, told apart from a kernel overflow; the loop is woken once

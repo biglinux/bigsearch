@@ -96,6 +96,9 @@ pub(super) struct WatchBatch {
     /// Renames as reported pairs: the save that usually follows replaces the
     /// inode, so the destination alone would lose the document's past.
     pub(super) history_renames: Vec<(PathBuf, PathBuf)>,
+    /// Set when a save was left out of `history_paths`: the versions worker is
+    /// then offered the catalogue again.
+    pub(super) history_overflow: bool,
 }
 
 impl WatchBatch {
@@ -108,6 +111,7 @@ impl WatchBatch {
             origin_overflow: false,
             history_paths: HashSet::new(),
             history_renames: Vec::new(),
+            history_overflow: false,
         }
     }
 
@@ -160,10 +164,13 @@ impl WatchBatch {
     fn remember_history_path(&mut self, path: PathBuf) {
         // Filtered here: most changes are not documents, and each would cost a
         // clone and a channel send to reject in the worker.
-        if self.history_paths.len() < Self::HISTORY_LIMIT
-            && crate::history::may_be_a_document(&path)
-        {
+        if !crate::history::may_be_a_document(&path) {
+            return;
+        }
+        if self.history_paths.len() < Self::HISTORY_LIMIT || self.history_paths.contains(&path) {
             self.history_paths.insert(path);
+        } else {
+            self.history_overflow = true;
         }
     }
 

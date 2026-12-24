@@ -492,8 +492,9 @@ impl WatchLoop<'_> {
         if self.runtime.paused.load(Ordering::Relaxed) {
             // Resume reconciles what the index missed; saves and renames still
             // reach the versions worker, or the next start parks the rows of
-            // documents saved while paused.
+            // documents saved while paused. Origins too, which no walk reads.
             if let Some(batch) = self.heard.take() {
+                observe_origin_batch(&self.origin_writer, &batch);
                 self.send_history(batch.history_renames, batch.history_paths);
             }
             return Ok(());
@@ -511,6 +512,7 @@ impl WatchLoop<'_> {
             return Ok(());
         };
         if self.runtime.paused.load(Ordering::Relaxed) {
+            observe_origin_batch(&self.origin_writer, &batch);
             self.send_history(batch.history_renames, batch.history_paths);
             return Ok(());
         }
@@ -570,6 +572,10 @@ impl WatchLoop<'_> {
     }
 
     fn apply_control(&mut self, command: WatchControlCommand) -> Result<()> {
+        if matches!(command, WatchControlCommand::Rebuild) {
+            // Its walk is the one a start from the saved list owes.
+            self.check_sources_at = None;
+        }
         if apply_control_command(
             command,
             active_index_writer(&mut self.writer),
@@ -651,6 +657,9 @@ impl WatchLoop<'_> {
             )?);
         }
         self.send_history(history_renames, history_paths);
+        if batch.history_overflow {
+            self.restart_history_pass();
+        }
         let walk_started = if let Some(cause) = batch.rescan {
             match cause {
                 Rescan::Overflowed => log::warn!("inotify overflow: full rescan"),
@@ -696,6 +705,13 @@ impl WatchLoop<'_> {
         Ok(())
     }
 
+    /// Offer the versions worker the whole catalogue again, for the changes it
+    /// was not told of.
+    fn restart_history_pass(&mut self) {
+        self.history_pass_done = false;
+        self.history_cursor = None;
+    }
+
     /// Walk every source against the catalogue into `outcome`: after events
     /// were dropped, or on request. Returns when the walk began.
     fn rescan_sources(&mut self, outcome: &mut scan::ReconcileOutcome) -> Result<SystemTime> {
@@ -705,8 +721,7 @@ impl WatchLoop<'_> {
         self.check_sources_at = None;
         // The versions worker cannot trust what it heard either, so its pass
         // over the catalogue starts again from the top.
-        self.history_pass_done = false;
-        self.history_cursor = None;
+        self.restart_history_pass();
         let roots = self.roots;
         let walked = self
             .watches
@@ -851,12 +866,14 @@ fn rebuild(
         &offline,
     )
     .context("rebuild clear content index")?;
+    // Before the commit: a stop between the two leaves documents to read again,
+    // where rows without documents would say there is nothing to read.
+    content::clear_content_state(&offline).context("clear content state for rebuild")?;
     active_index_writer(content.writer)
         .commit()
         .context("commit content index rebuild clear")?;
     close_index_writer(content.writer).context("close content writer after rebuild clear")?;
     state.clear_except(&offline);
-    content::clear_content_state(&offline).context("clear content state for rebuild")?;
     let walked = watches.relist(roots.iter().map(PathBuf::as_path), |watches| {
         scan::reconcile_inline(writer, f, state, roots, &mut |dir| {
             watches.watch(dir);
