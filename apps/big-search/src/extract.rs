@@ -22,8 +22,11 @@ pub(crate) fn open_regular(path: &Path) -> Option<std::fs::File> {
 
 /// Why [`open_regular_with`] gave no file.
 pub(crate) enum Unopened {
-    /// Not a regular file, or not readable: read it again once it changes.
-    Refused,
+    /// Not a regular file: it has no text.
+    NotAFile,
+    /// The disk, the network or its permissions refused it: read it again once
+    /// it changes.
+    Unreadable,
     /// Under another process's write lease, or no descriptor free: a later pass may read it.
     Busy,
 }
@@ -32,7 +35,7 @@ impl From<std::io::Error> for Unopened {
     fn from(error: std::io::Error) -> Self {
         match error.raw_os_error() {
             Some(libc::EWOULDBLOCK | libc::EMFILE | libc::ENFILE) => Self::Busy,
-            _ => Self::Refused,
+            _ => Self::Unreadable,
         }
     }
 }
@@ -56,7 +59,7 @@ pub(crate) fn open_regular_with(
         .custom_flags(flags | libc::O_PATH)
         .open(path)?;
     if !handle.metadata()?.is_file() {
-        return Err(Unopened::Refused);
+        return Err(Unopened::NotAFile);
     }
     let reopen_path = format!("/proc/self/fd/{}", handle.as_raw_fd());
     std::fs::OpenOptions::new()

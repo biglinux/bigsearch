@@ -598,6 +598,39 @@ fn catalog_pass_indexes_every_batch() {
     );
 }
 
+/// A file that cannot be opened for a while keeps the text it had: its disk or
+/// its permissions come back without changing it.
+#[test]
+fn unreadable_file_keeps_its_text() {
+    use std::os::unix::fs::PermissionsExt;
+    if crate::test_env::runs_as_root() {
+        eprintln!("skipped: root reads any file");
+        return;
+    }
+    let _lock = ENV_LOCK.lock().unwrap();
+    let base = crate::test_env::scratch_dir("lsearch-unreadable");
+    let _env = [
+        EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap()),
+        EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap()),
+    ];
+    let path = base.join("a.md");
+    let index = crate::index::open_content_or_create(&base.join("content")).unwrap();
+    for (text, mode) in [("zebra", 0o644), ("zebra and more", 0o000)] {
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, PermissionsExt::from_mode(mode)).unwrap();
+        let (mtime, size) = catalogue::meta(&path).unwrap();
+        let mut catalog = catalogue::State::load(
+            &crate::config::state_db_path(),
+            crate::catalogue::NAME_NAMESPACE,
+        );
+        catalog.set(&path, mtime, size);
+        catalog.persist().unwrap();
+        index_pending_catalog(&index).unwrap();
+        let found = crate::query::search_content(&index.reader().unwrap(), "zebra", 10).unwrap();
+        assert_eq!(found.len(), 1, "mode {mode:o}");
+    }
+}
+
 /// The text is read once: by the extension, or by what the bytes are when the
 /// extension is wrong.
 #[test]

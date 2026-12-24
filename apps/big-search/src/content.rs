@@ -414,6 +414,7 @@ fn run_extraction_worker(
             continue;
         };
         let (mtime, size) = catalogue::meta_pair(&metadata);
+        let mut unreadable = false;
         // Only a regular file is read: a link would duplicate its target's body.
         // The descriptor is held through the extraction: while it is open no
         // other process can take a write lease, so no reader below skips the file.
@@ -435,13 +436,18 @@ fn run_extraction_worker(
                 busy += 1;
                 continue;
             }
-            Err(extract::Unopened::Refused) => None,
+            Err(extract::Unopened::NotAFile) => None,
+            Err(extract::Unopened::Unreadable) => {
+                unreadable = true;
+                None
+            }
         };
         let _ = tx.send(ContentResult {
             path,
             mtime,
             size,
             body,
+            unreadable,
         });
     }
     busy
@@ -494,7 +500,7 @@ fn write_content_results(
             upsert_with_body(writer, f, &result.path, &body)?;
             indexed += 1;
             uncommitted = true;
-        } else {
+        } else if !result.unreadable {
             // What it held before must not answer for it. Without a row there
             // was most likely no document, and the delete waits for a commit.
             writer.delete_term(crate::scan::path_term(f.path, &result.path));
@@ -870,6 +876,9 @@ struct ContentResult {
     mtime: i64,
     size: u64,
     body: Option<String>,
+    /// It could not be opened, which says nothing of its text: what was read
+    /// before stays.
+    unreadable: bool,
 }
 
 /// Replace a content doc with one carrying path + body.
