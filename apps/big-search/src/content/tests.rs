@@ -630,6 +630,58 @@ fn unreadable_file_keeps_its_text() {
     }
 }
 
+/// Guards: persisted data: rows an older version wrote are read again once, and
+/// only those of the formats whose readers changed.
+#[test]
+fn older_readings_read_again_once() {
+    let _lock = env_lock();
+    let base = crate::test_env::scratch_dir("lsearch-reread");
+    let _env = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
+    let open = || {
+        catalogue::State::open(
+            &crate::config::state_db_path(),
+            crate::catalogue::CONTENT_NAMESPACE,
+        )
+        .unwrap()
+    };
+    let (document, note) = (Path::new("/h/Old.DOC"), Path::new("/h/note.txt"));
+    let mut rows = open();
+    rows.set(document, 5, 7);
+    rows.set(note, 5, 7);
+    rows.persist().unwrap();
+
+    mark_older_readings_stale().unwrap();
+    let mut rows = open();
+    assert_eq!(rows.recorded(document), Some(STALE_CONTENT));
+    assert_eq!(rows.recorded(note), Some((5, 7)));
+
+    rows.set(document, 5, 7);
+    rows.persist().unwrap();
+    mark_older_readings_stale().unwrap();
+    assert_eq!(open().recorded(document), Some((5, 7)));
+}
+
+/// A file out of reach for a while is not recorded as read.
+#[test]
+fn unreachable_file_stays_pending() {
+    use std::os::unix::fs::PermissionsExt;
+    if crate::test_env::runs_as_root() {
+        eprintln!("skipped: root reads any folder");
+        return;
+    }
+    let base = crate::test_env::scratch_dir("lsearch-unreachable");
+    let folder = base.join("folder");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("a.md"), "zebra").unwrap();
+    let mut selection = CatalogSelection::new(10, u64::MAX, None, Duration::ZERO);
+    std::fs::set_permissions(&folder, PermissionsExt::from_mode(0o000)).unwrap();
+    let taken = selection.take(folder.join("a.md"), 1, 5);
+    std::fs::set_permissions(&folder, PermissionsExt::from_mode(0o700)).unwrap();
+    assert!(taken);
+    let (batch, _) = selection.finish();
+    assert!(batch.files.is_empty() && batch.non_candidates.is_empty());
+}
+
 /// The text is read once: by the extension, or by what the bytes are when the
 /// extension is wrong.
 #[test]

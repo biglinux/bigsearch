@@ -396,6 +396,12 @@ A document that opens as a PDF, an RTF file, a web page or OLE2 goes to that
 reader whatever its extension says, except a page under a text extension, which
 is indexed as its source. One that declares no type is read as plain text when
 the reader of its extension finds nothing (`extract::read_document`).
+A zip under `.doc` or `.rtf` goes to the office reader, and the main part an
+office archive holds says its format (`extract::office_format`).
+
+When the readers of some formats improve, `content::READERS_VERSION` goes up: the
+next start marks the rows of those extensions stale and the paced content pass
+reads them again, once, each keeping its old text until then.
 
 Every indexed file is untrusted input. Subprocesses get argv arrays, never a
 shell, a null stdin and a capped stdout, with `RLIMIT_AS`, a CPU-time limit and

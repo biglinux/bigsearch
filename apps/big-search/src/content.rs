@@ -5,6 +5,7 @@ use crate::index::{ContentFields, content_fields};
 use crate::{catalogue, extract, throttle};
 use anyhow::{Context, Result};
 use std::collections::BTreeSet;
+use std::io::ErrorKind::{NotADirectory, NotFound};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -652,6 +653,48 @@ pub(crate) fn mark_content_stale(path: &Path) -> Result<()> {
     content_state.persist()
 }
 
+/// Raised when the readers find text in documents of [`REREAD_EXTENSIONS`] that
+/// they missed before, so that a start reads those again, once.
+const READERS_VERSION: i64 = 1;
+const READERS_VERSION_KEY: &str = "content_readers_version";
+const REREAD_EXTENSIONS: [&str; 8] = ["doc", "docx", "odp", "ods", "odt", "pptx", "rtf", "xlsx"];
+
+/// Marks the documents an older version's readers may have read badly, for the
+/// content pass to read again. Each keeps answering searches with the text it
+/// has until then.
+///
+/// # Errors
+///
+/// Returns an error when the content state cannot be read or written.
+pub fn mark_older_readings_stale() -> Result<()> {
+    const PAGE: usize = 2048;
+    let mut content_state = catalogue::State::open(
+        &crate::config::state_db_path(),
+        crate::catalogue::CONTENT_NAMESPACE,
+    )?;
+    if content_state.meta(READERS_VERSION_KEY)? == Some(READERS_VERSION) {
+        return Ok(());
+    }
+    let (stale_mtime, stale_size) = STALE_CONTENT;
+    let mut after = None;
+    loop {
+        let page = content_state.entries_after(after.as_deref(), PAGE)?;
+        for (path, _, _) in &page {
+            if extract::ext_of(path).is_some_and(|ext| REREAD_EXTENSIONS.contains(&ext.as_str())) {
+                content_state.set(path, stale_mtime, stale_size);
+            }
+        }
+        content_state.persist()?;
+        match page.last() {
+            Some((last, _, _)) if page.len() == PAGE => {
+                after = Some(last.to_string_lossy().into_owned());
+            }
+            _ => break,
+        }
+    }
+    content_state.set_meta(READERS_VERSION_KEY, Some(READERS_VERSION))
+}
+
 /// Forgets every content state row but those of the folders `kept` and below,
 /// so every other file is extracted again.
 ///
@@ -744,9 +787,18 @@ struct CatalogSelection {
     deferred: Vec<PathBuf>,
     soonest_retry_secs: Option<i64>,
     non_candidates: Vec<(PathBuf, i64, u64)>,
+    /// Unplugged sources, read at the first path that is not there.
+    offline: std::cell::OnceCell<Vec<PathBuf>>,
 }
 
 impl CatalogSelection {
+    fn is_offline(&self, path: &Path) -> bool {
+        self.offline
+            .get_or_init(crate::scan::retained_offline_roots)
+            .iter()
+            .any(|root| path.starts_with(root))
+    }
+
     fn new(limit: usize, byte_limit: u64, after: CatalogCursor, min_change_age: Duration) -> Self {
         let now_epoch_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -764,6 +816,7 @@ impl CatalogSelection {
             deferred: Vec::new(),
             soonest_retry_secs: None,
             non_candidates: Vec::new(),
+            offline: std::cell::OnceCell::new(),
         }
     }
 
@@ -789,8 +842,15 @@ impl CatalogSelection {
         // does, so `$HOME` itself would sit inside the edit cooldown; a FIFO
         // blocks the worker that opens it, and with it the whole pass.
         let settled = match std::fs::symlink_metadata(&path) {
-            Err(_) => true, // gone before the pass reached it
             Ok(md) => !md.is_file(),
+            Err(e) if matches!(e.kind(), NotFound | NotADirectory) && !self.is_offline(&path) => {
+                true // gone before the pass reached it
+            }
+            // Out of reach, not gone: a row would say it was read.
+            Err(_) => {
+                self.after = Some(path_key);
+                return true;
+            }
         };
         if !is_extraction_candidate(&path) || settled {
             self.after = Some(path_key);
@@ -911,7 +971,7 @@ fn estimated_read_bytes(path: &Path, size: u64) -> u64 {
     }
 }
 
-fn is_extraction_candidate(path: &Path) -> bool {
+pub(crate) fn is_extraction_candidate(path: &Path) -> bool {
     let (do_content, do_metadata) = crate::settings::policy_for(path);
     (do_content && extract::is_content_path(path))
         || (do_metadata && crate::meta::is_meta_candidate(path))

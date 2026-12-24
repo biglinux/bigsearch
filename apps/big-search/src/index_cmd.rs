@@ -46,6 +46,7 @@ pub(super) fn cmd_reindex(roots: &[String]) -> Result<()> {
     } else {
         explicit_rebuild_plan(explicit_roots, &index, &mut content_index)?
     };
+    content::mark_older_readings_stale()?;
 
     let t0 = Instant::now();
     let mut name_writer = index::bulk_writer(&index)?;
@@ -723,6 +724,9 @@ fn startup_name_state(empty: bool, content_index: &tantivy::Index) -> catalogue:
     // the walk.
     if let Err(e) = ensure_content_state_matches_index(content_index) {
         log::warn!("check content index state: {e:#}");
+    }
+    if let Err(e) = content::mark_older_readings_stale() {
+        log::warn!("mark documents to read again: {e:#}");
     }
     let mut state = catalogue::State::load(
         &crate::config::state_db_path(),

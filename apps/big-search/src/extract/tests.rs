@@ -488,6 +488,31 @@ fn html_in_doc_reads_as_page() {
     );
 }
 
+/// Programs save the zip formats under the old extensions, and downloads mix
+/// them: the parts tell the format.
+#[test]
+fn misnamed_office_document_read() {
+    let dir = temporary_extract_dir("misnamed-office");
+    let word = [("word/document.xml", "<w:p><w:t>segredo</w:t></w:p>")];
+    let sheet = [
+        ("xl/workbook.xml", "<workbook/>"),
+        ("xl/sharedStrings.xml", "<sst><si><t>segredo</t></si></sst>"),
+    ];
+    let writer = [("content.xml", "<text:p>segredo</text:p>")];
+    for (name, parts) in [
+        ("word.doc", &word[..]),
+        ("word.rtf", &word),
+        ("word.odt", &word),
+        ("sheet.docx", &sheet),
+        ("writer.doc", &writer),
+        ("writer.docx", &writer),
+    ] {
+        let path = dir.join(name);
+        std::fs::write(&path, office_zip(parts).into_inner()).unwrap();
+        assert_eq!(content(&path).as_deref(), Some("segredo\n"), "{name}");
+    }
+}
+
 /// Guards: bound: a spine naming one long file over and over costs that file
 /// once, and an endless one stops at the limit.
 #[test]

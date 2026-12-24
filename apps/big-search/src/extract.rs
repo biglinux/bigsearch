@@ -197,11 +197,16 @@ fn read_document<T>(path: &Path, ext: &str, read: impl Fn(Reader) -> Option<T>) 
         .take(OPENING_BYTES)
         .read_to_end(&mut opening)
         .ok()?;
-    let declared = Reader::of_opening(&opening).or_else(|| {
-        // Scanners and mail gateways leave bytes before the header.
-        (by_ext == Reader::Pdf && memchr::memmem::find(&opening, b"%PDF-").is_some())
-            .then_some(Reader::Pdf)
-    });
+    let declared = Reader::of_opening(&opening)
+        .or_else(|| {
+            // Scanners and mail gateways leave bytes before the header.
+            (by_ext == Reader::Pdf && memchr::memmem::find(&opening, b"%PDF-").is_some())
+                .then_some(Reader::Pdf)
+        })
+        .or_else(|| {
+            (matches!(by_ext, Reader::Word | Reader::Rtf) && opening.starts_with(b"PK\x03\x04"))
+                .then_some(Reader::Office)
+        });
     let reader = match (declared, by_ext) {
         // A page under a text name (a template, a script) is its source.
         (Some(Reader::Html), Reader::Text) => Reader::Text,
@@ -310,11 +315,15 @@ pub fn described(path: &Path) -> Option<Described> {
                 let (text, title) = crate::extract_pdf::read_pdf_titled(path)?;
                 (text, title, crate::prominent::prominent_lines(path, "pdf"))
             }
-            Reader::Office => (
-                read_office(path, &ext)?,
-                office_declared_title(path, &ext),
-                crate::prominent::prominent_lines(path, &ext),
-            ),
+            Reader::Office => {
+                let text = read_office(path, &ext)?;
+                let format = office_format(&open_archive(path)?, &ext);
+                (
+                    text,
+                    office_declared_title(path, format),
+                    crate::prominent::prominent_lines(path, format),
+                )
+            }
             Reader::Epub | Reader::Mail | Reader::Rtf | Reader::Word => {
                 let (text, title) = read_titled(path, reader)?;
                 (text, title, Vec::new())
@@ -489,6 +498,27 @@ pub(crate) fn open_archive(
     capped_zip(std::io::BufReader::new(open_regular(path)?))
 }
 
+/// The extension of the format whose main part `zip` holds, for a document saved
+/// under another one; `ext` when it holds none.
+fn office_format<'a, R: std::io::Read + std::io::Seek>(
+    zip: &zip::ZipArchive<R>,
+    ext: &'a str,
+) -> &'a str {
+    let main_parts = [
+        ("word/document.xml", "docx"),
+        ("ppt/presentation.xml", "pptx"),
+        ("xl/workbook.xml", "xlsx"),
+        (
+            "content.xml",
+            if ext.starts_with("od") { ext } else { "odt" },
+        ),
+    ];
+    main_parts
+        .into_iter()
+        .find(|(part, _)| zip.index_for_name_raw(part.as_bytes()).is_some())
+        .map_or(ext, |(_, format)| format)
+}
+
 /// Slides, worksheets, speaker notes, headers or footers read from one archive,
 /// each kind on its own. Bounds both the name `Vec` and the read loop.
 const MAX_NUMBERED_PARTS: usize = 512;
@@ -533,7 +563,7 @@ pub fn office_text_from_reader<R: std::io::Read + std::io::Seek>(
     ext: &str,
 ) -> Option<String> {
     let mut zip = capped_zip(reader)?;
-    let parts = text_parts(&zip, ext)?;
+    let parts = text_parts(&zip, office_format(&zip, ext))?;
 
     let cap = max_extract_bytes();
     // Markup decompressed across all parts: parts of markup with no text would
