@@ -269,7 +269,7 @@ pub(super) fn cmd_daemon() -> Result<()> {
     // Before anything is written: the data directory must not be readable by
     // other local accounts (it maps the user's whole home).
     config::ensure_private_data_dir().context("secure data directory")?;
-    // No runtime directory means no private place for the socket and the lock.
+    // No runtime directory means no private place for the socket.
     // Serving from `/tmp` instead would put the index behind a socket any local
     // account can replace, so the service refuses to start at all.
     let socket_path = config::socket_path()
