@@ -649,6 +649,38 @@ mod tests {
         assert!(!plain);
     }
 
+    /// An unpacked archive can hold both files; a plain open of the FIFO waits
+    /// for a writer.
+    #[test]
+    fn fifo_commondir_does_not_block() {
+        let base = scratch_dir("lsearch-scan-fifo-commondir");
+        std::fs::create_dir_all(base.join("g")).unwrap();
+        std::fs::write(base.join(".git"), "gitdir: g\n").unwrap();
+        crate::test_env::make_fifo(&base.join("g/commondir"));
+        let (answer, answered) = std::sync::mpsc::channel();
+        let file = base.join("notes.txt");
+        std::thread::spawn(move || answer.send(repo_ignored(&file, false)));
+        assert_eq!(
+            answered.recv_timeout(std::time::Duration::from_secs(20)),
+            Ok(false)
+        );
+    }
+
+    /// gitignore(5): git does not follow a link when it reads a `.gitignore`.
+    #[test]
+    fn linked_gitignore_is_not_read() {
+        let base = scratch_dir("lsearch-scan-linked-gitignore");
+        std::fs::create_dir_all(base.join(".git")).unwrap();
+        std::fs::write(base.join("rules"), "\u{feff}*.txt\n*.md\n").unwrap();
+        std::os::unix::fs::symlink("rules", base.join(".gitignore")).unwrap();
+        assert!(!repo_ignored(&base.join("notes.txt"), false));
+        std::fs::remove_file(base.join(".gitignore")).unwrap();
+        std::fs::rename(base.join("rules"), base.join(".gitignore")).unwrap();
+        // A byte order mark is no part of the first rule.
+        assert!(repo_ignored(&base.join("notes.txt"), false));
+        assert!(repo_ignored(&base.join("notes.md"), false));
+    }
+
     /// A Jujutsu repository with no `.git` is a work tree, as the `ignore`
     /// crate's walker treats it.
     #[test]

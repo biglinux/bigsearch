@@ -13,6 +13,7 @@ files:
   - apps/big-search/src/content_dedupe.rs
   - apps/big-search/src/history.rs
   - apps/big-search/src/history/**
+  - apps/big-search/src/scan/scope.rs
 ignores:
   - '**/tests.rs'
 rule:
@@ -20,6 +21,7 @@ rule:
     - any:
         - pattern: File::open($PATH)
         - pattern: std::fs::File::open($PATH)
+        - pattern: std::fs::read_to_string($PATH)
         - pattern: FileFormat::from_file($PATH)
         - pattern: file_format::FileFormat::from_file($PATH)
         - pattern: imagesize::size($PATH)
@@ -36,3 +38,6 @@ rule:
           has:
             field: name
             regex: ^open_regular_with$
+    # mime.rs reads the installed MIME database, not a document.
+    - not:
+        pattern: std::fs::read_to_string(dir.join($NAME))

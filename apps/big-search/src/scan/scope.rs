@@ -1,9 +1,11 @@
 //! What lies outside the index: hidden paths, the built-in and personal ignore
 //! rules every source shares, and the ignore files of each folder.
 
+use crate::extract::{open_regular, open_regular_with};
 use anyhow::{Context, Result};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::ffi::OsStr;
+use std::io::{BufRead as _, BufReader, Read as _};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -361,9 +363,10 @@ impl FolderFiles {
     fn enter(&self, dir: &Path) -> Option<Self> {
         let root = work_tree_root(dir);
         let work_tree_root = root.is_some();
-        let dot_ignore = read_ignore_file(dir, &dir.join(".ignore"));
+        let dot_ignore = read_ignore_file(dir, &dir.join(".ignore"), 0);
         let gitignore = if work_tree_root || self.work_tree_len.is_some() {
-            read_ignore_file(dir, &dir.join(".gitignore"))
+            // Git reads no `.gitignore` through a link.
+            read_ignore_file(dir, &dir.join(".gitignore"), libc::O_NOFOLLOW)
         } else {
             None
         };
@@ -380,7 +383,7 @@ impl FolderFiles {
             files.gitignores.clear();
             if let Some(WorkTreeRoot::Git { dot_git_is_file }) = root {
                 let exclude = git_common_dir(dir, dot_git_is_file).join("info/exclude");
-                files.gitignores.extend(read_ignore_file(dir, &exclude));
+                files.gitignores.extend(read_ignore_file(dir, &exclude, 0));
             }
             files.work_tree_len = Some(below_offset(dir));
         }
@@ -416,15 +419,21 @@ fn first_opinion(files: &[Arc<Gitignore>], path: &Path, is_dir: bool) -> Option<
         .map(|matched| matched.is_ignore())
 }
 
-/// The rules of an ignore file, matched below `dir`; `None` when there is no
-/// such file or it holds no rule.
-fn read_ignore_file(dir: &Path, file: &Path) -> Option<Arc<Gitignore>> {
-    if !file.is_file() {
-        return None;
-    }
+/// The rules of an ignore file, opened with `flags` and matched below `dir`;
+/// `None` when there is no such file or it holds no rule.
+fn read_ignore_file(dir: &Path, file: &Path, flags: libc::c_int) -> Option<Arc<Gitignore>> {
+    let opened = open_regular_with(file, flags).ok()?;
     let mut builder = GitignoreBuilder::new(dir);
-    // A line that does not parse leaves the others in force, as in the walk.
-    let _ = builder.add(file);
+    for (number, line) in BufReader::new(opened).lines().enumerate() {
+        let Ok(line) = line else { break };
+        let rule = if number == 0 {
+            line.trim_prefix('\u{feff}')
+        } else {
+            &line
+        };
+        // A line that does not parse leaves the others in force.
+        let _ = builder.add_line(None, rule);
+    }
     builder
         .build()
         .ok()
@@ -471,7 +480,7 @@ fn git_common_dir(work_tree: &Path, dot_git_is_file: bool) -> PathBuf {
     if !dot_git_is_file {
         return dot_git;
     }
-    let Some(git_dir) = std::fs::read_to_string(&dot_git).ok().and_then(|text| {
+    let Some(git_dir) = read_git_pointer(&dot_git).and_then(|text| {
         text.lines()
             .find_map(|line| line.strip_prefix("gitdir:"))
             .map(|named| work_tree.join(named.trim()))
@@ -479,10 +488,24 @@ fn git_common_dir(work_tree: &Path, dot_git_is_file: bool) -> PathBuf {
         return dot_git;
     };
     // A submodule's git folder holds its own files and no `commondir`.
-    match std::fs::read_to_string(git_dir.join("commondir")) {
-        Ok(common) => git_dir.join(common.trim()),
-        Err(_) => git_dir,
+    match read_git_pointer(&git_dir.join("commondir")) {
+        Some(common) => git_dir.join(common.trim()),
+        None => git_dir,
     }
+}
+
+/// Longest `.git` or `commondir` file read: one path and its `gitdir:` label.
+const MAX_GIT_POINTER_BYTES: u64 = 8 * 1024;
+
+/// The text of a file by which git names a folder. Any folder scanned may hold
+/// one, and it may name any path.
+fn read_git_pointer(file: &Path) -> Option<String> {
+    let mut text = String::new();
+    open_regular(file)?
+        .take(MAX_GIT_POINTER_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
+    Some(text)
 }
 
 /// Where the ignore rules are anchored for `path`: the source holding it, so a
