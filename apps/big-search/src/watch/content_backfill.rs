@@ -332,6 +332,7 @@ pub(super) fn run_content_backfill_batch(
     prune_orphans_after_deletion(content_index, writer, f, content_backfill)?;
 
     let batch = next_batch(content_backfill)?;
+    let reached = batch.files.len() + batch.deferred.len();
 
     let processed = if batch.files.is_empty() {
         None
@@ -348,6 +349,11 @@ pub(super) fn run_content_backfill_batch(
         content_backfill.pass_settled_any |= read.busy.len() < attempted;
         content_backfill.leave_unread(&read.busy);
         Some((attempted, read.indexed))
+    };
+    content_backfill.pass_ahead = if batch.has_more {
+        content_backfill.pass_ahead.saturating_sub(reached)
+    } else {
+        0
     };
     content_backfill
         .deferred_gauge
@@ -396,12 +402,6 @@ fn next_batch(content_backfill: &mut ContentBackfill) -> Result<content::Pending
     let (batch, next_cursor) = match pass {
         Pass::Catalogue => content::pending_catalog_batch_after(cursor, limit, cooldown)?,
         Pass::Listed(paths) => content::pending_listed_batch(paths, cursor, limit, cooldown)?,
-    };
-    content_backfill.pass_ahead = if next_cursor.is_some() {
-        let reached = batch.files.len() + batch.deferred.len();
-        content_backfill.pass_ahead.saturating_sub(reached)
-    } else {
-        0
     };
     content_backfill.cursor = next_cursor;
     content_backfill.pass_deferred += batch.deferred.len();

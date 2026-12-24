@@ -394,7 +394,7 @@ fn failed_index_passes_saves_on() {
 }
 
 /// Guards: recovery: a stop already taken ends the daemon with its own status,
-/// also when the batch before it fails.
+/// also when the batch before it fails, and the next start walks.
 #[test]
 fn stop_outranks_failed_batch() {
     let _lock = env_lock();
@@ -409,16 +409,21 @@ fn stop_outranks_failed_batch() {
     for wakes in [vec![], vec![WatchMessage::Heard]] {
         let case = base.join(format!("case-{}", wakes.len()));
         let (watch_loop, tx, _history_rx) = stopping_loop(&case, &roots);
-        rusqlite::Connection::open(case.join("state.db"))
-            .unwrap()
-            .execute_batch("DROP TABLE file_state")
-            .unwrap();
+        let db = rusqlite::Connection::open(case.join("state.db")).unwrap();
+        db.execute_batch(
+            "DROP TABLE file_state;
+             INSERT INTO meta(key, value) VALUES ('watch_fingerprint', 7);",
+        )
+        .unwrap();
         watch_loop.heard.hear(Ok(created(saved.clone())));
         for wake in wakes {
             tx.send(wake).unwrap();
         }
         tx.send(WatchMessage::Stop(75)).unwrap();
         assert_eq!(watch_loop.run_until_stopped(), 75);
+        let recorded = "SELECT count(*) FROM meta WHERE key = 'watch_fingerprint'";
+        let runs: i64 = db.query_row(recorded, [], |row| row.get(0)).unwrap();
+        assert_eq!(runs, 0, "the lost batch's run is still trusted");
     }
 }
 

@@ -382,7 +382,11 @@ impl WatchLoop<'_> {
             if let Err(error) = handled {
                 log::error!("indexing failed: {error:#}");
                 return match self.stop_status {
-                    Some(status) => status,
+                    Some(status) => {
+                        self.pass_on_saves();
+                        self.forget_failed_run();
+                        status
+                    }
                     None => self.outlast_failure(),
                 };
             }
@@ -410,7 +414,16 @@ impl WatchLoop<'_> {
             match self.rx.recv_timeout(remaining) {
                 Ok(WatchMessage::Stop(asked)) => {
                     status = asked;
+                    let last_burst = Instant::now() + DEBOUNCE;
+                    while self.wait_out_burst(last_burst).is_some() {}
                     break;
+                }
+                // Accepted before the failure: the next start's first pass
+                // reads it.
+                Ok(WatchMessage::ControlCommand(WatchControlCommand::ReindexPath(path))) => {
+                    if let Err(error) = content::mark_content_stale(&path) {
+                        log::error!("mark a file to read again: {error:#}");
+                    }
                 }
                 Ok(WatchMessage::ControlCommand(WatchControlCommand::Rescan)) | Err(_) => break,
                 Ok(_) => {}
