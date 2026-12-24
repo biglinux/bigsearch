@@ -311,25 +311,42 @@ impl OriginWriter {
             now,
         );
 
-        if let Some(mut record) = select_record(conn, &src_key)? {
-            record.path = dst_key;
-            record.fs = arrived.fs;
-            record.ino = arrived.ino;
-            record.born = arrived.born;
-            record.updated_at = now;
-            upsert_record(conn, &record)?;
-            if src_key != record.path {
-                conn.execute("DELETE FROM file_origin WHERE path = ?1", params![src_key])?;
-            }
-            return Ok(());
-        }
-
-        let record = OriginRecord {
-            source_app: app_id.map(str::to_string),
-            source_path: Some(src_key),
-            ..arrived
+        // The file is at `dst` by now: a rename nobody registered leaves its
+        // record under an older name, found by the file itself.
+        let moved = match select_record(conn, &src_key)? {
+            Some(record) => Some(record),
+            None => select_by_identity(conn, &dst)?,
         };
-        upsert_record(conn, &record)
+        let changes = conn.unchecked_transaction()?;
+        // Whatever `dst` recorded was of a file this one took the place of.
+        for gone in [
+            Some(&dst_key),
+            Some(&src_key),
+            moved.as_ref().map(|old| &old.path),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            changes.execute("DELETE FROM file_origin WHERE path = ?1", params![gone])?;
+        }
+        let record = match moved {
+            Some(record) => OriginRecord {
+                path: arrived.path,
+                fs: arrived.fs,
+                ino: arrived.ino,
+                born: arrived.born,
+                updated_at: now,
+                ..record
+            },
+            None => OriginRecord {
+                source_app: app_id.map(str::to_string),
+                source_path: Some(src_key),
+                ..arrived
+            },
+        };
+        upsert_record(&changes, &record)?;
+        changes.commit()?;
+        Ok(())
     }
 
     /// Records that `dst` was made from `src`.
@@ -487,16 +504,14 @@ impl OriginReader {
 /// recording is turned off: what was recorded before is still on disk.
 ///
 /// Rows are deleted rather than the file: the watcher may hold its own
-/// connection and would keep writing into an unlinked inode. `VACUUM`
-/// afterwards because forgetting has to mean the rows are gone from the file,
-/// not merely unreferenced inside it.
+/// connection and would keep writing into an unlinked inode.
 pub(crate) fn forget_all(path: &Path) -> Result<()> {
     if !path.exists() {
         return Ok(());
     }
     let conn = open_writer(path).with_context(|| format!("open origin db {}", path.display()))?;
     conn.execute("DELETE FROM file_origin", [])?;
-    conn.execute_batch("VACUUM")?;
+    crate::catalogue::erase_deleted_rows(&conn)?;
     log::info!("every recorded file origin was forgotten");
     Ok(())
 }

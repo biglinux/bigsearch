@@ -286,7 +286,7 @@ impl History {
         }
         conn.execute("DELETE FROM versions", [])?;
         conn.execute("DELETE FROM files", [])?;
-        conn.execute_batch("VACUUM")?;
+        crate::catalogue::erase_deleted_rows(conn)?;
         self.paused_for_space = false;
         log::info!("every kept version was forgotten");
         Ok(())

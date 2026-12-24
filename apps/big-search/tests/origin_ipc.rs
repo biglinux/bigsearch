@@ -201,3 +201,66 @@ fn cli_exposes_origin_commands() {
         "{capabilities}"
     );
 }
+
+/// A move keeps where the file came from, whatever was recorded at the name it
+/// takes and however it was renamed before.
+#[test]
+fn registered_move_keeps_download_origin() {
+    let base = scratch::scratch_dir("bs-origin-move");
+    let (home, data, run) = (base.join("home"), base.join("data"), base.join("run"));
+    let docs = home.join("docs");
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::create_dir_all(&run).unwrap();
+    let sock = run.join("biglinux/indexd.sock");
+    let _daemon = serve(&home, &data, &run, &sock);
+    let request = |cmd: &str, fields: &str| {
+        send_daemon_request(&sock, &format!(r#"{{"v":2,"cmd":"{cmd}",{fields}}}"#))
+    };
+    let origin = |path: &Path| request("origin", &format!(r#""path":"{}""#, path.display()));
+    let register_move = |src: &Path, dst: &Path| {
+        let fields = format!(r#""src":"{}","dst":"{}""#, src.display(), dst.display());
+        let reply = request("register_move", &fields);
+        assert!(reply.contains(r#""kind":"ok""#), "{reply}");
+    };
+    let source = home.join("original.pdf");
+    std::fs::write(&source, "pdf").unwrap();
+
+    // The name it takes belonged to a file since deleted.
+    let taken = docs.join("r.pdf");
+    std::fs::write(&taken, "old").unwrap();
+    request(
+        "register_created",
+        &format!(r#""path":"{}","app_id":"big-text-editor""#, taken.display()),
+    );
+    let copied = home.join("copied.pdf");
+    std::fs::copy(&source, &copied).unwrap();
+    let fields = format!(
+        r#""src":"{}","dst":"{}""#,
+        source.display(),
+        copied.display()
+    );
+    request("register_copy", &fields);
+    // As a download is recorded, which replaces no record of another kind.
+    let changed = rusqlite::Connection::open(data.join("big-search/origin.sqlite"))
+        .unwrap()
+        .execute(
+            "UPDATE file_origin SET kind = 'web_download' WHERE path = ?1",
+            [copied.to_str().unwrap()],
+        );
+    assert_eq!(changed, Ok(1));
+    std::fs::rename(&copied, &taken).unwrap();
+    register_move(&copied, &taken);
+    assert!(
+        origin(&taken).contains("web_download"),
+        "{}",
+        origin(&taken)
+    );
+
+    // A rename nobody registered comes before the next move.
+    let renamed = docs.join("renamed.pdf");
+    std::fs::rename(&taken, &renamed).unwrap();
+    let last = docs.join("last.pdf");
+    std::fs::rename(&renamed, &last).unwrap();
+    register_move(&renamed, &last);
+    assert!(origin(&last).contains("web_download"), "{}", origin(&last));
+}
