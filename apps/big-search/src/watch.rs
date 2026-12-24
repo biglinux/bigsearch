@@ -804,13 +804,14 @@ fn apply_control_command(
 ) -> Result<bool> {
     match command {
         WatchControlCommand::Pause => {
+            // Events are dropped while paused, so the next start must walk,
+            // also when a stop comes before the walk of a queued resume.
+            watches.forget_run()?;
             // The flag was set when the command was accepted; cleared again,
             // a resume accepted after this pause is waiting in the queue.
             if !runtime.paused.load(Ordering::Relaxed) {
                 return Ok(false);
             }
-            // Events are dropped while paused, so the next start must walk.
-            watches.forget_run()?;
             runtime.activity.store(ACTIVITY_IDLE, Ordering::Relaxed);
             log::info!("indexing paused");
             Ok(false)

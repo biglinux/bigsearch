@@ -91,7 +91,7 @@ fn paused_loop_keeps_history_events() {
 fn heard_paths_collapse_then_rescan() {
     let root = PathBuf::from("/r");
     let (tx, rx) = std::sync::mpsc::channel();
-    let heard = Heard::new(vec![root.clone()], tx);
+    let heard = Heard::new(vec![root.clone()], tx.clone());
     let hear = |path: PathBuf| heard.hear(Ok(created(path)));
     let folders =
         |paths: &[&str]| -> BTreeSet<PathBuf> { paths.iter().map(PathBuf::from).collect() };
@@ -111,6 +111,15 @@ fn heard_paths_collapse_then_rescan() {
     }
     let batch = heard.take().unwrap();
     assert_eq!(batch.folders, folders(&["/r"]));
+
+    let nested = root.join("build/manual");
+    let nested_heard = Heard::new(vec![root.clone(), nested.clone()], tx);
+    nested_heard.hear(Ok(created(nested)));
+    for n in 0..MAX_PATHS {
+        nested_heard.hear(Ok(created(root.join("a").join(format!("f{n}")))));
+    }
+    let batch = nested_heard.take().unwrap();
+    assert_eq!(batch.folders, folders(&["/r/a", "/r/build/manual"]));
 
     for n in 0..=MAX_PATHS {
         hear(root.join(format!("d{}/f{n}", n % (MAX_FOLDERS + 1))));
@@ -159,6 +168,35 @@ fn collapsed_folder_reads_changes() {
     assert_eq!(batch.folders, BTreeSet::from([folder]));
     watch_loop.apply_batch(batch).unwrap();
     assert_eq!(size(&watch_loop), Some(6));
+}
+
+/// Guards: recovery: a pause handled after its resume was accepted still
+/// drops the run record, or a stop before the resume's walk leaves one that
+/// vouches for the changes dropped while paused.
+#[test]
+fn overtaken_pause_forgets_the_run() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let base = scratch_dir("bs-watch-overtaken-pause");
+    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
+    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let roots = [base.join("docs")];
+    let (mut watch_loop, _tx, _history_rx) = stopping_loop(&base, &roots);
+    let watch_list = State::empty(&base.join("state.db"), crate::catalogue::WATCH_NAMESPACE);
+    let inotify = start_inotify(std::sync::mpsc::channel().0, roots.to_vec()).unwrap();
+    watch_loop.watches = Watches::new(
+        inotify.watcher,
+        &watch_loop.runtime,
+        watch_list.unwrap(),
+        Some(7),
+    );
+    watch_loop.watches.record_run(SystemTime::now()).unwrap();
+    let recorded =
+        |watch_loop: &WatchLoop<'_>| saved_run_started(&watch_loop.watches.dirs, 7).is_some();
+    assert!(recorded(&watch_loop));
+    watch_loop
+        .handle(WatchMessage::ControlCommand(WatchControlCommand::Pause))
+        .unwrap();
+    assert!(!recorded(&watch_loop));
 }
 
 fn created(path: PathBuf) -> notify::Event {

@@ -193,7 +193,10 @@ impl WatchBatch {
             // The walk of a folder reads what changed in it; a source itself
             // has no folder to stand for it.
             let folder = match path.parent() {
-                Some(parent) if roots.iter().any(|root| parent.starts_with(root)) => {
+                Some(parent)
+                    if !roots.contains(&path)
+                        && roots.iter().any(|root| parent.starts_with(root)) =>
+                {
                     parent.to_path_buf()
                 }
                 _ => path,
