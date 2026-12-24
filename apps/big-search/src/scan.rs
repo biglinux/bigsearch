@@ -1040,6 +1040,9 @@ mod tests {
         std::fs::remove_file(&user).unwrap();
         std::fs::create_dir(&user).unwrap();
         assert!(write_effective_ignore().is_err());
+        std::fs::remove_dir(&user).unwrap();
+        std::os::unix::fs::symlink("/nonexistent/ignore", &user).unwrap();
+        assert!(write_effective_ignore().is_err());
     }
 
     /// Guards: performance: makepkg's sources and staged package stay out of

@@ -124,7 +124,9 @@ pub fn write_effective_ignore() -> Result<String> {
             // A byte that is not UTF-8 spoils its own line, not the others.
             content.push_str(String::from_utf8_lossy(&rules).trim_prefix('\u{feff}'));
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        // A link whose target is away, such as a dotfiles disk, still says the
+        // user has rules.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !user.is_symlink() => {}
         Err(error) => return Err(error).with_context(|| format!("read {}", user.display())),
     }
     std::fs::write(&path, &content).context("write effective ignore")?;
