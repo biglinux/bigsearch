@@ -141,6 +141,9 @@ fn personal_local_targets(target: &Path) -> Vec<PathBuf> {
     }
     let mut derived = windows_personal_targets(target);
     derived.extend(linux_home_targets(target));
+    // Whoever wrote the disk chose its links: one on the way would bring in a
+    // folder that none of these checks saw.
+    derived.retain(|dir| std::fs::canonicalize(dir).is_ok_and(|real| real == *dir));
     if !derived.is_empty() {
         return derived;
     }
@@ -414,6 +417,41 @@ mod tests {
             !roots.contains(&win_root),
             "windows root rejected: {roots:?}"
         );
+    }
+
+    /// Guards: security refusal: a linked disk names no folder outside itself.
+    #[test]
+    fn linked_disk_cannot_redirect() {
+        use std::os::unix::fs::symlink;
+
+        let base = crate::test_env::scratch_dir("lsearch-redirect");
+        let base = std::fs::canonicalize(&base).unwrap();
+        let home = base.join("home");
+        let disk = base.join("disk");
+        for dir in [
+            "home/.ssh/keys",
+            "home/.cfg",
+            "disk/home/ana",
+            "disk/Users/Ana",
+        ] {
+            std::fs::create_dir_all(base.join(dir)).unwrap();
+        }
+        symlink(home.join(".ssh"), disk.join("home/x")).unwrap();
+        symlink(home.join(".cfg"), disk.join("Users/Ana/Documents")).unwrap();
+        // The folder of the homes is a link itself.
+        let other = base.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        symlink(home.join(".ssh"), other.join("home")).unwrap();
+        symlink(&disk, home.join("disk")).unwrap();
+        symlink(&other, home.join("other")).unwrap();
+
+        let roots = resolve_roots_with_mount_classifier(
+            std::slice::from_ref(&home),
+            true,
+            SymlinkPolicy::PersonalLocal,
+            |_| MountKind::Local,
+        );
+        assert_eq!(roots, [disk.join("home/ana"), home, other]);
     }
 
     #[test]
