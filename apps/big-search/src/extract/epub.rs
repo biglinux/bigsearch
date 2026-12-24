@@ -1,8 +1,8 @@
 //! EPUB text: the package document named by `META-INF/container.xml`, then
 //! each spine chapter in reading order, read as HTML by [`super::html_text`].
 use super::{
-    decode_entities, exceeds_input_cap, html_text, max_extract_bytes, open_archive, push_xml_text,
-    read_part, truncate_to_char_boundary, zip_entry,
+    decode_entities, html_text, max_extract_bytes, open_archive, push_xml_text, read_part,
+    truncate_to_char_boundary, zip_entry,
 };
 use std::path::Path;
 
@@ -14,9 +14,6 @@ pub(super) const MAX_EPUB_PARTS: usize = 2_000;
 /// `META-INF/container.xml` names the package document; its manifest maps ids
 /// to files and its spine orders them. Each chapter is XHTML, read as HTML.
 pub(super) fn read_epub(path: &Path) -> Option<(String, Option<String>)> {
-    if exceeds_input_cap(path) {
-        return None;
-    }
     let mut zip = open_archive(path)?;
     let cap = max_extract_bytes();
     // Chapters of markup alone yield no text, so the output cap never stops a

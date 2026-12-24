@@ -27,14 +27,17 @@ pub(crate) enum Unopened {
     /// The disk, the network or its permissions refused it: read it again once
     /// it changes.
     Unreadable,
-    /// Under another process's write lease, or no descriptor free: a later pass may read it.
+    /// Under another process's write lease, no descriptor or memory free, or a
+    /// network handle gone stale: a later pass may read it.
     Busy,
 }
 
 impl From<std::io::Error> for Unopened {
     fn from(error: std::io::Error) -> Self {
         match error.raw_os_error() {
-            Some(libc::EWOULDBLOCK | libc::EMFILE | libc::ENFILE) => Self::Busy,
+            Some(libc::EWOULDBLOCK | libc::EMFILE | libc::ENFILE | libc::ENOMEM | libc::ESTALE) => {
+                Self::Busy
+            }
             _ => Self::Unreadable,
         }
     }
@@ -477,9 +480,9 @@ pub(crate) const MAX_ZIP_ENTRIES: usize = 4_096;
 /// Markup read from one office archive, in extraction caps.
 const ARCHIVE_MARKUP_CAPS: usize = 4;
 
-/// An office or EPUB archive, refused past [`MAX_ZIP_ENTRIES`]: `ZipArchive::new`
-/// reads the whole central directory, which a crafted file inflates to hundreds
-/// of megabytes before any per-part cap applies.
+/// An office or EPUB archive, refused past [`MAX_ZIP_ENTRIES`]. `ZipArchive::new`
+/// has read every entry by then: the cap bounds the work on the parts, and the
+/// size of `reader` bounds the list itself.
 #[expect(
     clippy::disallowed_methods,
     reason = "the owner of opening an archive with its entry cap"
@@ -491,10 +494,13 @@ pub(crate) fn capped_zip<R: std::io::Read + std::io::Seek>(
     (zip.len() <= MAX_ZIP_ENTRIES).then_some(zip)
 }
 
-/// The archive at `path`, as [`capped_zip`] accepts it.
+/// The archive at `path`, within the input cap, as [`capped_zip`] accepts it.
 pub(crate) fn open_archive(
     path: &Path,
 ) -> Option<zip::ZipArchive<std::io::BufReader<std::fs::File>>> {
+    if exceeds_input_cap(path) {
+        return None;
+    }
     capped_zip(std::io::BufReader::new(open_regular(path)?))
 }
 
