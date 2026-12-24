@@ -267,6 +267,62 @@ fn type_filter_finds_videos_by_content() {
     );
 }
 
+/// A content hit's type comes from its name or inode where they settle it, and
+/// from the name index where only the bytes or the link's target tell it.
+#[test]
+fn content_hits_carry_their_type() {
+    let dir = crate::test_env::scratch_dir("lsearch-content-mime");
+    let mut stream = vec![0_u8; 188 * 4];
+    stream.iter_mut().step_by(188).for_each(|byte| *byte = 0x47);
+    let file = |name: &str, bytes: &[u8]| {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path.to_string_lossy().into_owned()
+    };
+    let read = file("recording", &stream);
+    let emptied = file("emptied", b"");
+    let link = dir.join("link");
+    std::os::unix::fs::symlink(&read, &link).unwrap();
+    let link = link.to_string_lossy().into_owned();
+    // `emptied` is left out of the name index: only its inode can type it.
+    let name = index_with("content-mime", &[&read, &link]);
+    let content = content_index_with(
+        "content-mime",
+        &[(&read, "acervo"), (&emptied, "acervo"), (&link, "acervo")],
+    );
+    let outcome = run_query(
+        QueryIndexes {
+            name: &name,
+            content: Some(&content),
+            catalogue: &no_catalogue(),
+        },
+        "acervo",
+        "content",
+        &Filter::default(),
+        &Page {
+            offset: 0,
+            limit: 10,
+        },
+        false,
+        None,
+    )
+    .unwrap();
+    let mut found: Vec<(&str, &str)> = outcome
+        .hits
+        .iter()
+        .map(|hit| (hit.name.as_str(), hit.mime.as_str()))
+        .collect();
+    found.sort_unstable();
+    assert_eq!(
+        found,
+        [
+            ("emptied", "application/x-zerosize"),
+            ("link", "video/mp2t"),
+            ("recording", "video/mp2t"),
+        ]
+    );
+}
+
 /// A folder is its type in the name index, so the index keeps folders, or
 /// leaves them out, in the name search and the listing alike.
 #[test]

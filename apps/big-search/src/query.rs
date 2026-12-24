@@ -333,12 +333,17 @@ fn enrich_page(hits: &mut Vec<Hit>, names: &tantivy::Searcher, name_fields: &cra
     let mut offline_sources = OfflineSources::default();
     hits.retain_mut(|h| {
         h.ext = crate::extract::ext_of(Path::new(&h.path)).unwrap_or_default();
+        let metadata = std::fs::symlink_metadata(&h.path).ok();
         if h.mime.is_empty() {
-            h.mime = indexed_mime(names, name_fields, &h.path);
+            // The index takes three reads on a cold disk; the name nearly
+            // always says the same.
+            h.mime = metadata
+                .as_ref()
+                .and_then(|metadata| crate::mime::of_name(Path::new(&h.path), metadata))
+                .unwrap_or_else(|| indexed_mime(names, name_fields, &h.path));
         }
-        if let Some((mt, sz)) = crate::catalogue::meta(Path::new(&h.path)) {
-            h.mtime = mt;
-            h.size = sz;
+        if let Some(metadata) = metadata {
+            (h.mtime, h.size) = crate::catalogue::meta_pair(&metadata);
             h.available = true;
             return true;
         }
