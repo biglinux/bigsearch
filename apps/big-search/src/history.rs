@@ -194,6 +194,9 @@ pub struct History {
     /// sums the whole `versions` table, so it runs once per housekeeping turn
     /// rather than per version.
     budget_unchecked: bool,
+    /// Rows were deleted and may still be in the database files, so a forget
+    /// that finds no row left has them to erase.
+    erase_owed: bool,
     skip_git_repositories: bool,
     respect_gitignore: bool,
     /// When this run of the service opened the store, in the nanoseconds
@@ -219,6 +222,7 @@ impl History {
             keep_days: settings.keep_days,
             paused_for_space: false,
             budget_unchecked: false,
+            erase_owed: false,
             skip_git_repositories: settings.skip_git_repositories,
             respect_gitignore: settings.respect_gitignore,
             started_at: now_nanos(),
@@ -343,12 +347,14 @@ impl History {
         }
         file_ids.sort_unstable();
         file_ids.dedup();
-        if file_ids.is_empty() {
+        if file_ids.is_empty() && !self.erase_owed {
             return Ok(());
         }
+        self.erase_owed = true;
         let erased = self.erase_rows(conn, &file_ids);
         // The document's name goes from the disk with it.
         crate::catalogue::erase_deleted_rows(conn)?;
+        self.erase_owed = false;
         erased
     }
 

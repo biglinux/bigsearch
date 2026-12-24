@@ -599,6 +599,9 @@ impl WatchLoop<'_> {
         if matches!(command, WatchControlCommand::Rebuild) {
             // Its walk is the one a start from the saved list owes.
             self.check_sources_at = None;
+            // It may run in place of the walk of a resume, which finds the saves
+            // dropped during the pause through this pass.
+            self.restart_history_pass();
         }
         if apply_control_command(
             command,

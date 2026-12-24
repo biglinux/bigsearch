@@ -325,6 +325,7 @@ fn overtaken_rebuild_runs_on_resume() {
     let roots = [base.join("docs")];
     std::fs::create_dir_all(&roots[0]).unwrap();
     let (mut watch_loop, _tx, _history_rx) = stopping_loop(&base, &roots);
+    watch_loop.history_pass_done = true;
     // A document the catalogue does not know, which only a rebuild clears.
     let writer = watch_loop.writer.as_mut().unwrap();
     writer
@@ -340,6 +341,8 @@ fn overtaken_rebuild_runs_on_resume() {
     };
     assert_eq!(documents_after(true, WatchControlCommand::Rebuild), 1);
     assert_eq!(documents_after(false, WatchControlCommand::Resume), 0);
+    // The versions of saves dropped during the pause wait on this pass.
+    assert!(!watch_loop.history_pass_done);
 }
 
 fn created(path: PathBuf) -> notify::Event {

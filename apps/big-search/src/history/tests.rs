@@ -12,6 +12,7 @@ pub(super) fn store_with(conn: Connection, dir: &Path) -> History {
         keep_days: 1,
         paused_for_space: false,
         budget_unchecked: false,
+        erase_owed: false,
         skip_git_repositories: false,
         respect_gitignore: false,
         started_at: 0,
@@ -613,6 +614,18 @@ fn forget_erases_the_name() {
             memchr::memmem::find(&bytes, b"divorce-letter").is_some()
         })
     };
+    assert!(holds_name());
+    store.forget(&[&file], Some(&file)).unwrap();
+    assert!(!holds_name());
+
+    // One that could not erase is finished by the next, which finds no row.
+    kept_under(store.conn.as_ref().unwrap(), &file, 1, &file);
+    let other = Connection::open(dir.join("history.sqlite")).unwrap();
+    other
+        .execute_batch("BEGIN; SELECT count(*) FROM files;")
+        .unwrap();
+    assert!(store.forget(&[&file], Some(&file)).is_err());
+    drop(other);
     assert!(holds_name());
     store.forget(&[&file], Some(&file)).unwrap();
     assert!(!holds_name());
