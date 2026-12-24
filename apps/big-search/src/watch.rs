@@ -381,16 +381,16 @@ impl WatchLoop<'_> {
                     self.walk_sources()?;
                 }
             }
+            // The pass over the catalogue also runs when there is no indexing
+            // left to do, which is most of the time, or none before a cooldown
+            // ends: a document must not wait for that to get its first version.
+            // Paused stops it too; Resume picks it up.
+            let history_page =
+                !self.history_pass_done && !self.runtime.paused.load(Ordering::Relaxed);
             let backfill = self
                 .content_backfill
-                .should_run_when_idle(&self.runtime.paused);
-            // The pass over the catalogue also runs when there is no indexing
-            // left to do, which is most of the time: blocking on the channel
-            // would make the first version of anything wait for the next file
-            // to change. Paused stops it too; Resume picks it up.
-            let history_page = !backfill
-                && !self.history_pass_done
-                && !self.runtime.paused.load(Ordering::Relaxed);
+                .should_run_when_idle(&self.runtime.paused)
+                && !(history_page && self.content_backfill.sleeps_past(HISTORY_PASS_TICK));
             let idle_wait = if backfill {
                 Some(self.content_backfill.wait_before_batch())
             } else if history_page {

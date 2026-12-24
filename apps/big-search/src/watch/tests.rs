@@ -143,6 +143,33 @@ fn full_worker_paces_history_pass() {
     assert!(watch_loop.history_has_room.load(Ordering::Relaxed));
 }
 
+/// Files just saved wait fifteen minutes to be read again; their first versions
+/// do not.
+#[test]
+fn history_pass_runs_during_cooldown() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let base = scratch_dir("bs-watch-history-cooldown");
+    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
+    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let roots = [base.join("docs")];
+    let (mut watch_loop, tx, history_rx) = stopping_loop(&base, &roots);
+    watch_loop.state.set(&roots[0].join("a.odt"), 1, 1);
+    watch_loop.state.persist().unwrap();
+    watch_loop.history_pass_done = false;
+    watch_loop.content_backfill.request();
+    watch_loop.content_backfill.snooze_until = Some(Instant::now() + Duration::from_secs(900));
+    let stop = std::thread::spawn(move || {
+        std::thread::sleep(HISTORY_PASS_TICK * 2);
+        tx.send(WatchMessage::Stop(0)).unwrap();
+    });
+    assert!(matches!(
+        watch_loop.next_message().unwrap(),
+        WatchMessage::Stop(0)
+    ));
+    stop.join().unwrap();
+    assert_eq!(history_rx.try_iter().count(), 1);
+}
+
 /// A burst past [`MAX_PATHS`] collapses into the folders that hold its
 /// paths, a source standing for itself, and past [`MAX_FOLDERS`] into a walk
 /// of the sources, told apart from a kernel overflow; the loop is woken once
