@@ -214,6 +214,26 @@ fn deleted_files_stop_answering_content_searches() {
     assert_eq!(prune_orphaned_content(&index, 100).unwrap(), (0, false));
 }
 
+/// Guards: recovery: a state database that will not open reads as empty, and
+/// must not make the sweep delete every document.
+#[test]
+fn empty_catalogue_sweeps_nothing() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let base = crate::test_env::scratch_dir("lsearch-empty-catalogue");
+    let _env = [
+        EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap()),
+        EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap()),
+    ];
+    let index = crate::index::open_content_or_create(&crate::config::content_index_dir()).unwrap();
+    let fields = content_fields(&index).unwrap();
+    let mut writer = crate::index::content_writer(&index).unwrap();
+    upsert_with_body(&writer, &fields, Path::new("/d/a.txt"), "zebra").unwrap();
+    writer.commit().unwrap();
+    drop(writer);
+    assert_eq!(prune_unreferenced_content_docs(&index).unwrap(), 0);
+    assert_eq!(crate::index::document_count(&index.reader().unwrap()), 1);
+}
+
 /// The sweep must not become a one-shot: clearing content state is exactly
 /// what strands documents, so it has to re-arm the sweep that finds them.
 #[test]

@@ -984,4 +984,39 @@ mod tests {
             );
         }
     }
+
+    /// Guards: privacy: a link on a disk others write to must not add a folder of
+    /// this computer unless that disk's own source asks for it.
+    #[test]
+    fn links_on_foreign_disks_need_consent() {
+        // Following links also resolves the source's own path, on any file system.
+        let base = crate::test_env::scratch_dir("lsearch-foreign-links");
+        let (disk, link) = (base.join("disk"), base.join("link"));
+        std::fs::create_dir_all(&disk).unwrap();
+        std::os::unix::fs::symlink(&disk, &link).unwrap();
+        let disk = std::fs::canonicalize(&disk).unwrap();
+        for (removable, network, asked, followed) in [
+            (false, false, None, true),
+            (true, false, None, false),
+            (false, true, None, false),
+            (true, false, Some(true), true),
+        ] {
+            let source = SourceConfiguration {
+                path: link.clone(),
+                name: None,
+                content: None,
+                metadata: None,
+                follow_symlinks: asked,
+                symlink_policy: None,
+                removable,
+                network,
+            };
+            let roots = expand_source_configuration(source, &Defaults::default(), true);
+            assert_eq!(
+                roots[0].path,
+                if followed { &disk } else { &link }.as_path(),
+                "removable {removable}, network {network}, asked {asked:?}"
+            );
+        }
+    }
 }

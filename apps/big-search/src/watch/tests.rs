@@ -219,6 +219,35 @@ fn overtaken_pause_forgets_the_run() {
         .handle(WatchMessage::ControlCommand(WatchControlCommand::Pause))
         .unwrap();
     assert!(!recorded(&watch_loop));
+
+    // Nor may a walk cut short, or a run that failed to watch a folder.
+    watch_loop.watches.record_run(SystemTime::now()).unwrap();
+    assert!(recorded(&watch_loop));
+    watch_loop.watches.walk_begins().unwrap();
+    assert!(!recorded(&watch_loop));
+    watch_loop.watches.failed.store(1, Ordering::Relaxed);
+    watch_loop.watches.record_run(SystemTime::now()).unwrap();
+    assert!(!recorded(&watch_loop));
+}
+
+/// Nothing heard while paused is indexed.
+#[test]
+fn pause_stops_indexing() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let base = scratch_dir("bs-watch-pause-indexing");
+    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
+    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let roots = [base.join("docs")];
+    std::fs::create_dir_all(&roots[0]).unwrap();
+    let file = roots[0].join("a.txt");
+    std::fs::write(&file, "alpha").unwrap();
+    let (mut watch_loop, _tx, _history_rx) = stopping_loop(&base, &roots);
+    for paused in [true, false] {
+        watch_loop.runtime.paused.store(paused, Ordering::Relaxed);
+        watch_loop.heard.hear(Ok(created(file.clone())));
+        watch_loop.handle(WatchMessage::Heard).unwrap();
+        assert_eq!(watch_loop.state.contains(&file), !paused);
+    }
 }
 
 fn created(path: PathBuf) -> notify::Event {
