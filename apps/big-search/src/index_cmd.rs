@@ -376,10 +376,11 @@ fn stop_on_signal(commands: std::sync::mpsc::Sender<watch::WatchMessage>) -> Res
 /// Ask the watcher to apply what it heard and end the process with `status`;
 /// end it here after [`STOP_WAIT`] if the watcher has not.
 fn stop(commands: &std::sync::mpsc::Sender<watch::WatchMessage>, status: i32) -> ! {
-    // A watcher that is gone has already ended the process.
-    let _ = commands.send(watch::WatchMessage::Stop(status));
-    std::thread::sleep(STOP_WAIT);
-    log::warn!("the watcher did not stop within {STOP_WAIT:?}; exiting without it");
+    // With the watcher gone after a failure there is nothing to wait for.
+    if commands.send(watch::WatchMessage::Stop(status)).is_ok() {
+        std::thread::sleep(STOP_WAIT);
+        log::warn!("the watcher did not stop within {STOP_WAIT:?}; exiting without it");
+    }
     #[expect(
         clippy::exit,
         reason = "the service manager stops or restarts the unit with this status"
@@ -485,39 +486,44 @@ fn spawn_watcher(
     std::thread::Builder::new()
         .name("watcher".into())
         .spawn(move || {
-            let _watcher_exit_guard = WatcherExitGuard;
+            let _watcher_exit_guard = WatcherExitGuard {
+                activity: watch_activity.clone(),
+            };
             throttle::lower_priority();
-            let start = startup_sync(
+            let watched = startup_sync(
                 &available,
                 &watch_index,
                 &watch_content_index,
                 &watch_pending_content,
                 &watch_activity,
-            );
-            // Startup sync + first backfill batch allocate bulk writer arenas;
-            // return the freed pages before settling into the resident loop.
-            throttle::release_idle_memory();
-            match watch::run(
-                watch_index,
-                watch_content_index,
-                watch::WatchScope {
-                    roots: &start.roots,
-                    dirs: start.dirs,
-                    watch_list: start.watch_list,
-                    started: start.started,
-                    fingerprint: start.fingerprint,
-                },
-                start.state,
-                watch::WatchRuntime::new(
-                    watch_paused,
-                    watch_activity,
-                    watch_pending_content,
-                    watch_unwatched_dirs,
-                ),
-                inotify,
-                rx,
-                watch_history,
-            ) {
+            )
+            .and_then(|start| {
+                // Startup sync + first backfill batch allocate bulk writer arenas;
+                // return the freed pages before settling into the resident loop.
+                throttle::release_idle_memory();
+                watch::run(
+                    watch_index,
+                    watch_content_index,
+                    watch::WatchScope {
+                        roots: &start.roots,
+                        dirs: start.dirs,
+                        watch_list: start.watch_list,
+                        started: start.started,
+                        fingerprint: start.fingerprint,
+                    },
+                    start.state,
+                    watch::WatchRuntime::new(
+                        watch_paused,
+                        watch_activity,
+                        watch_pending_content,
+                        watch_unwatched_dirs,
+                    ),
+                    inotify,
+                    rx,
+                    watch_history,
+                )
+            });
+            match watched {
                 Ok(status) => {
                     log::info!("stopped; exiting with status {status}");
                     #[expect(
@@ -544,19 +550,18 @@ struct StartupSync {
 
 /// Find the folders to watch: the list the last run saved when it still
 /// applies, else a walk that reconciles the catalogue with the disk, prunes
-/// stale content and extracts the first content batch. Exits the process when
-/// the walk keeps failing.
+/// stale content and extracts the first content batch.
 fn startup_sync(
     available: &[&settings::Source],
     index: &tantivy::Index,
     content_index: &tantivy::Index,
     pending_content: &std::sync::atomic::AtomicU64,
     activity: &std::sync::atomic::AtomicU8,
-) -> StartupSync {
+) -> Result<StartupSync> {
     let started = std::time::SystemTime::now();
     let roots: Vec<PathBuf> = available.iter().map(|s| s.path.clone()).collect();
     log::debug!("scan sources: {roots:?}");
-    let fingerprint = run_fingerprint(&roots);
+    let fingerprint = run_fingerprint(&roots)?;
     // A removable disk or a network folder changes on other machines, where
     // folder times need not move (FAT and exFAT written by Windows). The scope
     // is compiled after run_fingerprint writes the rules it reads.
@@ -580,20 +585,18 @@ fn startup_sync(
         && let Some((dirs, last_started)) = trusted_saved_list(&watch_list, fingerprint, started)
     {
         log::info!("watching {} saved folders; no startup walk", dirs.len());
-        return StartupSync {
+        return Ok(StartupSync {
             roots,
             state,
             dirs: watch::StartDirs::Saved(dirs, last_started),
             watch_list,
             started,
             fingerprint,
-        };
+        });
     }
     // A start cut short during the walk must walk again, so a record that
     // cannot be dropped must not outlive this start.
-    if let Err(e) = watch::forget_saved_run(&watch_list) {
-        exit_for_restart(&e.context("forget the saved folders"));
-    }
+    watch::forget_saved_run(&watch_list).context("forget the saved folders")?;
     watch_list.clear();
     let (initial_watch_dirs, unread) = walk_at_start(
         index,
@@ -602,30 +605,28 @@ fn startup_sync(
         &mut state,
         pending_content,
         activity,
-    );
-    StartupSync {
+    )?;
+    Ok(StartupSync {
         roots,
         state,
         dirs: watch::StartDirs::Walked(initial_watch_dirs, unread),
         watch_list,
         started,
         fingerprint,
-    }
+    })
 }
 
 /// The fingerprint a run is recorded under: the sources, the effective ignore
 /// rules and the global git ignore file the walker honors too. `None` when the
 /// rules could not be written, and then the run records nothing.
-fn run_fingerprint(roots: &[PathBuf]) -> Option<i64> {
+fn run_fingerprint(roots: &[PathBuf]) -> Result<Option<i64>> {
     let rules = match scan::write_effective_ignore() {
         Ok(rules) => rules,
         // With no rules written before, a walk would index what they exclude.
-        Err(e) if !config::effective_ignore().exists() => {
-            exit_for_restart(&e.context("ignore rules"))
-        }
+        Err(e) if !config::effective_ignore().exists() => return Err(e.context("ignore rules")),
         Err(e) => {
             log::warn!("ignore file: {e:#}");
-            return None;
+            return Ok(None);
         }
     };
     let git_excludes = match ignore::gitignore::gitconfig_excludes_path() {
@@ -634,12 +635,12 @@ fn run_fingerprint(roots: &[PathBuf]) -> Option<i64> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => {
                 log::warn!("{}: {e}", path.display());
-                return None;
+                return Ok(None);
             }
         },
         None => Vec::new(),
     };
-    Some(watch::fingerprint(roots, &rules, &git_excludes))
+    Ok(Some(watch::fingerprint(roots, &rules, &git_excludes)))
 }
 
 /// The startup walk: reconcile the catalogue with the disk, prune stale
@@ -652,13 +653,10 @@ fn walk_at_start(
     state: &mut catalogue::State,
     pending_content: &std::sync::atomic::AtomicU64,
     activity: &std::sync::atomic::AtomicU8,
-) -> (Vec<PathBuf>, bool) {
-    let sync_outcome = match sync_with_retry(index, roots, state) {
-        Ok(sync_outcome) => sync_outcome,
-        // The index may be missing most of the catalogue: serving it silently
-        // is worse than a visible failure and a fresh attempt.
-        Err(e) => exit_for_restart(&e.context("sync failed after retries")),
-    };
+) -> Result<(Vec<PathBuf>, bool)> {
+    // The index may be missing most of the catalogue: going on from it silently
+    // is worse than a visible failure and a fresh attempt.
+    let sync_outcome = sync_with_retry(index, roots, state).context("sync failed after retries")?;
     log::debug!(
         "sync: {} changed files may need content",
         sync_outcome.content_candidates
@@ -672,7 +670,7 @@ fn walk_at_start(
     if let Err(e) = state.persist() {
         log::warn!("save the catalogue after the first content batch: {e:#}");
     }
-    (sync_outcome.visible_dirs, sync_outcome.unread)
+    Ok((sync_outcome.visible_dirs, sync_outcome.unread))
 }
 
 /// The saved folders and when their run started, when the record matches
@@ -687,16 +685,6 @@ fn trusted_saved_list(
         return None;
     }
     Some((saved_watch_dirs(watch_list)?, last_started))
-}
-
-/// End a start that cannot go on safely; systemd restarts the unit.
-fn exit_for_restart(error: &anyhow::Error) -> ! {
-    log::error!("{error:#}; exiting for restart");
-    #[expect(
-        clippy::exit,
-        reason = "systemd restarts the unit; nothing above owns a cleanup"
-    )]
-    std::process::exit(1)
 }
 
 /// Every folder of the saved list with its inode, in path order, or None when
@@ -831,17 +819,25 @@ fn open_query_readers() -> Result<(tantivy::IndexReader, tantivy::IndexReader)> 
     Ok((name_reader, content_reader))
 }
 
-struct WatcherExitGuard;
+/// Ends the daemon when its watcher thread does, a start or a panic that
+/// failed included, once searches were answered for [`watch::failure_wait`].
+struct WatcherExitGuard {
+    activity: std::sync::Arc<std::sync::atomic::AtomicU8>,
+}
 
 impl Drop for WatcherExitGuard {
     fn drop(&mut self) {
-        log::error!("watcher thread exited; terminating daemon");
+        let wait = watch::failure_wait();
+        log::error!("watcher thread exited; the daemon exits for restart in {wait:?}");
+        self.activity
+            .store(watch::ACTIVITY_FAILED, std::sync::atomic::Ordering::Relaxed);
         // The batch it failed on may be lost: the next start walks.
         let watch_list =
             catalogue::State::load(&config::state_db_path(), catalogue::WATCH_NAMESPACE);
         if let Err(e) = watch::forget_saved_run(&watch_list) {
             log::error!("forget the saved folders: {e:#}");
         }
+        std::thread::sleep(wait);
         std::process::exit(1);
     }
 }

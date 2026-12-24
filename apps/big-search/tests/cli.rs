@@ -449,7 +449,9 @@ fn reindex_keeps_unplugged_source() {
 }
 
 /// With no rules written yet, a service that cannot read the user's own must
-/// not index what they, or the built-in ones, exclude.
+/// not index what they, or the built-in ones, exclude. It answers and says so
+/// for a while before it exits for a new start.
+#[cfg(debug_assertions)] // release builds ignore the shortened pause
 #[test]
 fn first_start_needs_ignore_rules() {
     let base = scratch::scratch_dir("bs-cli-first-rules");
@@ -457,16 +459,17 @@ fn first_start_needs_ignore_rules() {
     fs::create_dir_all(home.join("node_modules")).unwrap();
     fs::create_dir_all(data.join("run")).unwrap();
     fs::create_dir_all(data.join("cfg/big-search/ignore")).unwrap();
-    let mut service = daemon::KillOnDrop(big_search(&home, &data, &["daemon"]).spawn().unwrap());
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    let status = loop {
-        if let Some(status) = service.0.try_wait().unwrap() {
-            break status;
-        }
-        assert!(std::time::Instant::now() < deadline, "the service runs");
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    };
-    assert_eq!(status.code(), Some(1));
+    let mut service = daemon::KillOnDrop(
+        big_search(&home, &data, &["daemon"])
+            .env("BIG_SEARCH_FAILURE_WAIT_MS", "2000")
+            .spawn()
+            .unwrap(),
+    );
+    assert!(daemon::settles(|| {
+        let status = big_search(&home, &data, &["status"]).output().unwrap();
+        String::from_utf8_lossy(&status.stdout).contains("indexing failed")
+    }));
+    assert_eq!(service.0.wait().unwrap().code(), Some(1));
 }
 
 /// A session without a runtime directory (cron, `su`) searches the index.

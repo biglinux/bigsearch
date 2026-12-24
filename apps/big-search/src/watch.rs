@@ -41,6 +41,17 @@ const HISTORY_PASS_TICK: Duration = Duration::from_millis(750);
 pub const ACTIVITY_IDLE: u8 = 0;
 pub const ACTIVITY_INDEXING: u8 = 1;
 pub const ACTIVITY_BACKFILLING: u8 = 2;
+/// Indexing failed; the daemon answers searches until [`failure_wait`] ends.
+pub const ACTIVITY_FAILED: u8 = 3;
+
+/// How long after a failure the daemon goes on answering searches before it
+/// exits for a new start, which walks every source: a failure that lasts, such
+/// as a full disk, must not cost a walk every few seconds.
+pub fn failure_wait() -> Duration {
+    crate::settings::test_seam("BIG_SEARCH_FAILURE_WAIT_MS")
+        .and_then(|value| value.parse::<u64>().ok())
+        .map_or(Duration::from_secs(5 * 60), Duration::from_millis)
+}
 
 pub fn activity_label(paused: bool, activity: u8) -> &'static str {
     if paused {
@@ -49,6 +60,7 @@ pub fn activity_label(paused: bool, activity: u8) -> &'static str {
         match activity {
             ACTIVITY_INDEXING => "indexing",
             ACTIVITY_BACKFILLING => "backfilling",
+            ACTIVITY_FAILED => "failed",
             _ => "idle",
         }
     }
@@ -229,7 +241,7 @@ pub fn run(
         content_index,
         index,
     }
-    .run_until_stopped()?;
+    .run_until_stopped();
     // The loop took the worker's queue with it: the worker notes each change
     // still queued, then returns.
     if let Some(worker) = history_worker
@@ -366,13 +378,59 @@ struct WatchLoop<'a> {
 }
 
 impl WatchLoop<'_> {
-    fn run_until_stopped(mut self) -> Result<i32> {
+    /// The exit status of the stop that ended the loop, or 1 after a failure.
+    fn run_until_stopped(mut self) -> i32 {
         loop {
-            let message = self.next_message()?;
-            self.handle(message)?;
-            if let Some(status) = self.stop_status {
-                return Ok(status);
+            let handled = self.next_message().and_then(|message| self.handle(message));
+            if let Err(error) = handled {
+                log::error!("indexing failed: {error:#}");
+                return self.outlast_failure();
             }
+            if let Some(status) = self.stop_status {
+                return status;
+            }
+        }
+    }
+
+    /// Wait out [`failure_wait`] without indexing, or less when a stop, a
+    /// rescan or a rebuild asks for the new start. Saves still reach the
+    /// versions worker: the next start parks the rows of documents replaced
+    /// while nothing listened.
+    fn outlast_failure(mut self) -> i32 {
+        if let Err(error) = self.watches.forget_run() {
+            log::error!("forget the saved folders: {error:#}");
+        }
+        self.writer = None;
+        self.content_writer = None;
+        self.runtime
+            .activity
+            .store(ACTIVITY_FAILED, Ordering::Relaxed);
+        let deadline = Instant::now() + failure_wait();
+        let mut status = 1;
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            self.pass_on_saves();
+            match self.rx.recv_timeout(remaining) {
+                Ok(WatchMessage::Stop(asked)) => {
+                    status = asked;
+                    break;
+                }
+                Ok(WatchMessage::ControlCommand(
+                    WatchControlCommand::Rescan | WatchControlCommand::Rebuild,
+                ))
+                | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+        self.pass_on_saves();
+        status
+    }
+
+    /// Hand what was heard to the versions worker and the origin store without
+    /// indexing it.
+    fn pass_on_saves(&mut self) {
+        if let Some(batch) = self.heard.take() {
+            observe_origin_batch(&self.origin_writer, &batch);
+            self.send_history(batch.history_renames, batch.history_paths);
         }
     }
 
@@ -526,10 +584,7 @@ impl WatchLoop<'_> {
             // Resume reconciles what the index missed; saves and renames still
             // reach the versions worker, or the next start parks the rows of
             // documents saved while paused. Origins too, which no walk reads.
-            if let Some(batch) = self.heard.take() {
-                observe_origin_batch(&self.origin_writer, &batch);
-                self.send_history(batch.history_renames, batch.history_paths);
-            }
+            self.pass_on_saves();
             return Ok(());
         }
         self.index_burst()
@@ -541,15 +596,14 @@ impl WatchLoop<'_> {
     fn apply_last_burst(&mut self) -> Result<()> {
         let deadline = Instant::now() + DEBOUNCE;
         while self.wait_out_burst(deadline).is_some() {}
-        let Some(batch) = self.heard.take() else {
-            return Ok(());
-        };
         if self.runtime.paused.load(Ordering::Relaxed) {
-            observe_origin_batch(&self.origin_writer, &batch);
-            self.send_history(batch.history_renames, batch.history_paths);
+            self.pass_on_saves();
             return Ok(());
         }
-        self.apply_batch(batch)
+        match self.heard.take() {
+            Some(batch) => self.apply_batch(batch),
+            None => Ok(()),
+        }
     }
 
     fn reindex_path(&mut self, path: PathBuf) -> Result<()> {
@@ -669,30 +723,13 @@ impl WatchLoop<'_> {
     /// when they changed, and hand the saves it saw to the versions worker.
     fn apply_batch(&mut self, mut batch: WatchBatch) -> Result<()> {
         observe_origin_batch(&self.origin_writer, &batch);
-        // Reconciled first, history second: only a file that reached a coherent
-        // state is worth a version, and the search never waits on this.
+        // Reconciled first, history second: the search never waits on this. The
+        // worker is told of the saves even when the index failed on them.
         let history_paths = std::mem::take(&mut batch.history_paths);
         let history_renames = std::mem::take(&mut batch.history_renames);
-        let mut outcome = reconcile_batch(
-            active_index_writer(&mut self.writer),
-            &self.f,
-            &mut self.watches,
-            &mut self.state,
-            &self.path_scope,
-            batch.paths,
-            None,
-        )?;
-        for folder in &batch.folders {
-            outcome.absorb(reconcile_forced(
-                active_index_writer(&mut self.writer),
-                &self.f,
-                &mut self.watches,
-                &mut self.state,
-                &self.path_scope,
-                folder,
-            )?);
-        }
+        let reconciled = self.reconcile_heard(batch.paths, &batch.folders);
         self.send_history(history_renames, history_paths);
+        let mut outcome = reconciled?;
         if batch.history_overflow {
             self.begin_versions_pass();
         }
@@ -710,6 +747,33 @@ impl WatchLoop<'_> {
             None
         };
         self.finish_batch(outcome, walk_started)
+    }
+
+    fn reconcile_heard(
+        &mut self,
+        paths: std::collections::HashSet<PathBuf>,
+        folders: &std::collections::BTreeSet<PathBuf>,
+    ) -> Result<scan::ReconcileOutcome> {
+        let mut outcome = reconcile_batch(
+            active_index_writer(&mut self.writer),
+            &self.f,
+            &mut self.watches,
+            &mut self.state,
+            &self.path_scope,
+            paths,
+            None,
+        )?;
+        for folder in folders {
+            outcome.absorb(reconcile_forced(
+                active_index_writer(&mut self.writer),
+                &self.f,
+                &mut self.watches,
+                &mut self.state,
+                &self.path_scope,
+                folder,
+            )?);
+        }
+        Ok(outcome)
     }
 
     fn send_history(

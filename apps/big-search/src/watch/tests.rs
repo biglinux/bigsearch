@@ -30,7 +30,7 @@ fn stop_window_keeps_late_rename() {
         std::thread::sleep(DEBOUNCE / 5);
         heard.hear(Ok(renamed));
     });
-    assert_eq!(watch_loop.run_until_stopped().unwrap(), 0);
+    assert_eq!(watch_loop.run_until_stopped(), 0);
     late.join().unwrap();
     let heard: Vec<HistoryEvent> = history_rx.try_iter().collect();
     assert!(
@@ -66,7 +66,7 @@ fn paused_loop_keeps_history_events() {
         std::thread::sleep(DEBOUNCE / 5);
         heard.hear(Ok(renamed));
     });
-    assert_eq!(watch_loop.run_until_stopped().unwrap(), 0);
+    assert_eq!(watch_loop.run_until_stopped(), 0);
     late.join().unwrap();
     let heard: Vec<HistoryEvent> = history_rx.try_iter().collect();
     assert!(
@@ -343,6 +343,54 @@ fn overtaken_rebuild_runs_on_resume() {
     assert_eq!(documents_after(false, WatchControlCommand::Resume), 0);
     // The versions of saves dropped during the pause wait on this pass.
     assert!(!watch_loop.history_pass_done);
+}
+
+/// Guards: persisted data: a save the index failed on, and one heard after the
+/// failure, reach the versions worker, or the next start parks their rows.
+#[test]
+fn failed_index_passes_saves_on() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let base = scratch_dir("bs-watch-failed");
+    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
+    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let _wait = EnvVarGuard::set("BIG_SEARCH_FAILURE_WAIT_MS", "60000");
+    let roots = [base.join("docs")];
+    std::fs::create_dir_all(&roots[0]).unwrap();
+    let (during, after) = (roots[0].join("during.odt"), roots[0].join("after.odt"));
+    std::fs::write(&during, "during").unwrap();
+    let (mut watch_loop, tx, history_rx) = stopping_loop(&base, &roots);
+    // What a walk compares the disk with: without it every walk fails.
+    rusqlite::Connection::open(base.join("state.db"))
+        .unwrap()
+        .execute_batch("DROP TABLE file_state")
+        .unwrap();
+    let heard = Arc::clone(&watch_loop.heard);
+    let activity = Arc::clone(&watch_loop.runtime.activity);
+    heard.hear(Ok(created(during.clone())));
+    let mut batch = heard.take().unwrap();
+    batch.folders.insert(roots[0].clone());
+    assert!(watch_loop.apply_batch(batch).is_err());
+
+    tx.send(WatchMessage::ControlCommand(WatchControlCommand::Rescan))
+        .unwrap();
+    let (late_save, late_activity) = (after.clone(), Arc::clone(&activity));
+    let late = std::thread::spawn(move || {
+        while late_activity.load(Ordering::Relaxed) != ACTIVITY_FAILED {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        heard.hear(Ok(created(late_save)));
+        tx.send(WatchMessage::Stop(75)).unwrap();
+    });
+    assert_eq!(watch_loop.run_until_stopped(), 75);
+    late.join().unwrap();
+    let kept: Vec<PathBuf> = history_rx
+        .try_iter()
+        .filter_map(|event| match event {
+            HistoryEvent::Changed(path) => Some(path),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(kept, [during, after]);
 }
 
 fn created(path: PathBuf) -> notify::Event {

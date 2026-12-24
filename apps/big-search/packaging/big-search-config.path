@@ -1,5 +1,6 @@
-# Restarts big-search when its configuration file changes, so a change from the
-# settings window, the CLI or an editor applies without a manual restart.
+# Restarts big-search when its settings or its ignore file change, so a change
+# from the settings window, the CLI or an editor applies without a manual
+# restart.
 [Unit]
 Description=Apply big-search configuration changes
 Documentation=https://github.com/biglinux/bigsearch
@@ -7,4 +8,5 @@ ConditionUser=!@system
 
 [Path]
 PathChanged=%E/big-search/config.toml
+PathChanged=%E/big-search/ignore
 Unit=big-search-config.service

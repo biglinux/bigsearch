@@ -56,7 +56,7 @@ pub fn check_kept_paths(history: &SharedHistory) -> Result<()> {
                     super::born(&metadata).is_some_and(|born| born < started_at)
                         && !(kept.records(&metadata) && is_real(path, &mut real_folders))
                 });
-                (path.exists(), unwatched)
+                (!is_gone(path), unwatched)
             });
             (path, kept, found)
         })
@@ -77,6 +77,15 @@ pub fn check_kept_paths(history: &SharedHistory) -> Result<()> {
         }
     }
     store.erase_rows(conn, &expired)
+}
+
+/// Whether nothing is at `path`. A file that cannot be asked about, below a
+/// folder without permission or on a failing disk, is not gone.
+fn is_gone(path: &Path) -> bool {
+    match path.try_exists() {
+        Ok(exists) => !exists,
+        Err(error) => error.kind() == std::io::ErrorKind::NotADirectory,
+    }
 }
 
 /// Whether `path`'s folder is a real path, as its key was when kept:
@@ -204,6 +213,14 @@ impl Pending {
             self.deadlines.remove(&path);
             path
         })
+    }
+
+    /// Everything still waiting, latest deadline first: the saves just heard
+    /// come before what the pass over the catalogue queued.
+    fn into_latest_first(self) -> impl Iterator<Item = PathBuf> {
+        let mut waiting: Vec<_> = self.deadlines.into_iter().collect();
+        waiting.sort_unstable_by_key(|(_, deadline)| std::cmp::Reverse(*deadline));
+        waiting.into_iter().map(|(path, _)| path)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -343,7 +360,9 @@ fn give_space_back(history: &SharedHistory, mut available: u64, cost: u64) -> Re
     Ok(missing == 0)
 }
 
-/// Run the versions worker until the sender goes away.
+/// Run the versions worker until the sender goes away, then save what still
+/// waits, for at most [`WORK_BUDGET`]: no later start would find a document
+/// saved within [`QUIET_PERIOD`] of a stop.
 ///
 /// Its own thread on purpose: the search must never wait for a version, and a
 /// failure here must never be able to stop the watcher.
@@ -373,13 +392,13 @@ pub fn run_worker(
         let event = match received {
             Ok(event) => Some(event),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         };
         run_step(|| {
             if let Some(event) = event {
                 queue_event(history, &mut pending, event);
             }
-            if save_due_versions(history, &mut pending) {
+            if save_versions(history, pending.due()) {
                 housekeeping_owed = true;
             }
             if housekeeping_owed && std::time::Instant::now() >= next_housekeeping {
@@ -395,6 +414,9 @@ pub fn run_worker(
             }
         }
     }
+    run_step(|| {
+        save_versions(history, pending.into_latest_first());
+    });
 }
 
 /// Run one step of the worker. A panic costs that step, not the versions of
@@ -476,14 +498,13 @@ fn note_change(history: &SharedHistory, path: &Path) {
     }
 }
 
-/// Save the versions that are due, for at most [`WORK_BUDGET`]. True when at
+/// Save a version of each document, for at most [`WORK_BUDGET`]. True when at
 /// least one was kept.
-fn save_due_versions(history: &SharedHistory, pending: &mut Pending) -> bool {
+fn save_versions(history: &SharedHistory, mut documents: impl Iterator<Item = PathBuf>) -> bool {
     let mut kept_any = false;
     let until = std::time::Instant::now() + WORK_BUDGET;
-    let mut due = pending.due();
     while std::time::Instant::now() < until {
-        let Some(path) = due.next() else { break };
+        let Some(path) = documents.next() else { break };
         match save_version_unlocked(history, &path) {
             Ok(true) => {
                 log::debug!("kept a version of {}", path.display());
@@ -661,6 +682,23 @@ mod tests {
                 (4, false, true)
             ]
         );
+    }
+
+    /// Guards: persisted data: a document below a folder without permission is
+    /// not taken for a deleted one, whose versions are erased.
+    #[test]
+    fn unreadable_document_not_missing() {
+        let dir = crate::test_env::scratch_dir("bs-history-unreadable");
+        let file = dir.join("a.odt");
+        std::fs::write(&file, "a").unwrap();
+        assert!(!is_gone(&file));
+        assert!(is_gone(&dir.join("b.odt")));
+        assert!(is_gone(&file.join("below")));
+        let mode = |mode| std::os::unix::fs::PermissionsExt::from_mode(mode);
+        std::fs::set_permissions(&dir, mode(0o000)).unwrap();
+        let gone = is_gone(&file);
+        std::fs::set_permissions(&dir, mode(0o700)).unwrap();
+        assert!(!gone);
     }
 
     /// A file born during the run is left to the change the watcher hears.

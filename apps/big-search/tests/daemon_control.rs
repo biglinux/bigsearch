@@ -536,6 +536,16 @@ fn save_before_stop_kept() {
         kept.iter().all(|id| listed.contains(id)),
         "listed {kept:?} before the stop, {listed:?} after"
     );
+    let newest: String = rusqlite::Connection::open(matrix.data.join("big-search/history.sqlite"))
+        .unwrap()
+        .query_row(
+            "SELECT object FROM versions ORDER BY id DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let object = matrix.data.join("big-search/history/objects").join(newest);
+    assert_eq!(std::fs::read_to_string(object).unwrap(), "real saved");
 }
 
 /// Guards: disk use: a document in a work tree is left to git, and with

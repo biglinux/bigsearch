@@ -389,6 +389,14 @@ fn cmd_status() -> Result<()> {
     match client.status() {
         Ok(s) => {
             println!("{} {} · {}", bold("indexed"), s.indexed, s.activity);
+            if s.activity == "failed" {
+                println!(
+                    "{}",
+                    yellow(
+                        "indexing failed and is tried again within 5 minutes; `systemctl --user restart big-search` tries now"
+                    )
+                );
+            }
             let total_index_bytes = s.name_index_bytes.saturating_add(s.content_index_bytes);
             println!(
                 "{} {} documents · {} {} (names {} + content {})",
