@@ -683,6 +683,12 @@ mod tests {
         assert!(repo_ignored(&base.join("a.key"), false));
         assert!(!repo_ignored(&base.join("a.t"), false));
         assert!(!repo_ignored(&base.join("a.txt"), false));
+        // The limit is for the whole path: a folder below adds nothing to it.
+        std::fs::create_dir(base.join("sub")).unwrap();
+        std::fs::write(base.join("sub/.gitignore"), "*.txt\n").unwrap();
+        assert!(!repo_ignored(&base.join("sub/a.txt"), false));
+        std::fs::write(base.join(".gitignore"), "*.key\n").unwrap();
+        assert!(repo_ignored(&base.join("sub/a.txt"), false));
     }
 
     /// gitignore(5): git does not follow a link when it reads a `.gitignore`.

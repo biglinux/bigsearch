@@ -336,10 +336,10 @@ fn walk_down(
 /// folder's first.
 #[derive(Clone, Default)]
 struct FolderFiles {
-    dot_ignores: Vec<Arc<Gitignore>>,
+    dot_ignores: Vec<Arc<IgnoreFile>>,
     /// The `.gitignore` files up to the root of the work tree, then its
     /// `info/exclude`; empty outside a work tree, as git reads them.
-    gitignores: Vec<Arc<Gitignore>>,
+    gitignores: Vec<Arc<IgnoreFile>>,
     /// Where a path below the work tree's root starts, for the global
     /// excludes; `None` outside a work tree.
     work_tree_len: Option<usize>,
@@ -364,10 +364,16 @@ impl FolderFiles {
     fn enter(&self, dir: &Path) -> Option<Self> {
         let root = work_tree_root(dir);
         let work_tree_root = root.is_some();
-        let dot_ignore = read_ignore_file(dir, &dir.join(".ignore"), 0);
+        let held: usize = [&self.dot_ignores, &self.gitignores]
+            .into_iter()
+            .flatten()
+            .map(|file| file.bytes)
+            .sum();
+        let limit = MAX_IGNORE_BYTES.saturating_sub(held);
+        let dot_ignore = read_ignore_file(dir, &dir.join(".ignore"), 0, limit);
         let gitignore = if work_tree_root || self.work_tree_len.is_some() {
             // Git reads no `.gitignore` through a link.
-            read_ignore_file(dir, &dir.join(".gitignore"), libc::O_NOFOLLOW)
+            read_ignore_file(dir, &dir.join(".gitignore"), libc::O_NOFOLLOW, limit)
         } else {
             None
         };
@@ -384,7 +390,9 @@ impl FolderFiles {
             files.gitignores.clear();
             if let Some(WorkTreeRoot::Git { dot_git_is_file }) = root {
                 let exclude = git_common_dir(dir, dot_git_is_file).join("info/exclude");
-                files.gitignores.extend(read_ignore_file(dir, &exclude, 0));
+                files
+                    .gitignores
+                    .extend(read_ignore_file(dir, &exclude, 0, limit));
             }
             files.work_tree_len = Some(below_offset(dir));
         }
@@ -412,34 +420,46 @@ impl FolderFiles {
     }
 }
 
-fn first_opinion(files: &[Arc<Gitignore>], path: &Path, is_dir: bool) -> Option<bool> {
+fn first_opinion(files: &[Arc<IgnoreFile>], path: &Path, is_dir: bool) -> Option<bool> {
     files
         .iter()
-        .map(|rules| rules.matched(path, is_dir))
+        .map(|file| file.rules.matched(path, is_dir))
         .find(|matched| !matched.is_none())
         .map(|matched| matched.is_ignore())
 }
 
-/// Longest ignore file read. Compiled rules take many times the memory of their
-/// text, and any folder scanned may hold such a file.
-const MAX_IGNORE_FILE_BYTES: u64 = 256 * 1024;
+/// Most bytes of ignore files that speak for one folder, its own and those of
+/// the folders above. Compiled rules take many times the memory of their text,
+/// each name is matched against all of them, and any folder scanned may hold
+/// such files.
+const MAX_IGNORE_BYTES: usize = 256 * 1024;
+
+/// The rules of one ignore file and the bytes they were read from.
+struct IgnoreFile {
+    rules: Gitignore,
+    bytes: usize,
+}
 
 /// The rules of an ignore file, opened with `flags` and matched below `dir`;
-/// `None` when there is no such file or it holds no rule.
-fn read_ignore_file(dir: &Path, file: &Path, flags: libc::c_int) -> Option<Arc<Gitignore>> {
+/// `None` when there is no such file or its first `limit` bytes hold no rule.
+fn read_ignore_file(
+    dir: &Path,
+    file: &Path,
+    flags: libc::c_int,
+    limit: usize,
+) -> Option<Arc<IgnoreFile>> {
     let mut bytes = Vec::new();
     let read = open_regular_with(file, flags)
         .ok()?
-        .take(MAX_IGNORE_FILE_BYTES + 1)
+        .take(limit as u64 + 1)
         .read_to_end(&mut bytes);
     if let Err(error) = read {
         log::warn!("{}: {error}", file.display());
     }
-    if bytes.len() as u64 > MAX_IGNORE_FILE_BYTES {
+    if bytes.len() > limit {
         log::warn!(
-            "{}: only the rules in its first {} KiB apply",
-            file.display(),
-            MAX_IGNORE_FILE_BYTES / 1024
+            "{}: only the rules in its first {limit} bytes apply",
+            file.display()
         );
         // The line the limit cuts would be another rule.
         bytes.truncate(memchr::memrchr(b'\n', &bytes).unwrap_or(0));
@@ -451,11 +471,11 @@ fn read_ignore_file(dir: &Path, file: &Path, flags: libc::c_int) -> Option<Arc<G
         // A line that does not parse leaves the others in force.
         let _ = builder.add_line(None, line);
     }
-    builder
-        .build()
-        .ok()
-        .filter(|rules| !rules.is_empty())
-        .map(Arc::new)
+    let rules = builder.build().ok().filter(|rules| !rules.is_empty())?;
+    Some(Arc::new(IgnoreFile {
+        rules,
+        bytes: bytes.len(),
+    }))
 }
 
 /// The global git excludes file, compiled at `.` and matched below the root of

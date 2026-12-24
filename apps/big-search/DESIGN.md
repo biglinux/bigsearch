@@ -328,7 +328,9 @@ Symlinks are never followed during the walk. With `follow_symlinks` on (off by
 default), a symlinked folder at the top of a root is resolved into a root of
 its own by `scan_roots::resolve_roots_with_policy`: a target on anything but a
 known local filesystem is skipped, and under the default `personal-local`
-policy so are operating-system trees. The walk runs at background priority
+policy so are operating-system trees and anything under a hidden folder. The
+default does not reach a removable or network source, whose links somebody else
+may have written: those need `follow_symlinks` of their own. The walk runs at background priority
 (section 7).
 
 ## 5. Watch
@@ -751,7 +753,8 @@ D-Bus. `deny.toml` admits crates.io only, and `Cargo.lock` is committed.
   sets `ProtectControlGroups=private` (the daemon writes only its own delegated
   subtree), `NoNewPrivileges=yes`, `RestrictAddressFamilies=AF_UNIX`,
   `SystemCallFilter=@system-service` minus `@privileged @mount @reboot @swap
-  @obsolete`, `MemoryDenyWriteExecute=yes`, `RestrictNamespaces=yes`,
+  @obsolete`, `connect` and `io_uring_setup` (no reaching the session bus or
+  the user manager, which run commands outside it), `MemoryDenyWriteExecute=yes`, `RestrictNamespaces=yes`,
   `LockPersonality=yes` and `PrivateTmp=yes`.
 - The daemon never writes `config.toml` or the user ignore file; the CLI seeds
   them.

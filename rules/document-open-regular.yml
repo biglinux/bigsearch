@@ -30,9 +30,9 @@ rule:
             - has:
                 stopBy: end
                 pattern: $BUILDER.read(true)
-    # What the kernel says of a process.
+    # What the kernel says of itself and of a process.
     - not:
-        pattern: std::fs::read_to_string(format!($$$))
+        regex: ^std::fs::read_to_string\((format!\()?"/proc/
     # The owner's own opens.
     - not:
         inside:

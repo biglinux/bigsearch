@@ -556,9 +556,12 @@ fn expand_source_configuration(
     defaults: &Defaults,
     default_follow: bool,
 ) -> Vec<SourceConfiguration> {
+    // What a removable disk or a server links to is the choice of whoever wrote
+    // it: followed only when its own source says so.
+    let written_elsewhere = source_configuration.removable || source_configuration.network;
     let follow = source_configuration
         .follow_symlinks
-        .unwrap_or(default_follow);
+        .unwrap_or(default_follow && !written_elsewhere);
     let policy = source_configuration
         .symlink_policy
         .unwrap_or(defaults.symlink_policy);
@@ -644,7 +647,8 @@ symlink_policy = \"personal-local\" # personal-local | local-exact
 
 # Sources = the directories to index. With NONE listed, big-search indexes your
 # home (plus, when follow_symlinks is on, safe personal-local targets of its
-# top-level symlinked dirs).
+# top-level symlinked dirs). A removable or network source follows links only
+# with a follow_symlinks = true of its own.
 #
 # Each [[source]] can override content/metadata, and be marked removable or
 # network: those keep their catalogue when unplugged/unmounted, and a hit on an
@@ -687,7 +691,7 @@ symlink_policy = \"personal-local\" # personal-local | local-exact
 # [history]
 # enabled = true          # keep earlier versions where the disk can
 # keep_versions = 10      # most versions kept per document
-# keep_days = 30          # oldest version kept, in days
+# keep_days = 30          # days a version is kept after a newer one replaced it
 # max_total_gib = 0       # disk the history may use. 0 = 1/20 of the disk, at most 10 GiB
 # skip_git_repositories = true # keep nothing inside a git or jj work tree
 # respect_gitignore = true     # when not skipped, still skip what .gitignore excludes

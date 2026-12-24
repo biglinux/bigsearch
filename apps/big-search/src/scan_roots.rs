@@ -94,12 +94,30 @@ fn resolve_roots_with_mount_classifier(
             // canonicalize resolves the link (and any chain) to a real path. The
             // walk still uses follow_links(false), so only these top-level
             // user-visible links are evaluated.
-            if let Ok(target) = std::fs::canonicalize(&path) {
+            if let Ok(target) = std::fs::canonicalize(&path)
+                && !(policy == SymlinkPolicy::PersonalLocal && leads_to_hidden(&target, root))
+            {
                 targets.extend(accepted_symlink_targets(&target, policy, &mount_kind_for));
             }
         }
     }
     prune_nested(targets)
+}
+
+/// Whether a hidden folder is on the way to `target`, past what it shares with
+/// the source `root` that links to it: hidden files stay out of the index, by
+/// whatever name they are reached.
+fn leads_to_hidden(target: &Path, root: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    let shared = target
+        .components()
+        .zip(resolved(root).components())
+        .take_while(|(a, b)| a == b)
+        .count();
+    target
+        .components()
+        .skip(shared)
+        .any(|part| part.as_os_str().as_bytes().starts_with(b"."))
 }
 
 fn accepted_symlink_targets(
@@ -329,6 +347,25 @@ mod tests {
             "nested pruned: {on:?}"
         );
         assert_eq!(on.len(), 2, "exactly home + ext: {on:?}");
+    }
+
+    #[test]
+    fn personal_policy_rejects_hidden_targets() {
+        let base = crate::test_env::scratch_dir("lsearch-hiddenlink");
+        let disk = base.join("disk");
+        std::fs::create_dir_all(&disk).unwrap();
+        for (link, target) in [("a", "home/.ssh"), ("b", "home/.cfg/x"), ("c", "home/docs")] {
+            std::fs::create_dir_all(base.join(target)).unwrap();
+            std::os::unix::fs::symlink(base.join(target), disk.join(link)).unwrap();
+        }
+        let roots = resolve_roots_with_mount_classifier(
+            std::slice::from_ref(&disk),
+            true,
+            SymlinkPolicy::PersonalLocal,
+            |_| MountKind::Local,
+        );
+        let base = std::fs::canonicalize(&base).unwrap();
+        assert_eq!(roots, [base.join("disk"), base.join("home/docs")]);
     }
 
     #[test]
