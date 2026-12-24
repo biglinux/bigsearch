@@ -6,7 +6,7 @@ Pre-release: the socket protocol, the configuration file and the on-disk format 
 
 ## Features
 
-- **Names:** case-insensitive substring search over the full path, filtered by
+- **Names:** case-insensitive substring search over file and folder names, filtered by
   folder and extension from the CLI and, through the socket, by media type and
   by whether an entry is a folder.
 - **Content:** plain text, Markdown, source code, HTML, PDF (through
