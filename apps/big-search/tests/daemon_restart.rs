@@ -402,6 +402,50 @@ fn removable_source_walks_at_start() {
     let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
+/// Guards: persisted data: a rebuild keeps what is recorded of an unplugged
+/// source, which no walk can read again until it is back.
+#[test]
+fn rebuild_keeps_unplugged_source() {
+    let sandbox = Sandbox::new("bs-rebuild-unplugged");
+    // Below the home source, and a neighbor whose name sorts right after it.
+    let disk = sandbox.home.join("disk");
+    let neighbor = sandbox.home.join("disk0");
+    std::fs::create_dir_all(disk.join("sub")).unwrap();
+    std::fs::create_dir_all(&neighbor).unwrap();
+    std::fs::write(disk.join("sub/onusb.txt"), "zebra").unwrap();
+    std::fs::write(neighbor.join("stale.txt"), "giraffe").unwrap();
+    let config = sandbox.data.join("cfg/big-search/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "[defaults]\ncontent_cooldown_secs = 0\n\n[[source]]\npath = \"{}\"\n\n[[source]]\npath = \"{}\"\nremovable = true\n",
+            sandbox.home.display(),
+            disk.display()
+        ),
+    )
+    .unwrap();
+    let content_hits = |word: &str| query_paths(&sandbox.sock, "content", word, &sandbox.home).0;
+    let daemon = sandbox.start();
+    assert!(
+        settles(|| content_hits("zebra") == 1 && content_hits("giraffe") == 1),
+        "first start did not read the files"
+    );
+    sandbox.stop(daemon);
+
+    std::fs::rename(disk.join("sub"), sandbox.base.join("unplugged")).unwrap();
+    let _daemon = sandbox.start();
+    assert!(sandbox.await_idle());
+    std::fs::write(sandbox.docs.join("late.txt"), "gamma").unwrap();
+    assert!(command_accepted(&sandbox.sock, "rebuild"));
+    assert!(settles(
+        || content_hits("gamma") == 1 && content_hits("giraffe") == 1
+    ));
+    assert_eq!(sandbox.name_hits("onusb"), 1);
+    assert_eq!(sandbox.name_hits("stale"), 1);
+    assert_eq!(content_hits("zebra"), 1);
+}
+
 /// A source removed from the settings leaves the index and the saved folder
 /// list at the next start.
 #[test]

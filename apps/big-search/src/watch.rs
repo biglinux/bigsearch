@@ -827,7 +827,8 @@ fn apply_control_command(
 }
 
 /// Wipe the name index, the content index and both catalogues, re-index names
-/// from scratch and commit, even when the walk found nothing.
+/// from scratch and commit, even when the walk found nothing. An unplugged
+/// source keeps what is recorded of it: no walk can read it again now.
 fn rebuild(
     writer: &mut IndexWriter,
     content: ContentIndexWrite<'_>,
@@ -841,18 +842,21 @@ fn rebuild(
     watches.walk_begins()?;
     runtime.activity.store(ACTIVITY_INDEXING, Ordering::Relaxed);
     log::info!("rebuild requested: clearing index and re-indexing");
-    writer
-        .delete_all_documents()
-        .context("rebuild clear index")?;
-    open_content_writer(content.index, content.writer)?
-        .delete_all_documents()
-        .context("rebuild clear content index")?;
+    let offline = scan::retained_offline_roots();
+    crate::index::delete_all_except(writer, f.path, &offline).context("rebuild clear index")?;
+    let content_path = content_fields(content.index)?.path;
+    crate::index::delete_all_except(
+        open_content_writer(content.index, content.writer)?,
+        content_path,
+        &offline,
+    )
+    .context("rebuild clear content index")?;
     active_index_writer(content.writer)
         .commit()
         .context("commit content index rebuild clear")?;
     close_index_writer(content.writer).context("close content writer after rebuild clear")?;
-    state.clear();
-    content::clear_content_state().context("clear content state for rebuild")?;
+    state.clear_except(&offline);
+    content::clear_content_state(&offline).context("clear content state for rebuild")?;
     let walked = watches.relist(roots.iter().map(PathBuf::as_path), |watches| {
         scan::reconcile_inline(writer, f, state, roots, &mut |dir| {
             watches.watch(dir);

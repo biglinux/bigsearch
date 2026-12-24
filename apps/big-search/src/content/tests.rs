@@ -215,7 +215,7 @@ fn clearing_state_rearms_unreferenced_sweep() {
     crate::index::mark_unreferenced_pruned(&dir).unwrap();
     assert!(crate::index::is_unreferenced_pruned(&dir), "marcado");
 
-    clear_content_state().unwrap();
+    clear_content_state(&[]).unwrap();
     assert!(
         !crate::index::is_unreferenced_pruned(&dir),
         "limpar o estado de conteudo tem de re-armar a varredura"

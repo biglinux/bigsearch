@@ -596,12 +596,13 @@ pub(crate) fn mark_content_stale(path: &Path) -> Result<()> {
     content_state.persist()
 }
 
-/// Forgets every content state row, so every file is extracted again.
+/// Forgets every content state row but those of the folders `kept` and below,
+/// so every other file is extracted again.
 ///
 /// # Errors
 ///
 /// Returns an error when the content state cannot be cleared.
-pub fn clear_content_state() -> Result<()> {
+pub fn clear_content_state(kept: &[PathBuf]) -> Result<()> {
     // These rows are the only thing referencing the content documents, so
     // dropping them is exactly what strands documents. Re-arm the sweep.
     crate::index::clear_unreferenced_pruned(&crate::config::content_index_dir());
@@ -609,7 +610,7 @@ pub fn clear_content_state() -> Result<()> {
         &crate::config::state_db_path(),
         crate::catalogue::CONTENT_NAMESPACE,
     );
-    content_state.clear();
+    content_state.clear_except(kept);
     content_state.persist()?;
     let mut signatures = ContentSignatures::load(crate::config::content_signature_path());
     signatures.clear();

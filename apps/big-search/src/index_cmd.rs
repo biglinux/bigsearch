@@ -59,7 +59,7 @@ pub(super) fn cmd_reindex(roots: &[String]) -> Result<()> {
     );
     let c = if settings::content_index_enabled() {
         if rebuild_content_from_state {
-            content::clear_content_state()?;
+            content::clear_content_state(&[])?;
         }
         let indexed = content::index_pending_catalog(&content_index)?;
         index::mark_content_state_synced(&config::content_index_dir())?;
@@ -126,7 +126,7 @@ fn reconcile_plan(
             crate::catalogue::NAME_NAMESPACE,
         )?;
         *content_index = index::recreate_content_on_disk(&config::content_index_dir())?;
-        content::clear_content_state()?;
+        content::clear_content_state(&[])?;
         state
     } else {
         ensure_content_state_matches_index(content_index)?;
@@ -157,12 +157,12 @@ fn explicit_rebuild_plan(
     writer.delete_all_documents()?;
     writer.commit()?;
     *content_index = index::recreate_content_on_disk(&config::content_index_dir())?;
-    content::clear_content_state()?;
+    content::clear_content_state(&[])?;
     Ok((explicit, state, false))
 }
 
 fn clear_content_sidecar(content_index: &tantivy::Index) -> Result<()> {
-    content::clear_content_state()?;
+    content::clear_content_state(&[])?;
     let mut writer = index::content_writer(content_index).context("content writer")?;
     writer.delete_all_documents()?;
     writer.commit().context("clear content index")?;
@@ -189,7 +189,7 @@ fn ensure_content_state_matches_index(content_index: &tantivy::Index) -> Result<
         log::warn!(
             "content index/state divergence detected: {indexed_content_documents} content docs for {cached_content_paths} cached paths; rebuilding content cache"
         );
-        content::clear_content_state()?;
+        content::clear_content_state(&[])?;
     }
     Ok(())
 }
