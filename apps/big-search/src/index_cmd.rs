@@ -17,13 +17,13 @@ pub(super) fn cmd_reindex(roots: &[String]) -> Result<()> {
     let _index_lock = index_lock.context(
         "another reindex is running, or the service is starting; try again when it is done",
     )?;
-    // Resolved before anything is deleted: a mistyped root must not empty the
-    // index, and a relative one would store paths only this folder can read.
+    // Resolved before anything is deleted: a mistyped or unreadable root must
+    // not empty the index, and a relative one would store paths only this folder can read.
     let explicit_roots = roots
         .iter()
         .map(|root| {
             let folder = std::fs::canonicalize(root).with_context(|| format!("reindex {root}"))?;
-            anyhow::ensure!(folder.is_dir(), "reindex {root}: not a folder");
+            std::fs::read_dir(&folder).with_context(|| format!("reindex {root}"))?;
             Ok(folder)
         })
         .collect::<Result<Vec<PathBuf>>>()?;

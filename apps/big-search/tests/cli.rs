@@ -296,6 +296,12 @@ fn reindex_root_absolute_and_checked() {
     let missing = in_home(&["reindex", "no-such-folder"]);
     assert_eq!(missing.status.code(), Some(1));
     assert_eq!(in_home(&["reindex", "docs/a.txt"]).status.code(), Some(1));
+    let docs = home.join("docs");
+    let mode = |mode| std::os::unix::fs::PermissionsExt::from_mode(mode);
+    fs::set_permissions(&docs, mode(0o000)).unwrap();
+    let unreadable = in_home(&["reindex", "docs"]);
+    fs::set_permissions(&docs, mode(0o700)).unwrap();
+    assert_eq!(unreadable.status.code(), Some(1));
     // Only docs/a.txt: the entries strictly under the root.
     assert_eq!(run(&home, &xdg_storage_home, &["count"]), "1");
 }
