@@ -175,14 +175,28 @@ pub(crate) fn clone_file(
     Ok(())
 }
 
+/// Whether this kernel clones between mount points of one filesystem: from 5.18.
+fn clones_across_mounts() -> bool {
+    std::fs::read_to_string("/proc/sys/kernel/osrelease").is_ok_and(|release| {
+        let mut numbers = release
+            .split(|c: char| !c.is_ascii_digit())
+            .map_while(|number| number.parse::<u32>().ok());
+        (numbers.next(), numbers.next()) >= (Some(5), Some(18))
+    })
+}
+
 /// What an error from the kernel is really saying.
 fn classify(error: &io::Error) -> Refusal {
     match error.raw_os_error() {
         // The filesystem cannot share blocks at all.
         Some(libc::EOPNOTSUPP) | Some(libc::ENOTTY) => Refusal::Device(Unavailable::NoReflink),
-        // Sharing across mount points, which is what this service always does,
-        // is only allowed from Linux 5.18.
-        Some(libc::EXDEV) => Refusal::Device(Unavailable::OldKernel),
+        // Two filesystems, or, before Linux 5.18, two mount points of one, which
+        // is what this service always has.
+        Some(libc::EXDEV) => Refusal::Device(if clones_across_mounts() {
+            Unavailable::NoReflink
+        } else {
+            Unavailable::OldKernel
+        }),
         Some(libc::ENOSPC) | Some(libc::EDQUOT) => Refusal::OutOfSpace,
         // `EINVAL` is what a file with copy-on-write turned off answers. The
         // disk is fine; this file is not.
@@ -205,7 +219,7 @@ mod tests {
         ));
         assert!(matches!(
             of(libc::EXDEV),
-            Refusal::Device(Unavailable::OldKernel)
+            Refusal::Device(Unavailable::NoReflink)
         ));
         assert!(matches!(of(libc::ENOSPC), Refusal::OutOfSpace));
         assert!(matches!(of(libc::EDQUOT), Refusal::OutOfSpace));

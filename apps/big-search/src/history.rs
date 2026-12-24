@@ -620,9 +620,8 @@ impl History {
                 Ok(false)
             };
         }
-        if self.support == Support::Untested {
-            self.support = Support::Ready;
-        }
+        // Also after a refusal: another filesystem was asked first.
+        self.support = Support::Ready;
         let conn = self.conn.as_ref().expect("checked by the caller");
         let kept = kept_at(conn, &version.path)?.filter(|kept| kept.records(&version.metadata));
         let Some(file_id) = kept.map(|kept| kept.id) else {

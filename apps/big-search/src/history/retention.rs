@@ -52,6 +52,10 @@ impl History {
             })?
             .collect::<rusqlite::Result<_>>()?;
         let oldest_index = rows.len().saturating_sub(1);
+        // Age counts from the save that replaced a version, not from the one
+        // that made it: the text of a letter untouched for a year is the only
+        // way back the moment somebody saves over it.
+        let mut replaced_at = now;
 
         for (index, (id, saved_at, object, reason)) in rows.into_iter().enumerate() {
             // The newest is never dropped, whatever its age: a document nobody
@@ -71,7 +75,8 @@ impl History {
             // stays as the undo, and hourly thinning would drop it.
             let is_the_undo = Reason::parse(&reason) == Reason::BeforeRestore;
             let bucket = time_bucket(now, saved_at);
-            let too_old = saved_at < oldest_allowed;
+            let too_old = replaced_at < oldest_allowed;
+            replaced_at = saved_at;
             let too_many = kept.len() >= self.keep_versions as usize;
             if newest
                 || (!too_old
@@ -165,7 +170,7 @@ impl History {
         Ok(total.max(0) as u64)
     }
 
-    /// The oldest superseded versions, enough of them to cover `bytes`, in one
+    /// The versions replaced longest ago, enough of them to cover `bytes`, in one
     /// query rather than a full-table sum per version evicted.
     pub(super) fn oldest_versions_totaling(&self, bytes: u64) -> Result<Vec<(i64, String)>> {
         let Some(conn) = &self.conn else {
@@ -173,7 +178,10 @@ impl History {
         };
         let mut statement = conn.prepare(&format!(
             "SELECT v.id, v.object, v.size FROM versions v
-              WHERE {NOT_THE_NEWEST} ORDER BY v.saved_at ASC"
+              WHERE {NOT_THE_NEWEST}
+              ORDER BY (SELECT MIN(newer.saved_at) FROM versions newer
+                         WHERE newer.file_id = v.file_id
+                           AND (newer.saved_at, newer.id) > (v.saved_at, v.id)), v.saved_at"
         ))?;
         let rows = statement.query_map([], |row| {
             Ok((

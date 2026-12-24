@@ -444,6 +444,34 @@ fn version_kept_when_thinning_fails() {
     assert_eq!(kept, 1);
 }
 
+/// A document untouched for longer than versions are kept, then saved over: what
+/// it said before is the only way back, and its days count from now.
+#[test]
+fn stale_document_keeps_its_way_back() {
+    const DAY: i64 = 24 * 60 * 60;
+    let (_dir, mut store) = store_with_versions("bs-history-stale", &["aa/a", "bb/b", "cc/c"]);
+    store.keep_versions = 10;
+    let now = store::now_secs();
+    let conn = store.conn.as_ref().unwrap();
+    for (object, saved_at) in [
+        ("aa/a", now - 90 * DAY),
+        ("bb/b", now - 40 * DAY),
+        ("cc/c", now),
+    ] {
+        conn.execute(
+            "UPDATE versions SET saved_at = ?2 WHERE object = ?1",
+            params![object, saved_at],
+        )
+        .unwrap();
+    }
+    // The newest costs nothing; of the other two, "bb/b" was replaced last.
+    let first_out = store.oldest_versions_totaling(1).unwrap();
+    assert_eq!(first_out[0].1, "aa/a");
+    let file_id = row_ids(store.conn.as_ref().unwrap())[0];
+    store.prune_file(file_id).unwrap();
+    assert_eq!(kept_objects(&store), ["bb/b", "cc/c"]);
+}
+
 /// Ids of the rows left, in order.
 fn row_ids(conn: &Connection) -> Vec<i64> {
     conn.prepare("SELECT id FROM files ORDER BY id")

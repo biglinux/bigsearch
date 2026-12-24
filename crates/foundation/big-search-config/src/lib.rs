@@ -157,7 +157,7 @@ pub struct FileHistory {
     /// Most versions kept per document. A ceiling, not a target: the thinning
     /// by age below usually keeps fewer.
     pub keep_versions: u32,
-    /// Oldest version kept, in days.
+    /// Days a version is kept after a newer one replaced it.
     pub keep_days: u32,
     /// Most disk the whole history may hold, in GiB. `0` means "decide by the
     /// size of the disk": the smaller of a twentieth of it and 10 GiB.
