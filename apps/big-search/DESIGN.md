@@ -541,7 +541,8 @@ it. Since the work runs slower and waits for idle CPU, extraction is bounded by
 CPU time (`RLIMIT_CPU`: `pdf_timeout_secs` scaled by 1024/512), not wall-clock
 time: a PDF waiting its turn on a busy machine must not be killed and recorded
 as having no text. The wall-clock deadline, three times that, only catches hangs
-such as a stalled network mount.
+such as a stalled network mount: at each deadline an extractor that used at
+least a hundredth of that time in CPU gets another, up to its CPU limit.
 
 ## 8. State
 
@@ -735,8 +736,9 @@ D-Bus. `deny.toml` admits crates.io only, and `Cargo.lock` is committed.
   the device number, so it serves only to reach a file's rows under other
   paths. It never keeps a version of a file reached through a folder
   replaced by a link, and checks a reindex again before it reads.
-- Extraction subprocesses get argv arrays, never `sh -c`; a failure or a
-  timeout skips the file and is logged, and never stops the daemon.
+- Extraction subprocesses get argv arrays, never `sh -c`. One that fails or
+  reaches a limit leaves the file with the text it had written, and never stops
+  the daemon; a hang is logged.
 - The socket lives in `$XDG_RUNTIME_DIR`, mode `0600`, `AF_UNIX` only, same UID.
 - No network, and logs carry paths and counts, never file contents.
 - The systemd user unit (`packaging/big-search.service`) runs with

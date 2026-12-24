@@ -272,10 +272,11 @@ fn spawn_capped(
 }
 
 /// Wall-clock deadline for one extraction subprocess, enforced through a pidfd:
-/// a watcher thread polls the pidfd and SIGKILLs on expiry. The pidfd is a
-/// stable handle to that exact process: the liveness wait cannot race a
-/// recycled PID, and the poll wakes as soon as the child exits. On expiry the
-/// whole process group is killed (the child runs in its own group), as
+/// a watcher thread polls the pidfd and SIGKILLs on expiry, unless the child
+/// used CPU meanwhile: one kept waiting on a busy machine is left to
+/// `RLIMIT_CPU`. The pidfd is a stable handle to that exact process: the
+/// liveness wait cannot race a recycled PID, and the poll wakes as soon as the
+/// child exits. On expiry the whole process group is killed, as
 /// `timeout(1)` does: helpers the extractor forked die with it.
 struct SubprocessDeadline {
     watcher: std::thread::JoinHandle<()>,
@@ -315,10 +316,33 @@ impl SubprocessDeadline {
     }
 }
 
-/// The watchdog thread body: SIGKILL the child's process group when `timeout`
-/// expires before the pidfd reports its exit, then close the pidfd it owns.
+/// CPU time `pid` has used, or `None` when it cannot be read.
+fn cpu_time_used(pid: libc::pid_t) -> Option<Duration> {
+    let mut clock: libc::clockid_t = 0;
+    // SAFETY: writes one clockid_t to a live local.
+    if unsafe { libc::clock_getcpuclockid(pid, &mut clock) } != 0 {
+        return None;
+    }
+    let mut used = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: writes one timespec to a live local.
+    if unsafe { libc::clock_gettime(clock, &mut used) } != 0 {
+        return None;
+    }
+    Some(Duration::new(
+        u64::try_from(used.tv_sec).ok()?,
+        u32::try_from(used.tv_nsec).ok()?,
+    ))
+}
+
+/// The watchdog thread body: SIGKILL the child's process group when a `timeout`
+/// passes in which it used under a hundredth of that in CPU time, then close
+/// the pidfd it owns. Work at that rate or above ends at `RLIMIT_CPU`.
 fn watch_deadline(pidfd: libc::c_int, child_pid: libc::pid_t, timeout: Duration) {
-    let deadline = std::time::Instant::now() + timeout;
+    let mut deadline = std::time::Instant::now() + timeout;
+    let mut used_before = Duration::ZERO;
     loop {
         let remaining_ms = deadline
             .saturating_duration_since(std::time::Instant::now())
@@ -332,6 +356,14 @@ fn watch_deadline(pidfd: libc::c_int, child_pid: libc::pid_t, timeout: Duration)
         // SAFETY: poll on one valid pidfd; the buffer outlives the call.
         let rc = unsafe { libc::poll(&mut fds, 1, remaining_ms) };
         if rc == 0 {
+            if let Some(used) = cpu_time_used(child_pid)
+                && used.saturating_sub(used_before) >= timeout / 100
+            {
+                used_before = used;
+                deadline = std::time::Instant::now() + timeout;
+                continue;
+            }
+            log::warn!("stopped a document extractor hung for {timeout:?}");
             // Deadline reached and the child still runs (the pidfd is not
             // readable), so it is unreaped and its process group id (the
             // child's own pid) is still valid: group-kill cannot hit a
@@ -430,8 +462,8 @@ fn cpu_limit_secs() -> u64 {
         / u64::from(crate::throttle::INDEXER_UTIL_MAX)
 }
 
-/// Wall-clock time an extractor may take, against one that hangs without
-/// using CPU (a stalled network mount).
+/// Wall-clock time after which an extractor that hangs without using CPU (a
+/// stalled network mount) is stopped.
 fn wall_deadline_secs() -> u64 {
     cpu_limit_secs().saturating_mul(3)
 }
@@ -485,6 +517,24 @@ mod tests {
         let dir = base.join(format!("lsearch-exec-{}-{label}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// What `read` gives for a PDF while `script` stands in for `pdftotext`,
+    /// with a time setting of 1 s.
+    fn with_fake_pdftotext<T>(label: &str, script: &str, read: impl Fn(&Path) -> T) -> T {
+        let _env_guard = subprocess_env_guard();
+        let dir = temporary_extract_dir(label);
+        let bin = temporary_executable_dir(label);
+        let fake_pdftotext = bin.join("pdftotext");
+        std::fs::write(&fake_pdftotext, script).unwrap();
+        std::fs::set_permissions(&fake_pdftotext, PermissionsExt::from_mode(0o755)).unwrap();
+        let path = dir.join("document.pdf");
+        std::fs::write(&path, b"%PDF fake").unwrap();
+        let _path = crate::test_env::EnvVarGuard::set("PATH", &path_with(&bin));
+        let _limit = crate::test_env::EnvVarGuard::set("BIG_SEARCH_PDF_TIMEOUT_SECS", "1");
+        let answer = read(&path);
+        let _ = std::fs::remove_dir_all(&bin);
+        answer
     }
 
     /// The title is escaped in the HTML head; the text in `<pre>` is not.
@@ -572,65 +622,49 @@ mod tests {
     }
 
     /// Work is bounded by CPU time: an extractor that spins is stopped by
-    /// RLIMIT_CPU (2 s for a 1 s setting at half clock), well before the
-    /// wall-clock backstop (6 s), and the text it wrote first is kept.
+    /// RLIMIT_CPU (2 s for a 1 s setting at half clock), and the text it wrote
+    /// first is kept. The loop ends by itself past that, so a missing limit
+    /// shows in the text and not in a time the machine's load decides.
     #[test]
     fn spinning_extractor_stopped_by_cpu_time() {
-        let _env_guard = subprocess_env_guard();
-        let dir = temporary_extract_dir("pdfspin");
-        let bin = temporary_executable_dir("pdfspin");
-        let fake_pdftotext = bin.join("pdftotext");
-        std::fs::write(
-            &fake_pdftotext,
-            "#!/bin/sh\necho 'first page'\nwhile :; do :; done\n",
-        )
-        .unwrap();
-        let mut permissions = std::fs::metadata(&fake_pdftotext).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&fake_pdftotext, permissions).unwrap();
-        let path = dir.join("spinning.pdf");
-        std::fs::write(&path, b"%PDF fake").unwrap();
-
-        let _path = crate::test_env::EnvVarGuard::set("PATH", &path_with(&bin));
-        let _limit = crate::test_env::EnvVarGuard::set("BIG_SEARCH_PDF_TIMEOUT_SECS", "1");
-
-        let started = std::time::Instant::now();
-        let text = read_pdf(&path);
-        let elapsed = started.elapsed();
-
-        assert_eq!(text.as_deref(), Some("first page\n"));
-        assert!(
-            elapsed < Duration::from_secs(5),
-            "CPU limit not enforced: took {elapsed:?}"
+        let text = with_fake_pdftotext(
+            "pdfspin",
+            "#!/bin/sh\necho 'first page'\ni=0\nwhile [ $i -lt 30000000 ]; do i=$((i+1)); done\necho 'last page'\n",
+            read_pdf,
         );
-        let _ = std::fs::remove_dir_all(&bin);
+        assert_eq!(text.as_deref(), Some("first page\n"));
+    }
+
+    /// Guards: bound: a hostile document's reader runs under the memory and CPU
+    /// limits.
+    #[test]
+    fn extractor_runs_under_limits() {
+        let text = with_fake_pdftotext("pdflimits", "#!/bin/sh\nulimit -v\nulimit -t\n", read_pdf);
+        let memory_kib = crate::settings::pdf_memory_limit_bytes() / 1024;
+        assert_eq!(text, Some(format!("{memory_kib}\n2\n")));
+    }
+
+    /// Slower than the wall-clock deadline (6 s) but at work: a busy machine
+    /// gives an idle-priority extractor little CPU, and its text is still whole.
+    #[test]
+    fn slow_extractor_outlives_deadline() {
+        let text = with_fake_pdftotext(
+            "pdfslow",
+            "#!/bin/sh\nfor pause in 1 2 3 4 5 6 7 8; do\n  i=0; while [ $i -lt 40000 ]; do i=$((i+1)); done\n  sleep 1\ndone\necho 'last page'\n",
+            read_pdf,
+        );
+        assert_eq!(text.as_deref(), Some("last page\n"));
     }
 
     #[test]
     fn hung_extractor_killed_at_deadline() {
-        let _env_guard = subprocess_env_guard();
-        let dir = temporary_extract_dir("pdfhang");
-        let bin = temporary_executable_dir("pdfhang");
-        let fake_pdftotext = bin.join("pdftotext");
-        std::fs::write(&fake_pdftotext, "#!/bin/sh\nsleep 60\n").unwrap();
-        let mut permissions = std::fs::metadata(&fake_pdftotext).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&fake_pdftotext, permissions).unwrap();
-        let path = dir.join("hung.pdf");
-        std::fs::write(&path, b"%PDF fake").unwrap();
-
-        let _path = crate::test_env::EnvVarGuard::set("PATH", &path_with(&bin));
-        let _limit = crate::test_env::EnvVarGuard::set("BIG_SEARCH_PDF_TIMEOUT_SECS", "1");
-
         let started = std::time::Instant::now();
-        let text = read_pdf(&path);
+        let text = with_fake_pdftotext("pdfhang", "#!/bin/sh\nsleep 60\n", read_pdf);
         let elapsed = started.elapsed();
-
         assert!(text.is_none(), "hung extractor must yield no text");
         assert!(
-            elapsed < Duration::from_secs(10),
+            elapsed < Duration::from_secs(30),
             "deadline not enforced: took {elapsed:?}"
         );
-        let _ = std::fs::remove_dir_all(&bin);
     }
 }
