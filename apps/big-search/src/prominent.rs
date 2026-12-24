@@ -101,8 +101,7 @@ fn ranked(lines: Vec<(String, f32)>, join: bool) -> Vec<String> {
 }
 
 fn attr(e: &BytesStart<'_>, name: &str) -> Option<String> {
-    e.attributes()
-        .flatten()
+    crate::extract::attributes(e)
         .find(|a| a.key.as_ref() == name)
         .map(|a| a.value.into_owned())
 }

@@ -69,8 +69,7 @@ fn local_name(e: &quick_xml::events::BytesStart<'_>) -> String {
 }
 
 fn xml_attribute(e: &quick_xml::events::BytesStart<'_>, name: &str) -> Option<String> {
-    e.attributes()
-        .flatten()
+    crate::extract::attributes(e)
         .find(|a| a.key.local_name().as_ref() == name)
         .map(|a| decode_entities(a.value.into_owned()))
 }

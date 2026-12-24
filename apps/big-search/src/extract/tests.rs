@@ -558,3 +558,14 @@ fn zip_entries_match_stored_bytes() {
     assert!(zip_entry(&mut zip, "Çü.xml").is_err());
     assert!(zip_entry(&mut zip, "plain.xml").is_ok());
 }
+
+/// Guards: bound: looking for a repeated name compares it with every one before
+/// it, minutes of a CPU for a crafted element.
+#[test]
+fn repeated_attributes_read_plainly() {
+    let element = quick_xml::events::BytesStart::from_content(r#"c a="1" a="2" t="str""#, 1);
+    let names: Vec<_> = attributes(&element)
+        .map(|attribute| attribute.key.as_ref().to_owned())
+        .collect();
+    assert_eq!(names, ["a", "a", "t"]);
+}

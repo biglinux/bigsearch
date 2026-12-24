@@ -367,6 +367,21 @@ fn exceeds_input_cap(path: &Path) -> bool {
             .unwrap_or(false)
 }
 
+/// The attributes of an element that read well. A repeated name is not looked
+/// for: telling it costs a comparison with every name before it, minutes of a
+/// CPU for a crafted element.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the owner of reading attributes without that check"
+)]
+pub(crate) fn attributes<'a>(
+    element: &'a quick_xml::events::BytesStart<'_>,
+) -> impl Iterator<Item = quick_xml::events::attributes::Attribute<'a>> {
+    let mut attributes = element.attributes();
+    attributes.with_checks(false);
+    attributes.flatten()
+}
+
 /// Entries an office archive may declare before we refuse it. Generous against
 /// real documents (a heavy pptx is a few hundred), tight against a bomb.
 pub(crate) const MAX_ZIP_ENTRIES: usize = 4_096;
@@ -664,10 +679,7 @@ fn is_page_break(e: &quick_xml::events::BytesStart, break_tag: &str) -> bool {
         return true;
     }
     if name.as_ref() == "w:br" {
-        return e
-            .attributes()
-            .flatten()
-            .any(|a| a.key.as_ref() == "w:type" && a.value.as_ref() == "page");
+        return attributes(e).any(|a| a.key.as_ref() == "w:type" && a.value.as_ref() == "page");
     }
     false
 }
@@ -781,7 +793,7 @@ fn xlsx_sheet_text(xml: &[u8], out: &mut String) {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => match e.local_name().as_ref() {
                 "c" => {
-                    text_cell = e.attributes().flatten().any(|a| {
+                    text_cell = attributes(&e).any(|a| {
                         a.key.local_name().as_ref() == "t"
                             && matches!(a.value.as_ref(), "inlineStr" | "str")
                     });

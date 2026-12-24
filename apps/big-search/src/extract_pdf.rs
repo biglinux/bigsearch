@@ -316,10 +316,20 @@ impl SubprocessDeadline {
     }
 }
 
-/// What the scheduler says of a process: the time it has run plus the time it
-/// has waited for a CPU, and whether it wants one at this moment. `None` once it
-/// is gone. Its first thread alone, all an extractor has.
-fn scheduled(pid: libc::pid_t) -> Option<(Duration, bool)> {
+/// How far a process has come, as the kernel counts it. Its first thread alone,
+/// all an extractor has.
+struct Progress {
+    /// The time it has run plus the time it has waited for a CPU.
+    scheduled: Duration,
+    /// Bytes asked of files and pipes, and those a disk gave, mapped files
+    /// included: they grow while a slow disk keeps it waiting.
+    bytes_read: u64,
+    /// Whether it wants a CPU at this moment.
+    wants_cpu: bool,
+}
+
+/// `None` once the process is gone.
+fn progress(pid: libc::pid_t) -> Option<Progress> {
     let stats = std::fs::read_to_string(format!("/proc/{pid}/schedstat")).ok()?;
     let nanoseconds = stats
         .split_whitespace()
@@ -329,10 +339,21 @@ fn scheduled(pid: libc::pid_t) -> Option<(Duration, bool)> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // The state follows the name, which may itself hold a parenthesis.
     let (_, after_name) = stat.rsplit_once(") ")?;
-    Some((
-        Duration::from_nanos(nanoseconds),
-        after_name.starts_with('R'),
-    ))
+    // Unreadable for a process that gave up its credentials: it counts as none.
+    let io = std::fs::read_to_string(format!("/proc/{pid}/io")).unwrap_or_default();
+    let bytes_read = io
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("rchar: ")
+                .or_else(|| line.strip_prefix("read_bytes: "))
+        })
+        .filter_map(|bytes| bytes.parse::<u64>().ok())
+        .sum();
+    Some(Progress {
+        scheduled: Duration::from_nanos(nanoseconds),
+        bytes_read,
+        wants_cpu: after_name.starts_with('R'),
+    })
 }
 
 /// Whether the process of `pidfd` has exited, asked without waiting.
@@ -347,12 +368,12 @@ fn has_exited(pidfd: libc::c_int) -> bool {
 }
 
 /// The watchdog thread body: SIGKILL the child's process group when a `timeout`
-/// passes in which it neither ran nor waited for a CPU for a hundredth of that,
-/// then close the pidfd it owns. One that runs, however slowly, ends at
+/// passes in which it neither ran nor waited for a CPU for a hundredth of that
+/// and read nothing, then close the pidfd it owns. One that runs, however slowly, ends at
 /// `RLIMIT_CPU`.
 fn watch_deadline(pidfd: libc::c_int, child_pid: libc::pid_t, timeout: Duration) {
     let mut deadline = std::time::Instant::now() + timeout;
-    let mut scheduled_before = Duration::ZERO;
+    let (mut scheduled_before, mut read_before) = (Duration::ZERO, 0);
     loop {
         let remaining_ms = deadline
             .saturating_duration_since(std::time::Instant::now())
@@ -366,10 +387,13 @@ fn watch_deadline(pidfd: libc::c_int, child_pid: libc::pid_t, timeout: Duration)
         // SAFETY: poll on one valid pidfd; the buffer outlives the call.
         let rc = unsafe { libc::poll(&mut fds, 1, remaining_ms) };
         if rc == 0 {
-            if let Some((scheduled, wants_cpu)) = scheduled(child_pid)
-                && (wants_cpu || scheduled.saturating_sub(scheduled_before) >= timeout / 100)
+            if let Some(now) = progress(child_pid)
+                && (now.wants_cpu
+                    || now.scheduled.saturating_sub(scheduled_before) >= timeout / 100
+                    || now.bytes_read > read_before)
             {
-                scheduled_before = scheduled;
+                scheduled_before = now.scheduled;
+                read_before = now.bytes_read;
                 deadline = std::time::Instant::now() + timeout;
                 continue;
             }
@@ -660,6 +684,17 @@ mod tests {
         let text = with_fake_pdftotext(
             "pdfslow",
             "#!/bin/bash\nfor pause in 1 2 3 4 5 6 7 8; do\n  i=0; while [ $i -lt 10000 ]; do i=$((i+1)); done\n  sleep 1\ndone\necho 'last page'\n",
+            read_pdf,
+        );
+        assert_eq!(text.as_deref(), Some("last page\n"));
+    }
+
+    /// Waiting for a slow disk, it hardly runs, yet what it reads grows.
+    #[test]
+    fn reading_extractor_outlives_deadline() {
+        let text = with_fake_pdftotext(
+            "pdfread",
+            "#!/bin/bash\nfor pause in 1 2 3 4 5 6 7 8; do\n  read -r line < \"$0\"\n  sleep 1\ndone\necho 'last page'\n",
             read_pdf,
         );
         assert_eq!(text.as_deref(), Some("last page\n"));
