@@ -674,11 +674,12 @@ impl State {
         // (see [`Self::scan_pass`]); on its own it is a transaction like any.
         let tx = self.conn.savepoint().context("begin state transaction")?;
         if self.clear_before_persist {
+            // `json_each` has a `path` column of its own.
             tx.execute(
                 "DELETE FROM file_state WHERE namespace = ?1 AND NOT EXISTS (
                      SELECT 1 FROM json_each(?2) AS kept
-                      WHERE path = kept.value
-                         OR (path >= kept.value || '/' AND path < kept.value || '0'))",
+                      WHERE file_state.path = kept.value
+                         OR (file_state.path >= kept.value || '/' AND file_state.path < kept.value || '0'))",
                 params![
                     self.namespace,
                     serde_json::to_string(&self.kept_on_clear).context("name the kept folders")?
