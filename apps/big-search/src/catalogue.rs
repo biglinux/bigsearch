@@ -1026,13 +1026,15 @@ pub fn meta(path: &Path) -> Option<(i64, u64)> {
 ///
 /// # Errors
 ///
-/// Returns an error when the database cannot be rewritten.
-pub(crate) fn erase_deleted_rows(conn: &Connection) -> rusqlite::Result<()> {
+/// Returns an error when the database cannot be rewritten, or another connection
+/// still reads the rows.
+pub(crate) fn erase_deleted_rows(conn: &Connection) -> Result<()> {
     conn.execute_batch("VACUUM")?;
     let busy: bool = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
-    if busy {
-        log::warn!("deleted rows stay in the write-ahead log: another connection is reading");
-    }
+    anyhow::ensure!(
+        !busy,
+        "deleted rows stay on disk while another connection reads them; try again"
+    );
     Ok(())
 }
 

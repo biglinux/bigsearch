@@ -291,12 +291,13 @@ impl History {
             log::info!("every kept version was forgotten");
             return Ok(());
         };
-        for name in &self.all_object_names()? {
-            remove_object(&self.objects.join(name))?;
-        }
-        conn.execute("DELETE FROM versions", [])?;
-        conn.execute("DELETE FROM files", [])?;
+        let every_row: Vec<i64> = conn
+            .prepare("SELECT id FROM files")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let erased = self.erase_rows(conn, &every_row);
         crate::catalogue::erase_deleted_rows(conn)?;
+        erased?;
         self.paused_for_space = false;
         log::info!("every kept version was forgotten");
         Ok(())
@@ -346,20 +347,32 @@ impl History {
     }
 
     /// Delete these rows with their versions: the objects first, as
-    /// [`Self::forget_everything`] explains.
+    /// [`Self::forget_everything`] explains. A copy that cannot be deleted
+    /// keeps its rows, keeps none of the others back, and is the error returned.
     fn erase_rows(&self, conn: &Connection, file_ids: &[i64]) -> Result<()> {
+        let mut outcome = Ok(());
+        let transaction = conn.unchecked_transaction()?;
         for &file_id in file_ids {
-            let objects: Vec<String> = conn
-                .prepare("SELECT object FROM versions WHERE file_id = ?1")?
-                .query_map(params![file_id], |row| row.get::<_, String>(0))?
+            let versions: Vec<(i64, String)> = transaction
+                .prepare("SELECT id, object FROM versions WHERE file_id = ?1")?
+                .query_map(params![file_id], |row| Ok((row.get(0)?, row.get(1)?)))?
                 .collect::<rusqlite::Result<_>>()?;
-            for name in &objects {
-                remove_object(&self.objects.join(name))?;
+            for (id, name) in versions {
+                match remove_object(&self.objects.join(name)) {
+                    Ok(()) => {
+                        transaction.execute("DELETE FROM versions WHERE id = ?1", params![id])?;
+                    }
+                    Err(error) => outcome = outcome.and(Err(error)),
+                }
             }
-            conn.execute("DELETE FROM versions WHERE file_id = ?1", params![file_id])?;
-            conn.execute("DELETE FROM files WHERE id = ?1", params![file_id])?;
+            transaction.execute(
+                "DELETE FROM files WHERE id = ?1
+                    AND NOT EXISTS (SELECT 1 FROM versions WHERE file_id = ?1)",
+                params![file_id],
+            )?;
         }
-        Ok(())
+        transaction.commit()?;
+        outcome
     }
 
     /// Follow a renamed document, or every document in a renamed folder: keep

@@ -561,14 +561,20 @@ fn restore_keeps_the_chosen_version() {
 }
 
 /// Guards: privacy action: a copy that could not be deleted is reported and
-/// stays listed, by a forget of one document or of everything.
+/// stays listed, by a forget of one document or of everything, and the other
+/// copies still go.
 #[test]
 fn undeletable_copy_reported() {
     let (dir, mut store, real, _) = alias_fixture("bs-history-undeletable");
-    kept_under(store.conn.as_ref().unwrap(), &real, 1, &real);
     // Not even root removes a folder as a file.
     std::fs::create_dir_all(dir.join("objects/object-1")).unwrap();
+    let other = dir.join("real/other.txt");
+    std::fs::write(&other, "another document").unwrap();
+    let conn = store.conn.as_ref().unwrap();
+    kept_under(conn, &real, 1, &real);
+    kept_under(conn, &other, 2, &other);
     assert!(store.forget(&[&real], Some(&real)).is_err());
+    assert_eq!(kept_objects(&store), ["object-1", "object-2"]);
     assert!(store.forget_everything().is_err());
     assert_eq!(kept_objects(&store), ["object-1"]);
 }
