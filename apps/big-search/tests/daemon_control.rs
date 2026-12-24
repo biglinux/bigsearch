@@ -425,6 +425,21 @@ impl PathMatrix {
         version_ids(&self.sock, &self.file(folder))
     }
 
+    /// Whether a version of `path` is kept, the state on disk included, which
+    /// the daemon does not list.
+    fn has_version(&self, path: &Path) -> bool {
+        rusqlite::Connection::open(self.data.join("big-search/history.sqlite"))
+            .and_then(|store| {
+                store.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM files f JOIN versions v ON v.file_id = f.id
+                      WHERE f.current_path = ?1)",
+                    [path.to_str().unwrap()],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap()
+    }
+
     /// Whether this disk keeps versions, said on stderr when it does not.
     fn keeps_versions(&self) -> bool {
         let saved = self.reply("save_version", &self.file("alias"));
@@ -521,6 +536,44 @@ fn save_before_stop_kept() {
         kept.iter().all(|id| listed.contains(id)),
         "listed {kept:?} before the stop, {listed:?} after"
     );
+}
+
+/// Guards: disk use: a document in a work tree is left to git, and with
+/// `skip_git_repositories = false` only what its `.gitignore` names is.
+#[test]
+fn work_tree_documents_left_to_git() {
+    let mut matrix = PathMatrix::start("left-to-git");
+    if !matrix.keeps_versions() {
+        return;
+    }
+    let repo = matrix.docs.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(repo.join(".gitignore"), "draft.txt\n").unwrap();
+    // Saves are heard once the new folder is watched, and the worker takes them
+    // in order: the last one kept has passed the others.
+    let turn = Duration::from_secs(2);
+    std::thread::sleep(turn);
+    std::fs::write(repo.join("draft.txt"), "draft").unwrap();
+    std::fs::write(repo.join("code.txt"), "committed").unwrap();
+    std::thread::sleep(turn);
+    let plain = matrix.docs.join("plain.txt");
+    std::fs::write(&plain, "plain").unwrap();
+    assert!(settles(|| matrix.has_version(&plain)));
+    assert!(!matrix.has_version(&repo.join("draft.txt")));
+    assert!(!matrix.has_version(&repo.join("code.txt")));
+
+    std::fs::write(
+        matrix.data.join("cfg/big-search/config.toml"),
+        "[history]\nskip_git_repositories = false\nrespect_gitignore = true\n",
+    )
+    .unwrap();
+    matrix.restart();
+    std::thread::sleep(turn);
+    std::fs::write(repo.join("draft.txt"), "draft again").unwrap();
+    std::thread::sleep(turn);
+    std::fs::write(repo.join("later.txt"), "not committed").unwrap();
+    assert!(settles(|| matrix.has_version(&repo.join("later.txt"))));
+    assert!(!matrix.has_version(&repo.join("draft.txt")));
 }
 
 /// Guards: the person's CPU: the thread reading the sources' inotify
