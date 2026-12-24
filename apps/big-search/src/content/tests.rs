@@ -177,6 +177,21 @@ fn deleted_files_stop_answering_content_searches() {
         2
     );
 
+    // A file emptied, or overwritten with bytes that are no text, stops too.
+    let erased = [base.join("files/vazio.md"), base.join("files/binario.md")];
+    for (text, hits) in [(Some(&b"segredo aqui"[..]), 2), (None, 0)] {
+        for (at, path) in erased.iter().enumerate() {
+            let fallback = if at == 0 { &b""[..] } else { &[0_u8; 64][..] };
+            std::fs::write(path, text.unwrap_or(fallback)).unwrap();
+            let (mtime, size) = catalogue::meta(path).unwrap();
+            catalog.set(path, mtime, size);
+        }
+        catalog.persist().unwrap();
+        index_pending_catalog(&index).unwrap();
+        let found = crate::query::search_content(&index.reader().unwrap(), "segredo", 10).unwrap();
+        assert_eq!(found.len(), hits);
+    }
+
     // The file goes, and so does its catalogue row, as the
     // watcher and the scan sweeps do on a delete.
     std::fs::remove_file(&removed).unwrap();

@@ -496,6 +496,11 @@ fn write_content_results(
             upsert_with_body(writer, f, &result.path, &body)?;
             indexed += 1;
             uncommitted = true;
+        } else {
+            // What it held before must not answer for it. Without a row there
+            // was most likely no document, and the delete waits for a commit.
+            writer.delete_term(crate::scan::path_term(f.path, &result.path));
+            uncommitted |= content_state.contains(&result.path);
         }
         content_state.set(&result.path, result.mtime, result.size);
         since_checkpoint += 1;
