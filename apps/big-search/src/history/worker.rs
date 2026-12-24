@@ -687,7 +687,7 @@ mod tests {
     /// Guards: persisted data: a document below a folder without permission is
     /// not taken for a deleted one, whose versions are erased.
     #[test]
-    fn unreadable_document_not_missing() {
+    fn unreadable_document_kept() {
         let dir = crate::test_env::scratch_dir("bs-history-unreadable");
         let file = dir.join("a.odt");
         std::fs::write(&file, "a").unwrap();
