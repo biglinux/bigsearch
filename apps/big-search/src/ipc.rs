@@ -392,12 +392,10 @@ fn dispatch(
             let Some(spellings) = version_spellings(&request.path) else {
                 return err(format!("{} is relative or holds ..", request.path));
             };
-            // The file the path leads to now: its versions kept under a path
-            // it had before go too.
-            let resolved = settings::sources().resolved_client_path(Path::new(&request.path));
-            history_reply(history, |store| {
-                store.forget(&spellings, resolved.as_deref())
-            })
+            // The file the path leads to now, resolved once with the keys: its
+            // versions kept under a path it had before go too.
+            let resolved = spellings.get(1).map(PathBuf::as_path);
+            history_reply(history, |store| store.forget(&spellings, resolved))
         }
         RequestBody::ClearHistory => {
             history_reply(history, crate::history::History::forget_everything)

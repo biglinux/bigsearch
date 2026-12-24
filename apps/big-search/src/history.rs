@@ -321,9 +321,14 @@ impl History {
         if let Some(file_at) = file_at
             && let Ok(metadata) = std::fs::symlink_metadata(file_at)
         {
-            let file = identity(file_at, &metadata)
-                .with_context(|| format!("read {}", file_at.display()))?;
-            file_ids.extend(rows_of_file(conn, file)?);
+            match identity(file_at, &metadata) {
+                Ok(file) => file_ids.extend(rows_of_file(conn, file)?),
+                // Deleted since the lookup above: the rows found by key still go.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).with_context(|| format!("read {}", file_at.display()));
+                }
+            }
         }
         file_ids.sort_unstable();
         file_ids.dedup();
@@ -381,17 +386,18 @@ impl History {
         // below a file, so every row below the destination is a document's
         // that left it, deleted or moved while the service was stopped:
         // parked, never handed to one arriving there.
-        let parked = conn.unchecked_transaction()?;
-        for (file_id, _) in rows_under(conn, to)? {
-            park(conn, file_id)?;
+        let transaction = conn.unchecked_transaction()?;
+        for (file_id, _) in rows_under(&transaction, to)? {
+            park(&transaction, file_id)?;
         }
-        parked.commit()?;
         follow_renames(
-            conn,
+            &transaction,
             moves
                 .iter()
                 .map(|(kept, moved)| (kept.as_path(), moved.as_path())),
-        )
+        )?;
+        transaction.commit()?;
+        Ok(())
     }
 
     /// Settle the row at `path` once the watcher heard a change there, before
@@ -527,7 +533,7 @@ impl History {
         let Some(version) = self.prepare_version(path, reason)? else {
             return Ok(false);
         };
-        let copied = clone_file(path, &version.object);
+        let copied = clone_file(path, &version.metadata, &version.object);
         self.finish_version(version, copied)
     }
 
@@ -598,7 +604,9 @@ impl History {
     }
 
     /// Record a version once its copy was attempted, under the row its path
-    /// has now: a request may have moved or forgotten that row during the copy.
+    /// has now, if that row records the copied file: a request may have moved
+    /// or forgotten the row during the copy, and another document may have
+    /// taken the path.
     fn finish_version(
         &mut self,
         version: VersionToCopy,
@@ -616,7 +624,8 @@ impl History {
             self.support = Support::Ready;
         }
         let conn = self.conn.as_ref().expect("checked by the caller");
-        let Some(file_id) = file_id_for_path(conn, &version.path)? else {
+        let kept = kept_at(conn, &version.path)?.filter(|kept| kept.records(&version.metadata));
+        let Some(file_id) = kept.map(|kept| kept.id) else {
             let _ = std::fs::remove_file(&version.object);
             return if version.reason == Reason::BeforeRestore {
                 Err(not_kept_error(

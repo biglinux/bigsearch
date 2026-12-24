@@ -499,7 +499,8 @@ mod tests {
         written.sync_all().unwrap();
         drop(written);
 
-        if crate::history::clone_file(&first, &second).is_err() {
+        let judged = std::fs::symlink_metadata(&first).unwrap();
+        if crate::history::clone_file(&first, &judged, &second).is_err() {
             let _ = std::fs::remove_dir_all(&base);
             eprintln!("skipped: this filesystem cannot clone files");
             return;

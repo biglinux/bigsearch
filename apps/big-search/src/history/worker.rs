@@ -487,7 +487,7 @@ fn save_version_unlocked(history: &SharedHistory, path: &Path) -> Result<bool> {
     let prepared = history.lock().prepare_version(path, Reason::Saved);
     match prepared {
         Ok(Some(version)) => {
-            let copied = clone_file(path, &version.object);
+            let copied = clone_file(path, &version.metadata, &version.object);
             history.lock().finish_version(version, copied)
         }
         Ok(None) => Ok(false),

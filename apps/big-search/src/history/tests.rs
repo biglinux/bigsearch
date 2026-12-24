@@ -49,7 +49,9 @@ fn rename_over_a_kept_document() {
         )
         .unwrap();
     }
-    follow_renames(&conn, [(Path::new("/d/a.md"), Path::new("/d/b.md"))]).unwrap();
+    let transaction = conn.unchecked_transaction().unwrap();
+    follow_renames(&transaction, [(Path::new("/d/a.md"), Path::new("/d/b.md"))]).unwrap();
+    transaction.commit().unwrap();
     assert_eq!(
         version_owners(&conn),
         [
@@ -77,14 +79,16 @@ fn rename_with_a_missing_document() {
         )
         .unwrap();
     }
+    let transaction = conn.unchecked_transaction().unwrap();
     follow_renames(
-        &conn,
+        &transaction,
         [
             (Path::new("/d/a.md"), Path::new("/d/b.md")),
             (Path::new("/d/c.md"), Path::new("/d/e.md")),
         ],
     )
     .unwrap();
+    transaction.commit().unwrap();
     let rows: Vec<(i64, Option<String>, Option<String>)> = conn
         .prepare("SELECT id, current_path, parked_from FROM files ORDER BY id")
         .unwrap()
@@ -374,11 +378,14 @@ fn copy_follows_rows_changed_meanwhile() {
         kept_under(conn, &real, 2, &real);
     }
     let version = copy_in_flight(&mut store, &dir, &real, "ff/renamed");
-    follow_renames(
-        store.conn.as_ref().unwrap(),
-        [(renamed.as_path(), real.as_path())],
-    )
-    .unwrap();
+    let transaction = store
+        .conn
+        .as_ref()
+        .unwrap()
+        .unchecked_transaction()
+        .unwrap();
+    follow_renames(&transaction, [(renamed.as_path(), real.as_path())]).unwrap();
+    transaction.commit().unwrap();
     assert!(store.finish_version(version, Ok(())).unwrap());
     let owner: i64 = store
         .conn
@@ -398,6 +405,15 @@ fn copy_follows_rows_changed_meanwhile() {
     assert!(!store.finish_version(version, Ok(())).unwrap());
     assert!(!object.exists());
     assert_eq!(kept_objects(&store), Vec::<String>::new());
+
+    let version = copy_in_flight(&mut store, &dir, &real, "ff/replaced");
+    let object = version.object.clone();
+    let other = dir.join("real/other.txt");
+    std::fs::write(&other, "another document").unwrap();
+    kept_under(store.conn.as_ref().unwrap(), &real, 3, &other);
+    assert!(!store.finish_version(version, Ok(())).unwrap());
+    assert!(!object.exists());
+    assert_eq!(kept_objects(&store), ["object-3"]);
 }
 
 /// Guards: persisted data: a version recorded when its older ones cannot be
@@ -493,7 +509,9 @@ fn rename_into_non_utf8_refused() {
     )
     .unwrap();
     let latin1 = Path::new(std::ffi::OsStr::from_bytes(b"/d/Relat\xf3rios.md"));
-    assert!(follow_renames(&conn, [(Path::new("/d/a.md"), latin1)]).is_err());
+    let transaction = conn.unchecked_transaction().unwrap();
+    assert!(follow_renames(&transaction, [(Path::new("/d/a.md"), latin1)]).is_err());
+    drop(transaction);
     assert_eq!(
         file_id_for_path(&conn, Path::new("/d/a.md")).unwrap(),
         Some(1)

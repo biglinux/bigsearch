@@ -119,7 +119,8 @@ fn statvfs(path: &Path) -> io::Result<libc::statvfs> {
     }
 }
 
-/// Clone `source` into `destination`, sharing its blocks.
+/// Clone `source` into `destination`, sharing its blocks, if it is still the
+/// file `judged` describes, before and after the copy.
 ///
 /// The destination is created exclusively and read-only: a version somebody can
 /// save over is not a version. Nothing here ever copies bytes: a refusal is a
@@ -128,8 +129,11 @@ fn statvfs(path: &Path) -> io::Result<libc::statvfs> {
     clippy::disallowed_methods,
     reason = "kept: compares one file before and after its copy, on one mount"
 )]
-pub(crate) fn clone_file(source: &Path, destination: &Path) -> std::result::Result<(), Refusal> {
-    let before = std::fs::symlink_metadata(source).map_err(|_| Refusal::File)?;
+pub(crate) fn clone_file(
+    source: &Path,
+    judged: &std::fs::Metadata,
+    destination: &Path,
+) -> std::result::Result<(), Refusal> {
     // `O_NOFOLLOW`: a link is not a document, and following one would keep a
     // version of whatever it points at, filters and all.
     let file = crate::extract::open_regular_with(source, libc::O_NOFOLLOW)
@@ -159,11 +163,11 @@ pub(crate) fn clone_file(source: &Path, destination: &Path) -> std::result::Resu
     // atomic against concurrent writes, but a version captured in the middle of
     // a sequence of saves is a version of a moment nobody meant to keep.
     let after = std::fs::symlink_metadata(source).map_err(|_| Refusal::File)?;
-    if after.dev() != before.dev()
-        || after.ino() != before.ino()
-        || after.len() != before.len()
-        || after.mtime_nsec() != before.mtime_nsec()
-        || after.mtime() != before.mtime()
+    if after.dev() != judged.dev()
+        || after.ino() != judged.ino()
+        || after.len() != judged.len()
+        || after.mtime_nsec() != judged.mtime_nsec()
+        || after.mtime() != judged.mtime()
     {
         let _ = std::fs::remove_file(destination);
         return Err(Refusal::File);
@@ -220,14 +224,47 @@ mod tests {
         let destination = dir.join("versions").join("a");
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let target = destination.clone();
+        let judged = std::fs::symlink_metadata(&fifo).unwrap();
         std::thread::spawn(move || {
-            let _ = done_tx.send(matches!(clone_file(&fifo, &target), Err(Refusal::File)));
+            let refused = matches!(clone_file(&fifo, &judged, &target), Err(Refusal::File));
+            let _ = done_tx.send(refused);
         });
         let refused = done_rx
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("clone_file waits on the FIFO");
         assert!(refused);
         assert!(!destination.exists());
+    }
+
+    /// Guards: persisted data: a file that took the path after its document was
+    /// judged is not cloned as that document's version.
+    #[test]
+    fn clone_refuses_replaced_source() {
+        // In the checkout: a temporary directory is often on tmpfs, which
+        // cannot share blocks.
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join(format!("history-clone-replaced-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("a.odt");
+        std::fs::write(&source, "judged").unwrap();
+        let judged = std::fs::symlink_metadata(&source).unwrap();
+        if let Err(Refusal::Device(_)) = clone_file(&source, &judged, &dir.join("probe")) {
+            let _ = std::fs::remove_dir_all(&dir);
+            eprintln!("skipped: this filesystem cannot clone files");
+            return;
+        }
+        std::fs::write(dir.join("b.odt"), "another").unwrap();
+        std::fs::rename(dir.join("b.odt"), &source).unwrap();
+        let destination = dir.join("version");
+        let refused = matches!(
+            clone_file(&source, &judged, &destination),
+            Err(Refusal::File)
+        );
+        let left = destination.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(refused && !left);
     }
 
     #[test]
