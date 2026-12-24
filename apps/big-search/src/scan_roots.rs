@@ -42,9 +42,9 @@ fn resolve_roots_with_mount_classifier(
     }
     let mut targets: Vec<PathBuf> = Vec::new();
     for root in base {
-        if let Ok(canon) = std::fs::canonicalize(root) {
-            targets.push(canon);
-        }
+        // The folder of an unplugged source does not resolve; the source stays,
+        // as configured, so that its rows are known to be offline.
+        targets.push(std::fs::canonicalize(root).unwrap_or_else(|_| root.clone()));
         let Ok(entries) = std::fs::read_dir(root) else {
             continue;
         };

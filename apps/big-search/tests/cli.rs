@@ -343,6 +343,44 @@ fn stray_arguments_refused() {
     assert!(run(&home, &data, &["daemon", "--help"]).contains("Usage"));
 }
 
+/// README: files on an unplugged removable disk stay searchable, whether its
+/// folder is left empty or goes away with it.
+#[test]
+fn reindex_keeps_unplugged_source() {
+    for (follow, folder_stays) in [(false, true), (false, false), (true, true), (true, false)] {
+        let base = scratch::scratch_dir(&format!("bs-cli-unplugged-{follow}-{folder_stays}"));
+        let (home, data) = (base.join("home"), base.join("data"));
+        let disk = base.join("media/BACKUP");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&disk).unwrap();
+        fs::write(disk.join("zebrafish.txt"), "aquarium").unwrap();
+        let config_home = data.join("cfg");
+        fs::create_dir_all(config_home.join("big-search")).unwrap();
+        fs::write(
+            config_home.join("big-search/config.toml"),
+            format!(
+                "[[source]]\npath = \"{}\"\n\n[[source]]\npath = \"{}\"\nremovable = true\nfollow_symlinks = {follow}\n",
+                home.display(),
+                disk.display()
+            ),
+        )
+        .unwrap();
+        run(&home, &data, &["reindex"]);
+
+        fs::rename(&disk, base.join("unplugged")).unwrap();
+        if folder_stays {
+            fs::create_dir(&disk).unwrap();
+        }
+        run(&home, &data, &["reindex"]);
+        for args in [&["zebrafish"][..], &["content", "aquarium"]] {
+            assert!(
+                run(&home, &data, args).contains("zebrafish.txt"),
+                "follow_symlinks {follow}, folder stays {folder_stays}: {args:?}"
+            );
+        }
+    }
+}
+
 /// A session without a runtime directory (cron, `su`) searches the index.
 #[test]
 fn search_without_runtime_directory() {
