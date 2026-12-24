@@ -950,6 +950,11 @@ fn every_sequence_keeps_the_promises() {
             "unexpected reason: {}",
             reason.as_str()
         );
+        assert!(
+            std::env::var_os("HISTORY_TESTS_REQUIRED").is_none(),
+            "HISTORY_TESTS_REQUIRED is set and this disk keeps no versions: {}",
+            reason.as_str()
+        );
         eprintln!(
             "this filesystem keeps no versions ({}); test declared unsupported",
             reason.as_str()

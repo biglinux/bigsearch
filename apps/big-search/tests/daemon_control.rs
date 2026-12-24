@@ -449,6 +449,11 @@ impl PathMatrix {
         let listed = self.reply("versions", &self.file("alias"));
         let unavailable = listed["unavailable"].as_str().unwrap_or_default();
         assert!(!unavailable.is_empty(), "{saved} {listed}");
+        assert!(
+            std::env::var_os("HISTORY_TESTS_REQUIRED").is_none(),
+            "HISTORY_TESTS_REQUIRED is set and this disk keeps no versions: {}",
+            unavailable
+        );
         eprintln!("this disk keeps no versions ({unavailable}); test declared unsupported");
         false
     }

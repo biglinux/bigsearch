@@ -4,7 +4,8 @@
 //! can share blocks. On a disk that cannot (ext4, tmpfs, a container's
 //! overlay) it declares itself unsupported and passes, because the suite has
 //! to be green on every machine this ships from, and the feature's whole answer
-//! there is "this computer keeps no versions".
+//! there is "this computer keeps no versions". `HISTORY_TESTS_REQUIRED` turns that
+//! into a failure, for a run on a disk chosen because it can.
 //!
 //! Its own process, so it can point `HOME` and `XDG_DATA_HOME` at a scratch
 //! directory: the service resolves both once into statics.
@@ -113,6 +114,11 @@ fn open_with_a_first_version(home: &Path) -> Option<(SharedHistory, PathBuf)> {
                 Unavailable::NoReflink | Unavailable::OldKernel | Unavailable::LiveSession
             ),
             "unexpected reason: {}",
+            reason.as_str()
+        );
+        assert!(
+            std::env::var_os("HISTORY_TESTS_REQUIRED").is_none(),
+            "HISTORY_TESTS_REQUIRED is set and this disk keeps no versions: {}",
             reason.as_str()
         );
         eprintln!(
