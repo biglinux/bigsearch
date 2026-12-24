@@ -125,6 +125,11 @@ fn html_text_keeps_text_and_drops_comments() {
         ("x<!-- never closed <p>y</p>", "x"),
         ("don&#146;t &#x80;5 &#129;", "don\u{2019}t \u{20ac}5 \u{81}"),
         ("a<!-- x --!>b", "ab"),
+        (
+            "<title>Using <!-- in HTML</title><p>body<!-- note -->",
+            "\nUsing <!-- in HTML\n\nbody",
+        ),
+        ("<textarea><!--</textarea>c", " <!-- c"),
         ("<title/>a<!-- note -->b", "\nab"),
         (
             "&#0;&#xD800;&#x110000;&#99999999999;",
@@ -557,6 +562,18 @@ fn zip_entries_match_stored_bytes() {
     assert!(zip.by_name("Çü.xml").is_ok());
     assert!(zip_entry(&mut zip, "Çü.xml").is_err());
     assert!(zip_entry(&mut zip, "plain.xml").is_ok());
+}
+
+/// Bytes before the header do not make a document its own source.
+#[test]
+fn late_header_is_no_text() {
+    let dir = temporary_extract_dir("late-header");
+    let pdf = dir.join("scan.pdf");
+    std::fs::write(&pdf, "\n%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n").unwrap();
+    assert_eq!(content(&pdf), None);
+    let rtf = dir.join("letter.rtf");
+    std::fs::write(&rtf, "\n{\\rtf1 segredo}").unwrap();
+    assert_eq!(content(&rtf).as_deref().map(str::trim), Some("segredo"));
 }
 
 /// Guards: bound: looking for a repeated name compares it with every one before

@@ -126,8 +126,9 @@ enum Reader {
     Word,
 }
 
-/// First bytes read to tell a document's type.
-const OPENING_BYTES: u64 = 512;
+/// First bytes read to tell a document's type: poppler looks for a PDF's header
+/// as far.
+const OPENING_BYTES: u64 = 1024;
 
 impl Reader {
     fn of_ext(ext: &str) -> Option<Self> {
@@ -149,15 +150,15 @@ impl Reader {
         if opening.starts_with(b"%PDF-") {
             return Some(Self::Pdf);
         }
-        if opening.starts_with(b"{\\rtf") {
-            return Some(Self::Rtf);
-        }
         if opening.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) {
             return Some(Self::Word);
         }
         let page = opening
             .trim_prefix(b"\xEF\xBB\xBF".as_slice())
             .trim_ascii_start();
+        if page.starts_with(b"{\\rtf") {
+            return Some(Self::Rtf);
+        }
         [&b"<!doctype html"[..], b"<html"]
             .iter()
             .any(|tag| {
@@ -172,7 +173,8 @@ impl Reader {
 /// else its extension: programs save web pages, RTF and PDF under `.doc`, and
 /// downloads keep a wrong name. A document that declares no type, or whose
 /// extension says text, is read as plain text when that reader finds nothing.
-/// The one place that chooses, so that a text is read once.
+/// Every document with a known extension is read through here, so that its text
+/// is read once; [`content_for_mime`] reads the others.
 fn read_document<T>(path: &Path, ext: &str, read: impl Fn(Reader) -> Option<T>) -> Option<T> {
     let by_ext = Reader::of_ext(ext)?;
     let mut opening = Vec::new();
@@ -180,7 +182,11 @@ fn read_document<T>(path: &Path, ext: &str, read: impl Fn(Reader) -> Option<T>) 
         .take(OPENING_BYTES)
         .read_to_end(&mut opening)
         .ok()?;
-    let declared = Reader::of_opening(&opening);
+    let declared = Reader::of_opening(&opening).or_else(|| {
+        // Scanners and mail gateways leave bytes before the header.
+        (by_ext == Reader::Pdf && memchr::memmem::find(&opening, b"%PDF-").is_some())
+            .then_some(Reader::Pdf)
+    });
     let reader = match (declared, by_ext) {
         // A page under a text name (a template, a script) is its source.
         (Some(Reader::Html), Reader::Text) => Reader::Text,

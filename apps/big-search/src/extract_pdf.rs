@@ -369,8 +369,9 @@ fn has_exited(pidfd: libc::c_int) -> bool {
 
 /// The watchdog thread body: SIGKILL the child's process group when a `timeout`
 /// passes in which it neither ran nor waited for a CPU for a hundredth of that
-/// and read nothing, then close the pidfd it owns. One that runs, however slowly, ends at
-/// `RLIMIT_CPU`.
+/// and read nothing, then close the pidfd it owns. Starting reads the program, so
+/// one that hangs from then on ends at the second. One that runs, however slowly,
+/// ends at `RLIMIT_CPU`.
 fn watch_deadline(pidfd: libc::c_int, child_pid: libc::pid_t, timeout: Duration) {
     let mut deadline = std::time::Instant::now() + timeout;
     let (mut scheduled_before, mut read_before) = (Duration::ZERO, 0);

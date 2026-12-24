@@ -72,6 +72,7 @@ const GROUP_START: Group = Group {
 /// The text of an RTF document and its declared title, or `None` when the bytes
 /// are not RTF.
 pub(crate) fn read_rtf(bytes: &[u8]) -> Option<(String, Option<String>)> {
+    let bytes = bytes.trim_ascii_start();
     if !bytes.starts_with(b"{\\rtf") {
         return None;
     }
@@ -291,8 +292,6 @@ Aos onze dias, \u8220?reuni\u227?o\u8221? \endash  pauta\tab item\par
         assert!(read_rtf(b"not rtf").is_none());
     }
 
-    /// Nesting past the cap is read as its parent's text, and the groups
-    /// around it close where they should.
     /// Bytes counted by `\\bin` are no markup, and a count past the end takes the
     /// rest.
     #[test]
@@ -310,6 +309,8 @@ Aos onze dias, \u8220?reuni\u227?o\u8221? \endash  pauta\tab item\par
         }
     }
 
+    /// Nesting past the cap is read as its parent's text, and the groups
+    /// around it close where they should.
     #[test]
     fn rtf_deep_nesting_read() {
         let depth = MAX_GROUP_DEPTH * 4;
