@@ -238,10 +238,11 @@ fn candidates_to_read(mode: &str, filter: &Filter, page: &Page) -> (bool, usize)
         && !stat_filters
         && !(matches!(mode, "content" | "both") && path_filters);
     let fetch = if paged {
-        // Room for names the post-filter turns away and files gone since.
+        // Room for names the post-filter turns away and files gone since. A
+        // page of no hits still counts, and Tantivy refuses to collect none.
         page.offset
             .saturating_add(page.limit.saturating_mul(2))
-            .min(CANDIDATE_CEILING)
+            .clamp(1, CANDIDATE_CEILING)
     } else {
         CANDIDATE_CEILING
     };

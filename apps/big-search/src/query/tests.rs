@@ -523,6 +523,35 @@ fn a_page_counts_all_matches() {
     assert_eq!(outcome.next_offset, Some(5));
 }
 
+/// Guards: regression: a page of no hits, which any client can ask for,
+/// panicked the thread answering a content search.
+#[test]
+fn empty_page_still_counts() {
+    let paths = ["/n/nota a.txt", "/n/nota b.txt"];
+    let names = index_with("empty-page", &paths);
+    let content = content_index_with("empty-page", &paths.map(|path| (path, "nota")));
+    for mode in ["name", "content", "both"] {
+        let outcome = run_query(
+            QueryIndexes {
+                name: &names,
+                content: Some(&content),
+                catalogue: &no_catalogue(),
+            },
+            "nota",
+            mode,
+            &Filter::default(),
+            &Page {
+                offset: 0,
+                limit: 0,
+            },
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!((outcome.hits.len(), outcome.total), (0, 2), "{mode}");
+    }
+}
+
 /// Guards: regression: a content search filtered by folder after the
 /// candidate ceiling found nothing in a folder holding matches, silently.
 #[test]
