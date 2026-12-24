@@ -364,16 +364,26 @@ impl FolderFiles {
     fn enter(&self, dir: &Path) -> Option<Self> {
         let root = work_tree_root(dir);
         let work_tree_root = root.is_some();
-        let held: usize = [&self.dot_ignores, &self.gitignores]
-            .into_iter()
-            .flatten()
-            .map(|file| file.bytes)
-            .sum();
-        let limit = MAX_IGNORE_BYTES.saturating_sub(held);
-        let dot_ignore = read_ignore_file(dir, &dir.join(".ignore"), 0, limit);
+        // A work tree inside another (a submodule, a nested clone) has only its
+        // own git rules.
+        let gitignores_above = if work_tree_root {
+            &[][..]
+        } else {
+            &self.gitignores
+        };
+        let mut left = MAX_IGNORE_BYTES;
+        for file in self.dot_ignores.iter().chain(gitignores_above) {
+            left = left.saturating_sub(file.bytes);
+        }
+        let mut read = |file: &Path, flags| {
+            let rules = read_ignore_file(dir, file, flags, left)?;
+            left = left.saturating_sub(rules.bytes);
+            Some(rules)
+        };
+        let dot_ignore = read(&dir.join(".ignore"), 0);
         let gitignore = if work_tree_root || self.work_tree_len.is_some() {
             // Git reads no `.gitignore` through a link.
-            read_ignore_file(dir, &dir.join(".gitignore"), libc::O_NOFOLLOW, limit)
+            read(&dir.join(".gitignore"), libc::O_NOFOLLOW)
         } else {
             None
         };
@@ -385,14 +395,10 @@ impl FolderFiles {
             files.dot_ignores.insert(0, rules);
         }
         if work_tree_root {
-            // A work tree inside another (a submodule, a nested clone) has
-            // only its own git rules.
             files.gitignores.clear();
             if let Some(WorkTreeRoot::Git { dot_git_is_file }) = root {
                 let exclude = git_common_dir(dir, dot_git_is_file).join("info/exclude");
-                files
-                    .gitignores
-                    .extend(read_ignore_file(dir, &exclude, 0, limit));
+                files.gitignores.extend(read(&exclude, 0));
             }
             files.work_tree_len = Some(below_offset(dir));
         }

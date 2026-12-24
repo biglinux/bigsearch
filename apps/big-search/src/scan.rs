@@ -687,6 +687,14 @@ mod tests {
         std::fs::create_dir(base.join("sub")).unwrap();
         std::fs::write(base.join("sub/.gitignore"), "*.txt\n").unwrap();
         assert!(!repo_ignored(&base.join("sub/a.txt"), false));
+        // Nor does another file of the same folder.
+        std::fs::create_dir(base.join(".git/info")).unwrap();
+        std::fs::write(base.join(".git/info/exclude"), "*.log\n").unwrap();
+        assert!(!repo_ignored(&base.join("a.log"), false));
+        // A clone inside owes nothing to the rules it does not follow.
+        std::fs::create_dir_all(base.join("clone/.git")).unwrap();
+        std::fs::write(base.join("clone/.gitignore"), "*.txt\n").unwrap();
+        assert!(repo_ignored(&base.join("clone/a.txt"), false));
         std::fs::write(base.join(".gitignore"), "*.key\n").unwrap();
         assert!(repo_ignored(&base.join("sub/a.txt"), false));
     }
