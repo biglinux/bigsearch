@@ -52,6 +52,11 @@ ProtectHome=read-only
 # exist. A custom XDG_DATA_HOME in the service environment is not covered.
 ExecStartPre=+/usr/bin/mkdir -p -m 0700 %h/.local/share/big-search %t/biglinux
 ReadWritePaths=%h/.local/share/big-search %t/biglinux
+# Of the runtime directory it sees its own folder alone: a datagram socket there
+# (an input injector's, a manager's) takes messages without a connect, which the
+# filter below refuses.
+TemporaryFileSystem=%t:ro
+BindPaths=%t/biglinux
 # Private writable /tmp: with ProtectSystem=strict and ProtectHome=read-only
 # every default temp dir is read-only, and SQLite cannot spill
 # (SQLITE_IOERR_GETTEMPPATH), which aborts the startup reconcile. The daemon

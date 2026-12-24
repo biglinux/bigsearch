@@ -752,7 +752,9 @@ D-Bus. `deny.toml` admits crates.io only, and `Cargo.lock` is committed.
   only the data folder (`~/.local/share/big-search`) and the socket folder
   (`%t/biglinux`), both created by a pre-start step outside the sandbox. A
   parser compromised by an indexed file must not be able to write user units,
-  `.desktop` files or D-Bus service files that run outside it. The unit also
+  `.desktop` files or D-Bus service files that run outside it. Of the runtime
+  directory it sees only that socket folder (`TemporaryFileSystem=`), so no
+  other program's socket, a datagram one included. The unit also
   sets `ProtectControlGroups=private` (the daemon writes only its own delegated
   subtree), `NoNewPrivileges=yes`, `RestrictAddressFamilies=AF_UNIX`,
   `SystemCallFilter=@system-service` minus `@privileged @mount @reboot @swap
