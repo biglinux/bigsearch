@@ -501,10 +501,14 @@ fn save_due_versions(history: &SharedHistory, pending: &mut Pending) -> bool {
     kept_any
 }
 
-/// [`super::History::save_version`] with the copy taken outside the lock: at
-/// idle priority it can wait a long time for the disk, and the file manager's
-/// request before a restore must not wait with it.
+/// [`super::History::save_version`] with the copy taken, and git's files read,
+/// outside the lock: at idle priority either can wait a long time, and the file
+/// manager's request before a restore must not wait with it.
 fn save_version_unlocked(history: &SharedHistory, path: &Path) -> Result<bool> {
+    let git = history.lock().git;
+    if git.keeps_history_of(path) {
+        return Ok(false);
+    }
     let prepared = history.lock().prepare_version(path, Reason::Saved);
     match prepared {
         Ok(Some(version)) => {
@@ -753,6 +757,31 @@ mod tests {
             });
             assert_eq!(offered.get(), offers, "{files} files");
         }
+    }
+
+    /// Guards: concurrency: a request gets the store while the worker waits for
+    /// a program to let go of an ignore file.
+    #[test]
+    fn leased_gitignore_leaves_store_free() {
+        let dir = crate::test_env::scratch_dir("bs-history-leased-gitignore");
+        std::fs::create_dir(dir.join(".git")).unwrap();
+        let (rules, note) = (dir.join(".gitignore"), dir.join("a.odt"));
+        std::fs::write(&rules, "*.odt\n").unwrap();
+        std::fs::write(&note, "draft").unwrap();
+        let mut store = store_with(open_store(&dir.join("history.sqlite")).unwrap(), &dir);
+        store.git.respect_gitignore = true;
+        let history = SharedHistory::new(store);
+        let mut holder = crate::test_env::hold_write_lease(&rules);
+        std::thread::scope(|scope| {
+            let saving = scope.spawn(|| save_version_unlocked(&history, &note));
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let store_free = history.0.try_lock().is_ok();
+            let waiting = !saving.is_finished();
+            holder.kill().unwrap();
+            holder.wait().unwrap();
+            assert!(!saving.join().unwrap().unwrap(), "git looks after it");
+            assert!(store_free && waiting);
+        });
     }
 
     #[test]

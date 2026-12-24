@@ -753,9 +753,11 @@ D-Bus. `deny.toml` admits crates.io only, and `Cargo.lock` is committed.
   (`%t/biglinux`), both created by a pre-start step outside the sandbox. A
   parser compromised by an indexed file must not be able to write user units,
   `.desktop` files or D-Bus service files that run outside it. Of the runtime
-  directory it sees only that socket folder and, read-only, the network shares
-  GVfs mounts in `%t/gvfs` (`TemporaryFileSystem=`), so no other program's
-  socket, a datagram one included. The unit also
+  directory it sees only that socket folder and the network shares GVfs mounts in
+  `%t/gvfs` (`TemporaryFileSystem=`), so no other program's socket, a datagram
+  one included. A share or a disk mounted after the start keeps the access it
+  was mounted with: systemd makes read-only what is there when the unit starts.
+  The unit also
   sets `ProtectControlGroups=private` (the daemon writes only its own delegated
   subtree), `NoNewPrivileges=yes`, `RestrictAddressFamilies=AF_UNIX`,
   `SystemCallFilter=@system-service` minus `@privileged @mount @reboot @swap

@@ -176,6 +176,23 @@ fn device(metadata: &std::fs::Metadata) -> u64 {
     metadata.dev()
 }
 
+/// Which documents of a work tree the settings leave to git or Jujutsu.
+#[derive(Clone, Copy)]
+struct GitPolicy {
+    skip_repositories: bool,
+    respect_gitignore: bool,
+}
+
+impl GitPolicy {
+    /// Whether git or Jujutsu, not this store, looks after `path`. Reads the
+    /// ignore files above it, which another process may hold for a while.
+    fn keeps_history_of(self, path: &Path) -> bool {
+        (self.skip_repositories || self.respect_gitignore)
+            && work_tree(path).is_some()
+            && (self.skip_repositories || crate::scan::repo_ignored(path, false))
+    }
+}
+
 /// The versions store.
 pub struct History {
     conn: Option<Connection>,
@@ -194,11 +211,7 @@ pub struct History {
     /// sums the whole `versions` table, so it runs once per housekeeping turn
     /// rather than per version.
     budget_unchecked: bool,
-    /// Rows were deleted and may still be in the database files, so a forget
-    /// that finds no row left has them to erase.
-    erase_owed: bool,
-    skip_git_repositories: bool,
-    respect_gitignore: bool,
+    git: GitPolicy,
     /// When this run of the service opened the store, in the nanoseconds
     /// [`born`] counts in: a file born before it may have reached its path
     /// while nothing watched.
@@ -222,9 +235,10 @@ impl History {
             keep_days: settings.keep_days,
             paused_for_space: false,
             budget_unchecked: false,
-            erase_owed: false,
-            skip_git_repositories: settings.skip_git_repositories,
-            respect_gitignore: settings.respect_gitignore,
+            git: GitPolicy {
+                skip_repositories: settings.skip_git_repositories,
+                respect_gitignore: settings.respect_gitignore,
+            },
             started_at: now_nanos(),
         };
         let disabled = |reason| store(None, Support::Unavailable(reason), 0);
@@ -347,14 +361,10 @@ impl History {
         }
         file_ids.sort_unstable();
         file_ids.dedup();
-        if file_ids.is_empty() && !self.erase_owed {
-            return Ok(());
-        }
-        self.erase_owed = true;
         let erased = self.erase_rows(conn, &file_ids);
-        // The document's name goes from the disk with it.
+        // The document's name goes from the disk with it, also when its row
+        // went before: by housekeeping, or by a forget that failed here.
         crate::catalogue::erase_deleted_rows(conn)?;
-        self.erase_owed = false;
         erased
     }
 
@@ -565,6 +575,11 @@ impl History {
     /// Returns an error when the versions database or store cannot be written, and before a
     /// restore when the current state exists but cannot be kept.
     pub fn save_version(&mut self, path: &Path, reason: Reason) -> Result<bool> {
+        // A restore still keeps its undo: the person is putting back a version
+        // this store already holds, whatever the setting says now.
+        if reason != Reason::BeforeRestore && self.git.keeps_history_of(path) {
+            return Ok(false);
+        }
         let Some(version) = self.prepare_version(path, reason)? else {
             return Ok(false);
         };
@@ -602,11 +617,6 @@ impl History {
         };
         if self.conn.is_none() {
             return not_kept("versions are turned off");
-        }
-        // A restore still keeps its undo: the person is putting back a version
-        // this store already holds, whatever the setting says now.
-        if reason != Reason::BeforeRestore && self.left_to_git(path) {
-            return Ok(None);
         }
         if self.hopeless_devices.contains(&device(&metadata)) {
             return not_kept("this disk cannot share blocks");
@@ -688,16 +698,6 @@ impl History {
             );
         }
         Ok(true)
-    }
-
-    /// Whether git or Jujutsu, not this store, looks after `path`, as far as
-    /// the settings say to leave it there.
-    fn left_to_git(&self, path: &Path) -> bool {
-        if !self.skip_git_repositories && !self.respect_gitignore {
-            return false;
-        }
-        work_tree(path).is_some()
-            && (self.skip_git_repositories || crate::scan::repo_ignored(path, false))
     }
 
     /// Call the newest kept version what it is about to become: the way back.

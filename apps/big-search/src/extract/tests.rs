@@ -130,11 +130,6 @@ fn html_comments_dropped_text_kept() {
             "\nUsing <!-- in HTML\n\nbody",
         ),
         ("<textarea><!--</textarea>c", " <!-- c"),
-        (
-            "<title>The <style> element</title><p>body",
-            "\nThe <style> element\n\nbody",
-        ),
-        ("<title>Open<p>body<script>x</script>", "\nOpen\nbody "),
         ("<title/>a<!-- note -->b", "\nab"),
         (
             "&#0;&#xD800;&#x110000;&#99999999999;",

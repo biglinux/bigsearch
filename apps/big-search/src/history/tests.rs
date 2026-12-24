@@ -12,9 +12,10 @@ pub(super) fn store_with(conn: Connection, dir: &Path) -> History {
         keep_days: 1,
         paused_for_space: false,
         budget_unchecked: false,
-        erase_owed: false,
-        skip_git_repositories: false,
-        respect_gitignore: false,
+        git: GitPolicy {
+            skip_repositories: false,
+            respect_gitignore: false,
+        },
         started_at: 0,
     }
 }

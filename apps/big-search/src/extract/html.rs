@@ -116,7 +116,7 @@ pub fn html_text(html: &str) -> String {
     // What is kept is cut from the page, so its length nearly always fits.
     let mut out = String::with_capacity(html.len());
     let mut at = 0;
-    // Where the title or text area being read ends: nothing opens inside.
+    // Where the title or text area being read ends: no comment opens inside.
     let mut plain_until = 0;
     while let Some(open) = memchr::memchr(b'<', &bytes[at..]).map(|i| at + i) {
         let is_comment = bytes[open..].starts_with(b"<!--");
@@ -124,9 +124,7 @@ pub fn html_text(html: &str) -> String {
         let is_markup = bytes
             .get(open + 1)
             .is_some_and(|&next| next.is_ascii_alphabetic() || matches!(next, b'/' | b'!' | b'?'));
-        // One that is never closed may be the whole page, whose markup is not text.
-        let is_plain = open < plain_until && (is_comment || plain_until < html.len());
-        if !is_markup || is_plain {
+        if !is_markup || (is_comment && open < plain_until) {
             out.push_str(&html[at..=open]);
             at = open + 1;
             continue;

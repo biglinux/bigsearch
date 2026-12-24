@@ -55,7 +55,8 @@ ReadWritePaths=%h/.local/share/big-search %t/biglinux
 # Of the runtime directory it sees its own folder and GVfs's network shares: a
 # datagram socket there (an input injector's, a manager's) takes messages without
 # a connect, which the filter below refuses. A share mounted after the start
-# shows only in a folder that was there to bind.
+# shows only in a folder that was there to bind, and keeps the access it was
+# mounted with, as a disk plugged in after the start does.
 ExecStartPre=-+/usr/bin/mkdir -p -m 0700 %t/gvfs
 TemporaryFileSystem=%t:ro
 BindPaths=%t/biglinux

@@ -1,7 +1,7 @@
 //! What lies outside the index: hidden paths, the built-in and personal ignore
 //! rules every source shares, and the ignore files of each folder.
 
-use crate::extract::{OnLease, open_regular, open_regular_with};
+use crate::extract::{OnLease, open_regular_with};
 use anyhow::{Context, Result};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::ffi::OsStr;
@@ -545,7 +545,8 @@ const MAX_GIT_POINTER_BYTES: u64 = 8 * 1024;
 /// one, and it may name any path.
 fn read_git_pointer(file: &Path) -> Option<String> {
     let mut text = String::new();
-    open_regular(file)?
+    open_regular_with(file, 0, OnLease::Wait)
+        .ok()?
         .take(MAX_GIT_POINTER_BYTES)
         .read_to_string(&mut text)
         .ok()?;
