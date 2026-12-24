@@ -343,7 +343,13 @@ impl History {
         }
         file_ids.sort_unstable();
         file_ids.dedup();
-        self.erase_rows(conn, &file_ids)
+        if file_ids.is_empty() {
+            return Ok(());
+        }
+        let erased = self.erase_rows(conn, &file_ids);
+        // The document's name goes from the disk with it.
+        crate::catalogue::erase_deleted_rows(conn)?;
+        erased
     }
 
     /// Delete these rows with their versions: the objects first, as

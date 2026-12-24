@@ -560,6 +560,26 @@ fn restore_keeps_the_chosen_version() {
     assert_eq!(kept_objects(&store), ["chosen", "ff/undo", "object-1"]);
 }
 
+/// Guards: privacy action: the name of a forgotten document is in no file of
+/// the store.
+#[test]
+fn forget_erases_the_name() {
+    let dir = crate::test_env::scratch_dir("bs-history-forget-name");
+    let file = dir.join("divorce-letter.txt");
+    std::fs::write(&file, "kept").unwrap();
+    let mut store = store_with(open_store(&dir.join("history.sqlite")).unwrap(), &dir);
+    kept_under(store.conn.as_ref().unwrap(), &file, 1, &file);
+    let holds_name = || {
+        ["history.sqlite", "history.sqlite-wal"].iter().any(|name| {
+            let bytes = std::fs::read(dir.join(name)).unwrap_or_default();
+            memchr::memmem::find(&bytes, b"divorce-letter").is_some()
+        })
+    };
+    assert!(holds_name());
+    store.forget(&[&file], Some(&file)).unwrap();
+    assert!(!holds_name());
+}
+
 /// Guards: privacy action: a copy that could not be deleted is reported and
 /// stays listed, by a forget of one document or of everything, and the other
 /// copies still go.
