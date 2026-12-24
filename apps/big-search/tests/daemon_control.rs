@@ -425,8 +425,9 @@ impl PathMatrix {
         if saved["kind"] == "ok" {
             return true;
         }
-        let unavailable = self.reply("versions", &self.file("alias"))["unavailable"].clone();
-        assert_ne!(unavailable, "", "{saved}");
+        let listed = self.reply("versions", &self.file("alias"));
+        let unavailable = listed["unavailable"].as_str().unwrap_or_default();
+        assert!(!unavailable.is_empty(), "{saved} {listed}");
         eprintln!("this disk keeps no versions ({unavailable}); test declared unsupported");
         false
     }

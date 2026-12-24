@@ -55,6 +55,7 @@ fn restart_watches_without_walking() {
 /// The walk after a start from the saved list reads what changed while the
 /// daemon was stopped and moved no folder: a file rewritten in place, and a
 /// `.gitignore` rewritten in place to leave a folder out.
+#[cfg(debug_assertions)] // release builds ignore the shortened delay
 #[test]
 fn saved_start_walks_once_idle() {
     let sandbox = Sandbox::new("bs-saved-check");
