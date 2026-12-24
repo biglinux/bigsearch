@@ -535,7 +535,7 @@ fn ceiling_cut_reported_truncated() {
     let entries: Vec<(&str, &str)> = paths.iter().map(|p| (p.as_str(), p.as_str())).collect();
     let content = content_index_with("ceiling-cut", &entries);
     let names = index_with("ceiling-cut", &[]);
-    let content_page = |q: &str| {
+    let page = |q: &str, mode: &str, under: Option<&str>| {
         run_query(
             QueryIndexes {
                 name: &names,
@@ -543,9 +543,9 @@ fn ceiling_cut_reported_truncated() {
                 catalogue: &no_catalogue(),
             },
             q,
-            "content",
+            mode,
             &Filter {
-                under: Some("/home/u/b".into()),
+                under: under.map(str::to_string),
                 ..Default::default()
             },
             &Page {
@@ -557,8 +557,15 @@ fn ceiling_cut_reported_truncated() {
         )
         .unwrap()
     };
-    assert!(content_page("mango").truncated);
-    assert!(!content_page("kiwi").truncated);
+    for mode in ["content", "both"] {
+        assert!(page("mango", mode, Some("/home/u/b")).truncated, "{mode}");
+        assert!(!page("kiwi", mode, Some("/home/u/b")).truncated, "{mode}");
+    }
+    let unfiltered = page("mango", "both", None);
+    assert_eq!(
+        (unfiltered.total, unfiltered.truncated),
+        (CANDIDATE_CEILING, true)
+    );
 }
 
 /// A file found by name and by content is one hit and counts once.

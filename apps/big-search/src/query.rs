@@ -159,7 +159,9 @@ fn ranked(
 ) -> Result<(Vec<Hit>, usize, bool)> {
     let (paged, fetch) = candidates_to_read(mode, filter, page);
     let (base, counted) = search_by_mode(indexes, q, mode, filter, paged, fetch)?;
-    let truncated = base.len() >= CANDIDATE_CEILING;
+    // "both" counts what it merged, from candidates it stopped at the ceiling.
+    let merged = if mode == "both" { counted } else { None };
+    let truncated = merged.unwrap_or(base.len()) >= CANDIDATE_CEILING;
     let mut kept = keep_path_matches(base, filter);
     keep_type_matches(&mut kept, filter, names, name_fields);
     keep_stat_matches(&mut kept, filter);
@@ -184,7 +186,17 @@ fn search_by_mode(
     };
     let base = match mode {
         "content" => search_content(content_reader()?, q, fetch)?,
-        "both" => search_both(indexes.name, content_reader()?, q, filter, fetch)?,
+        "both" => {
+            let (hits, total) = search_both(
+                indexes.name,
+                content_reader()?,
+                q,
+                filter,
+                CANDIDATE_CEILING,
+                fetch,
+            )?;
+            return Ok((hits, paged.then_some(total)));
+        }
         // Everything the index holds, for a caller that is narrowing by
         // filter rather than by words: "every PDF under my home folder" has
         // no text to search for, and the name search finds nothing without a
@@ -212,23 +224,19 @@ fn search_by_mode(
 ///
 /// Only what the page needs is read when the index can answer every filter
 /// itself: the date and size filters need a `stat` of each candidate, and the
-/// content index knows no folder, extension or type. Otherwise every
-/// candidate up to the ceiling is read. Reading every stored candidate for
-/// one page would be most of a query's cost, and on a cold disk thousands
-/// of scattered reads.
-///
-/// "both" always reads to the ceiling: a file is ranked first when it
-/// matches by name and by content, and a page that reads fewer candidates
-/// may see only one of the two, so its order would change with the offset.
+/// content index, which "both" reads too, knows no folder, extension or type.
+/// Otherwise every candidate up to the ceiling is read. Reading every stored
+/// candidate for one page would be most of a query's cost, and on a cold disk
+/// thousands of scattered reads.
 fn candidates_to_read(mode: &str, filter: &Filter, page: &Page) -> (bool, usize) {
     let stat_filters = filter.mtime.is_some() || filter.size.is_some();
     let path_filters = filter.under.is_some()
         || !filter.ext.is_empty()
         || !filter.mime.is_empty()
         || filter.kind.is_some();
-    let paged = !matches!(mode, "list" | "largest" | "both")
+    let paged = !matches!(mode, "list" | "largest")
         && !stat_filters
-        && !(mode == "content" && path_filters);
+        && !(matches!(mode, "content" | "both") && path_filters);
     let fetch = if paged {
         // Room for names the post-filter turns away and files gone since.
         page.offset

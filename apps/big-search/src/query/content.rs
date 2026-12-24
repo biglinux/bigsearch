@@ -8,26 +8,40 @@ use tantivy::collector::TopDocs;
 use tantivy::query::{BooleanQuery, BoostQuery, Occur, Query, TermQuery};
 use tantivy::schema::{IndexRecordOption, Value};
 use tantivy::tokenizer::TokenStream;
-use tantivy::{IndexReader, Term};
+use tantivy::{DocAddress, IndexReader, Score, Term};
 
 /// Full-text content search over the `body` field (word match, ranked by BM25).
 pub(crate) fn search_content(reader: &IndexReader, q: &str, limit: usize) -> Result<Vec<Hit>> {
     let searcher = reader.searcher();
-    let index = searcher.index();
+    let top = top_documents(&searcher, q, limit)?;
+    content_hits(&searcher, &top)
+}
+
+/// The best `limit` documents for `q` with their scores, none of them read.
+pub(super) fn top_documents(
+    searcher: &tantivy::Searcher,
+    q: &str,
+    limit: usize,
+) -> Result<Vec<(Score, DocAddress)>> {
     if !crate::settings::content_index_enabled() {
         return Ok(Vec::new());
     }
-    let f = content_fields(index)?;
-    let Some(query) = content_query(&searcher, q)? else {
+    let Some(query) = content_query(searcher, q)? else {
         return Ok(Vec::new());
     };
+    Ok(searcher.search(&query, &TopDocs::with_limit(limit).order_by_score())?)
+}
 
-    let top = searcher.search(&query, &TopDocs::with_limit(limit).order_by_score())?;
-
+/// The hits stored at `top`, in its order, one per path.
+pub(super) fn content_hits(
+    searcher: &tantivy::Searcher,
+    top: &[(Score, DocAddress)],
+) -> Result<Vec<Hit>> {
+    let f = content_fields(searcher.index())?;
     let mut hits = Vec::with_capacity(top.len());
     let mut seen_paths = HashSet::with_capacity(top.len());
     let addresses: Vec<_> = top.iter().map(|(_, addr)| *addr).collect();
-    for ((score, _), doc) in top.iter().zip(stored_documents(&searcher, &addresses)) {
+    for ((score, _), doc) in top.iter().zip(stored_documents(searcher, &addresses)) {
         let doc = doc?;
         if let Some(path) = doc.get_first(f.path).and_then(|v| v.as_str()) {
             if !seen_paths.insert(path.to_string()) {

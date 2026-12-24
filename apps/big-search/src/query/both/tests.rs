@@ -1,5 +1,17 @@
 use super::*;
 use crate::query::tests::{content_index_with, content_index_with_profile, index_with};
+use crate::query::{search, search_content};
+
+/// The whole merge of at most `limit` files.
+fn merged(
+    names: &IndexReader,
+    bodies: &IndexReader,
+    q: &str,
+    filter: &Filter,
+    limit: usize,
+) -> Result<Vec<Hit>> {
+    Ok(search_both(names, bodies, q, filter, limit, limit)?.0)
+}
 
 #[test]
 fn both_ranks_name_and_content_highest() {
@@ -15,7 +27,7 @@ fn both_ranks_name_and_content_highest() {
             ("/z/alpha_notes.md", "an alpha note"),
         ],
     );
-    let hits = search_both(&index, &content_index, "alpha", &Filter::default(), 10).unwrap();
+    let hits = merged(&index, &content_index, "alpha", &Filter::default(), 10).unwrap();
     let paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
     // both-match ranks first; name-only above content-only.
     assert_eq!(paths[0], "/z/alpha_notes.md");
@@ -49,7 +61,7 @@ fn both_keeps_relevance_inside_each_band() {
             ("/r/many.md", "alpha alpha alpha alpha alpha alpha"),
         ],
     );
-    let hits = search_both(&index, &content_index, "alpha", &Filter::default(), 10).unwrap();
+    let hits = merged(&index, &content_index, "alpha", &Filter::default(), 10).unwrap();
 
     // The band is on the wire, and it is right for each kind.
     let kind_of = |path: &str| {
@@ -151,7 +163,7 @@ fn filename_leads_between_both_matches() {
             ("/b/omega.md", "omega omega omega omega omega omega"),
         ],
     );
-    let hits = search_both(&index, &content_index, "omega", &Filter::default(), 10).unwrap();
+    let hits = merged(&index, &content_index, "omega", &Filter::default(), 10).unwrap();
     assert_eq!(hits.len(), 2);
     assert!(hits.iter().all(|hit| hit.match_kind == MatchKind::Both));
     // The name scores tie, so the body score decides, in the right
@@ -183,7 +195,7 @@ fn basic_content_keeps_band_relevance() {
         ],
         tantivy::schema::IndexRecordOption::Basic,
     );
-    let hits = search_both(&names, &bodies, "alpha", &Filter::default(), 10).unwrap();
+    let hits = merged(&names, &bodies, "alpha", &Filter::default(), 10).unwrap();
     assert_eq!(hits.len(), 4);
     assert_eq!(hits[0].path, "/a/alpha.md");
     assert_eq!(hits[0].match_kind, MatchKind::Both);
@@ -212,7 +224,7 @@ fn basic_content_ties_follow_path() {
         tantivy::schema::IndexRecordOption::Basic,
     );
     for _ in 0..8 {
-        let hits = search_both(&names, &bodies, "omega", &Filter::default(), 10).unwrap();
+        let hits = merged(&names, &bodies, "omega", &Filter::default(), 10).unwrap();
         assert_eq!(
             hits.iter().map(|h| h.path.as_str()).collect::<Vec<_>>(),
             ["/a/omega.md", "/b/omega.md"]
@@ -232,7 +244,7 @@ fn both_orders_ties_stably() {
     let content_index = content_index_with("tie", &[("/unrelated/x.md", "nothing")]);
 
     let order_of = || -> Vec<String> {
-        search_both(&index, &content_index, "tie", &Filter::default(), 10)
+        merged(&index, &content_index, "tie", &Filter::default(), 10)
             .unwrap()
             .into_iter()
             .map(|hit| hit.path)
@@ -257,12 +269,12 @@ fn both_never_lists_one_file_twice() {
     let content_index =
         content_index_with("once", &[("/n/projeto alpha beta.md", "alpha beta gamma")]);
 
-    let hits = search_both(&index, &content_index, "alpha", &Filter::default(), 10).unwrap();
+    let hits = merged(&index, &content_index, "alpha", &Filter::default(), 10).unwrap();
     assert_eq!(hits.len(), 1, "the same file came back twice: {hits:?}");
     assert_eq!(hits[0].match_kind, MatchKind::Both);
 
     // Two terms, both present in the name and the body.
-    let hits = search_both(&index, &content_index, "alpha beta", &Filter::default(), 10).unwrap();
+    let hits = merged(&index, &content_index, "alpha beta", &Filter::default(), 10).unwrap();
     assert_eq!(hits.len(), 1, "{hits:?}");
     assert_eq!(hits[0].match_kind, MatchKind::Both);
 }
@@ -275,7 +287,7 @@ fn both_folds_accents_on_each_side() {
         content_index_with("acc-both", &[("/n/outro.md", "um relatório de Gonçalves")]);
 
     // Typed without accents, matching a name with them and a body with them.
-    let hits = search_both(&index, &content_index, "relatorio", &Filter::default(), 10).unwrap();
+    let hits = merged(&index, &content_index, "relatorio", &Filter::default(), 10).unwrap();
     let kind_of = |path: &str| {
         hits.iter()
             .find(|hit| hit.path == path)
@@ -298,7 +310,7 @@ fn both_stays_within_its_limit() {
     let content_index = content_index_with("wide", &bodies);
 
     for limit in [1, 5, 12] {
-        let hits = search_both(&index, &content_index, "wide", &Filter::default(), limit).unwrap();
+        let hits = merged(&index, &content_index, "wide", &Filter::default(), limit).unwrap();
         assert!(
             hits.len() <= limit,
             "asked for {limit} and got {}",
@@ -320,7 +332,101 @@ fn both_filters_names_by_folder() {
         under: Some("/keep".into()),
         ..Default::default()
     };
-    let hits = search_both(&index, &content_index, "report", &filter, 5).unwrap();
+    let hits = merged(&index, &content_index, "report", &filter, 5).unwrap();
     let paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
     assert_eq!(paths, ["/keep/report-final-2026.md"]);
+}
+
+/// A page is the start of the whole merge, wherever it ends: inside a band,
+/// at its edge, or among bodies whose equal scores leave the order to the path.
+#[test]
+fn page_starts_the_whole_merge() {
+    let index = index_with("prefix-name", &["/n/pauta b.md", "/n/pauta a.md"]);
+    let bodies: Vec<(&str, &str)> = [
+        "/c/6.md",
+        "/c/2.md",
+        "/n/pauta b.md",
+        "/c/5.md",
+        "/c/1.md",
+        "/c/4.md",
+        "/c/3.md",
+    ]
+    .iter()
+    .map(|path| (*path, "pauta"))
+    .collect();
+    let content_index = content_index_with("prefix", &bodies);
+    let expected = [
+        "/n/pauta b.md",
+        "/n/pauta a.md",
+        "/c/1.md",
+        "/c/2.md",
+        "/c/3.md",
+        "/c/4.md",
+        "/c/5.md",
+        "/c/6.md",
+    ];
+    for read in 0..=10 {
+        let (hits, total) = search_both(
+            &index,
+            &content_index,
+            "pauta",
+            &Filter::default(),
+            100,
+            read,
+        )
+        .unwrap();
+        let paths: Vec<&str> = hits.iter().map(|hit| hit.path.as_str()).collect();
+        assert_eq!(paths, expected[..read.min(8)], "reading {read}");
+        assert_eq!(total, 8, "reading {read}");
+    }
+}
+
+/// The content index keeps a replaced version of a file until a merge: the
+/// file still matches by what it holds, once.
+#[test]
+fn replaced_body_joins_its_name() {
+    let index = index_with("replaced-name", &["/n/ata nova.md", "/n/ata velha.md"]);
+    let dir = crate::test_env::scratch_dir("lsearch-test-replaced-content");
+    let content = crate::index::create_content_fixture(&dir, IndexRecordOption::WithFreqs).unwrap();
+    let f = content_fields(&content).unwrap();
+    let mut writer = content.writer(15_000_000).unwrap();
+    writer.set_merge_policy(Box::new(tantivy::merge_policy::NoMergePolicy));
+    for versions in [
+        [("/n/ata nova.md", "ata"), ("/n/ata velha.md", "ata")],
+        [
+            ("/n/ata nova.md", "ata revista"),
+            ("/n/ata velha.md", "outra"),
+        ],
+    ] {
+        for (path, body) in versions {
+            writer.delete_term(Term::from_field_text(f.path, path));
+            writer
+                .add_document(tantivy::doc!(f.path => path, f.body => body))
+                .unwrap();
+        }
+        // A live file beside them keeps the first segment from being dropped.
+        writer
+            .add_document(tantivy::doc!(f.path => format!("/k/{body}.md", body = versions[1].1), f.body => "nada"))
+            .unwrap();
+        writer.commit().unwrap();
+    }
+    let hits = merged(
+        &index,
+        &content.reader().unwrap(),
+        "ata",
+        &Filter::default(),
+        10,
+    )
+    .unwrap();
+    let found: Vec<_> = hits
+        .iter()
+        .map(|hit| (hit.path.as_str(), hit.match_kind))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("/n/ata nova.md", MatchKind::Both),
+            ("/n/ata velha.md", MatchKind::Name),
+        ]
+    );
 }
