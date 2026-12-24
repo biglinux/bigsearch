@@ -576,13 +576,17 @@ impl History {
                 Ok(false)
             };
         };
-        self.record_version(
+        if let Err(error) = self.record_version(
             file_id,
             &version.path,
             &version.metadata,
             &version.name,
             version.reason,
-        )?;
+        ) {
+            // No row leads to the copy, so no forget would reach it.
+            let _ = std::fs::remove_file(&version.object);
+            return Err(error);
+        }
         self.budget_unchecked = true;
         // The person is about to put one of the older versions back: the next
         // save thins them.

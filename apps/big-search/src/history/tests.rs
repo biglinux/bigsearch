@@ -447,6 +447,24 @@ fn copy_follows_rows_changed_meanwhile() {
     assert_eq!(kept_objects(&store), ["object-3"]);
 }
 
+/// Guards: privacy action: a copy the database refused to record is removed,
+/// since a forget finds copies by their rows.
+#[test]
+fn unrecorded_copy_removed() {
+    let (dir, mut store, real, _) = alias_fixture("bs-history-unrecorded");
+    let conn = store.conn.as_ref().unwrap();
+    kept_under(conn, &real, 1, &real);
+    conn.execute_batch(
+        "CREATE TRIGGER refuse BEFORE INSERT ON versions
+         BEGIN SELECT RAISE(ABORT, 'refused'); END",
+    )
+    .unwrap();
+    let version = copy_in_flight(&mut store, &dir, &real, "ff/unrecorded");
+    let object = version.object.clone();
+    assert!(store.finish_version(version, Ok(())).is_err());
+    assert!(!object.exists());
+}
+
 /// Guards: persisted data: a version recorded when its older ones cannot be
 /// thinned (a row the store cannot read) is reported kept and counted against
 /// the budget.
