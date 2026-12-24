@@ -652,7 +652,7 @@ mod tests {
     /// An unpacked archive can hold both files; a plain open of the FIFO waits
     /// for a writer.
     #[test]
-    fn fifo_commondir_does_not_block() {
+    fn fifo_commondir_passed_over() {
         let base = scratch_dir("lsearch-scan-fifo-commondir");
         std::fs::create_dir_all(base.join("g")).unwrap();
         std::fs::write(base.join(".git"), "gitdir: g\n").unwrap();
@@ -669,7 +669,7 @@ mod tests {
     /// Git matches bytes, so a line in another encoding leaves the others in
     /// force.
     #[test]
-    fn ignore_file_survives_bad_bytes_and_size() {
+    fn ignore_file_bytes_and_size_bounded() {
         let base = scratch_dir("lsearch-scan-ignore-bytes");
         std::fs::create_dir(base.join(".git")).unwrap();
         std::fs::write(base.join(".gitignore"), b"# n\xe3o\n*.key\r\n").unwrap();
@@ -701,7 +701,7 @@ mod tests {
 
     /// gitignore(5): git does not follow a link when it reads a `.gitignore`.
     #[test]
-    fn linked_gitignore_is_not_read() {
+    fn linked_gitignore_left_unread() {
         let base = scratch_dir("lsearch-scan-linked-gitignore");
         std::fs::create_dir_all(base.join(".git")).unwrap();
         std::fs::write(base.join("rules"), "\u{feff}*.txt\n*.md\n").unwrap();

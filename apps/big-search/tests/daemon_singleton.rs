@@ -161,7 +161,7 @@ fn held_indexes_refuse_daemon_and_reindex() {
 /// Guards: persisted data: a daemon of a version that keeps its lock elsewhere,
 /// still running after an upgrade, is known by its socket.
 #[test]
-fn listening_daemon_refuses_with_a_free_lock() {
+fn listening_daemon_excludes_despite_lock() {
     let base = scratch::scratch_dir("bs-older-daemon");
     let (home, data, run) = (base.join("home"), base.join("data"), base.join("run"));
     std::fs::create_dir_all(&home).unwrap();

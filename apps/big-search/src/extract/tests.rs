@@ -114,7 +114,7 @@ fn html_page_indexed_as_text() {
 /// Expected values from the HTML standard: tag open state, comments and the
 /// numeric character reference table.
 #[test]
-fn html_text_keeps_text_and_drops_comments() {
+fn html_comments_dropped_text_kept() {
     for (html, text) in [
         ("if a < b then <b>c</b>", "if a < b then c"),
         ("1<2", "1<2"),
@@ -441,7 +441,7 @@ fn epub_reads_spine_in_order() {
 
 /// A web page exported as a Word file, as web applications do.
 #[test]
-fn html_in_doc_file_reads_as_page() {
+fn html_in_doc_reads_as_page() {
     let dir = temporary_extract_dir("htmldoc");
     let path = dir.join("relatorio.doc");
     std::fs::write(

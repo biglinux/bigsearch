@@ -367,6 +367,22 @@ fn has_exited(pidfd: libc::c_int) -> bool {
     unsafe { libc::poll(&mut fds, 1, 0) > 0 }
 }
 
+/// SIGKILL a child alive an instant ago and its process group.
+fn kill_group(pidfd: libc::c_int, child_pid: libc::pid_t) {
+    // SAFETY: plain integers. The child's pid, also its group's, is handed out
+    // again only after every other pid; the pidfd names exactly that process.
+    unsafe {
+        libc::kill(-child_pid, libc::SIGKILL);
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd,
+            libc::SIGKILL,
+            0usize,
+            0u32,
+        );
+    }
+}
+
 /// The watchdog thread body: SIGKILL the child's process group when a `timeout`
 /// passes in which it neither ran nor waited for a CPU for a hundredth of that
 /// and read nothing, then close the pidfd it owns. Starting reads the program, so
@@ -402,19 +418,7 @@ fn watch_deadline(pidfd: libc::c_int, child_pid: libc::pid_t, timeout: Duration)
                 break;
             }
             log::warn!("stopped a document extractor hung for {timeout:?}");
-            // SAFETY: plain integers. The child was alive an instant ago, and
-            // its pid, also its group's, is handed out again only after every
-            // other pid; the pidfd names exactly that process.
-            unsafe {
-                libc::kill(-child_pid, libc::SIGKILL);
-                libc::syscall(
-                    libc::SYS_pidfd_send_signal,
-                    pidfd,
-                    libc::SIGKILL,
-                    0usize,
-                    0u32,
-                );
-            }
+            kill_group(pidfd, child_pid);
             break;
         }
         if rc > 0 {
@@ -425,17 +429,7 @@ fn watch_deadline(pidfd: libc::c_int, child_pid: libc::pid_t, timeout: Duration)
             log::warn!("PDF deadline watchdog poll failed: {error}");
             // Fail closed: if the deadline mechanism itself becomes
             // unusable, terminate the exact child and its helpers.
-            // SAFETY: as in the timeout branch above.
-            unsafe {
-                libc::kill(-child_pid, libc::SIGKILL);
-                libc::syscall(
-                    libc::SYS_pidfd_send_signal,
-                    pidfd,
-                    libc::SIGKILL,
-                    0usize,
-                    0u32,
-                );
-            }
+            kill_group(pidfd, child_pid);
             break;
         }
     }

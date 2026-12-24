@@ -464,7 +464,7 @@ fn stale_document_keeps_its_way_back() {
         )
         .unwrap();
     }
-    // The newest costs nothing; of the other two, "bb/b" was replaced last.
+    // The newest costs nothing; of the other two, "bb/b" has the later successor.
     let first_out = store.oldest_versions_totaling(1).unwrap();
     assert_eq!(first_out[0].1, "aa/a");
     let file_id = row_ids(store.conn.as_ref().unwrap())[0];

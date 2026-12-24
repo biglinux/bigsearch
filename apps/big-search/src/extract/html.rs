@@ -45,6 +45,28 @@ fn is_inline_element(name: &[u8]) -> bool {
     )
 }
 
+/// Whether `tag` names an element that ends the word before it.
+fn separates_words(tag: &[u8]) -> bool {
+    let name_start = tag
+        .iter()
+        .position(|&b| b != b'<' && b != b'/')
+        .unwrap_or(tag.len());
+    let name = &tag[name_start..];
+    let name = &name[..name
+        .iter()
+        .position(|b| !b.is_ascii_alphanumeric())
+        .unwrap_or(name.len())];
+    // No inline element's name is longer than the buffer.
+    let mut lowered = [0u8; 8];
+    let inline = name.len() <= lowered.len() && {
+        let lowered = &mut lowered[..name.len()];
+        lowered.copy_from_slice(name);
+        lowered.make_ascii_lowercase();
+        is_inline_element(lowered)
+    };
+    !name.is_empty() && !inline
+}
+
 /// Openings, lowercase, of the elements that end a line: a prefix, so `<h`
 /// also takes `<head>` and `<hr>`.
 const BLOCK_TAG_OPENINGS: &[&[u8]] = &[
@@ -138,27 +160,10 @@ pub fn html_text(html: &str) -> String {
         let block = BLOCK_TAG_OPENINGS
             .iter()
             .any(|opening| head.starts_with(opening));
-        let name_start = tag
-            .iter()
-            .position(|&b| b != b'<' && b != b'/')
-            .unwrap_or(tag.len());
-        let name = &tag[name_start..];
-        let name = &name[..name
-            .iter()
-            .position(|b| !b.is_ascii_alphanumeric())
-            .unwrap_or(name.len())];
-        // No inline element's name is longer than the buffer.
-        let mut lowered = [0u8; 8];
-        let inline = name.len() <= lowered.len() && {
-            let lowered = &mut lowered[..name.len()];
-            lowered.copy_from_slice(name);
-            lowered.make_ascii_lowercase();
-            is_inline_element(lowered)
-        };
         push_described_text(&html[open..tag_end], &mut out);
         if block {
             out.push('\n');
-        } else if skip_to.is_none() && !name.is_empty() && !inline {
+        } else if skip_to.is_none() && separates_words(tag) {
             // A table cell, a list or any other box ends the word before it.
             out.push(' ');
         }

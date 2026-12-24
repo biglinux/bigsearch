@@ -202,8 +202,8 @@ fn cli_exposes_origin_commands() {
     );
 }
 
-/// A move keeps where the file came from, whatever was recorded at the name it
-/// takes and however it was renamed before.
+/// A move keeps where the file came from, whatever is recorded at the name it
+/// takes, also after a rename nobody registered.
 #[test]
 fn registered_move_keeps_download_origin() {
     let base = scratch::scratch_dir("bs-origin-move");
