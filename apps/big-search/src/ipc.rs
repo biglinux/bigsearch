@@ -376,7 +376,7 @@ fn dispatch(
             send_control_command(control, WatchControlCommand::Resume)
         }
         RequestBody::Rescan | RequestBody::Rebuild if control.paused.load(Ordering::Relaxed) => {
-            err("indexing is paused; `big-search resume` resumes it and rescans")
+            err("indexing is paused; run `big-search resume` first")
         }
         RequestBody::Rescan => send_control_command(control, WatchControlCommand::Rescan),
         RequestBody::Rebuild => send_control_command(control, WatchControlCommand::Rebuild),

@@ -316,7 +316,8 @@ pub enum RequestBody {
     /// Reconcile the sources with the catalogue without resuming: refused
     /// while indexing is paused.
     Rescan,
-    /// Read every catalogued folder from the start.
+    /// Read every catalogued folder from the start: refused while indexing is
+    /// paused.
     Rebuild,
     /// Index one path again.
     Reindex(ReindexRequest),

@@ -91,7 +91,8 @@ pub struct Defaults {
     pub office_max_mb: u64,
     /// Largest PDF read, in MiB. 0 reads any size.
     pub pdf_max_mb: u64,
-    /// Longest one PDF may take to read, in seconds, before it is skipped.
+    /// Seconds of work (CPU time at full clock) one PDF may take to read; the text
+    /// read by then is kept.
     pub pdf_timeout_secs: u64,
     /// How long a changed file is left alone before its text is read again, so
     /// a document being edited is not re-read on every save.
@@ -280,7 +281,8 @@ pub struct SourceEntry {
     pub content: Option<bool>,
     /// Overrides [`Defaults::metadata`] for this folder.
     pub metadata: Option<bool>,
-    /// Overrides [`Defaults::follow_symlinks`] for this folder.
+    /// Overrides [`Defaults::follow_symlinks`] for this folder; on removable media
+    /// and network folders, only this one follows links.
     pub follow_symlinks: Option<bool>,
     /// Overrides [`Defaults::symlink_policy`] for this folder.
     pub symlink_policy: Option<SymlinkPolicy>,
