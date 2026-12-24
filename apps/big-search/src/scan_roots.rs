@@ -95,7 +95,8 @@ fn resolve_roots_with_mount_classifier(
             // walk still uses follow_links(false), so only these top-level
             // user-visible links are evaluated.
             if let Ok(target) = std::fs::canonicalize(&path)
-                && !(policy == SymlinkPolicy::PersonalLocal && leads_to_hidden(&target, root))
+                && !(policy == SymlinkPolicy::PersonalLocal
+                    && (is_hidden_path(&path) || leads_to_hidden(&target, root)))
             {
                 targets.extend(accepted_symlink_targets(&target, policy, &mount_kind_for));
             }
@@ -212,8 +213,8 @@ fn is_windows_system_user_dir(path: &Path) -> bool {
 fn is_rejected_system_target(path: &Path) -> bool {
     let components = lowercase_components(path);
     if components
-        .windows(2)
-        .any(|pair| pair == ["users", "appdata"])
+        .windows(3)
+        .any(|parts| parts[0] == "users" && parts[2] == "appdata")
     {
         return true;
     }
@@ -354,7 +355,12 @@ mod tests {
         let base = crate::test_env::scratch_dir("lsearch-hiddenlink");
         let disk = base.join("disk");
         std::fs::create_dir_all(&disk).unwrap();
-        for (link, target) in [("a", "home/.ssh"), ("b", "home/.cfg/x"), ("c", "home/docs")] {
+        for (link, target) in [
+            ("a", "home/.ssh"),
+            ("b", "home/.cfg/x"),
+            (".cache", "home/cache"),
+            ("c", "home/docs"),
+        ] {
             std::fs::create_dir_all(base.join(target)).unwrap();
             std::os::unix::fs::symlink(base.join(target), disk.join(link)).unwrap();
         }
@@ -383,6 +389,7 @@ mod tests {
         std::fs::create_dir_all(windows.join("Users/Bruno/AppData")).unwrap();
         std::fs::create_dir_all(windows.join("Users/Public/Documents")).unwrap();
         symlink(&windows, home.join("windows")).unwrap();
+        symlink(windows.join("Users/Bruno/AppData"), home.join("programs")).unwrap();
 
         let roots = resolve_roots_with_mount_classifier(
             std::slice::from_ref(&home),
