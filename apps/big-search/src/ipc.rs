@@ -618,8 +618,11 @@ fn flat_directory_file_bytes(dir: &Path) -> u64 {
         let Ok(entry) = entry else {
             return 0;
         };
-        let Ok(metadata) = entry.metadata() else {
-            return 0;
+        // The index deletes merged segments while it is listed.
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return 0,
         };
         if metadata.is_file() {
             total = total.saturating_add(metadata.len());
