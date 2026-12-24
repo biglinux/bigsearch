@@ -837,6 +837,7 @@ impl WatchLoop<'_> {
                     &self.f,
                     &mut self.state,
                     roots,
+                    scan::Unrecorded::MayExist,
                     &mut |dir| {
                         watches.watch(dir);
                     },
@@ -979,9 +980,16 @@ fn rebuild(
     close_index_writer(content.writer).context("close content writer after rebuild clear")?;
     state.clear_except(&offline);
     let walked = watches.relist(roots.iter().map(PathBuf::as_path), |watches| {
-        scan::reconcile_inline(writer, f, state, roots, &mut |dir| {
-            watches.watch(dir);
-        })
+        scan::reconcile_inline(
+            writer,
+            f,
+            state,
+            roots,
+            scan::Unrecorded::Absent,
+            &mut |dir| {
+                watches.watch(dir);
+            },
+        )
     })?;
     watches.missed |= walked.unread;
     // The clear above must reach disk even when the walk found nothing.

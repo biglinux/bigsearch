@@ -728,7 +728,8 @@ fn writer_memory_budget_mb(env_name: &str, default_mb: usize) -> usize {
 }
 
 /// Deletes every document of either index but those of the folders `kept` and
-/// below.
+/// below, including those `writer` has not committed, which its own
+/// `delete_all_documents` leaves.
 ///
 /// # Errors
 ///
@@ -740,10 +741,6 @@ pub(crate) fn delete_all_except(
 ) -> Result<()> {
     use std::ops::Bound;
     use tantivy::query::{AllQuery, BooleanQuery, Occur, Query, RangeQuery, TermQuery};
-    if kept.is_empty() {
-        writer.delete_all_documents()?;
-        return Ok(());
-    }
     let term = |text: &str| tantivy::Term::from_field_text(path, text);
     let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![(Occur::Must, Box::new(AllQuery))];
     for folder in kept {

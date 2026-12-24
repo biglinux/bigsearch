@@ -650,6 +650,10 @@ Peak memory does not grow with the catalogue:
   rows at a time (`State::scan_changes_after`). The merge yields each new,
   changed and gone path, so deletion never holds the whole stale set, and
   pending state changes are flushed every 2048 rows.
+- The index writer keeps over 1 KB for each delete until its commit. A walk of
+  an empty or just cleared index therefore sends none
+  (`scan::Unrecorded::Absent`): on a first start they would cost more memory
+  than everything else together.
 - The roots of offline removable and network sources are marked seen before
   that comparison, so an unplugged device keeps its catalogue.
 - The content backfill picks each batch from one of two sources, bounded by

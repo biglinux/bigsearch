@@ -129,6 +129,15 @@ pub fn path_term(field: tantivy::schema::Field, path: &Path) -> Term {
     Term::from_field_text(field, &path.to_string_lossy())
 }
 
+/// Whether the index may hold a document for a path the catalogue does not, as
+/// a stop between their two commits leaves it. The writer keeps over 1 KB for
+/// each delete until its commit, so a walk of a cleared index sends none.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unrecorded {
+    MayExist,
+    Absent,
+}
+
 /// What a cache-aware reconcile actually touched. A metadata-only change (same
 /// path, new mtime/size, same day) updates the state cache and schedules
 /// content work without rewriting the name index at all: `index_changed`
@@ -257,8 +266,13 @@ pub fn visible_dirs(root: &Path) -> Vec<PathBuf> {
 /// committed.
 pub fn sync(writer: &mut IndexWriter, roots: &[PathBuf], state: &mut State) -> Result<SyncOutcome> {
     let f = crate::index::fields(writer.index())?;
+    let unrecorded = if writer.index().searchable_segment_metas()?.is_empty() {
+        Unrecorded::Absent
+    } else {
+        Unrecorded::MayExist
+    };
     let mut visible_dirs = Vec::new();
-    let outcome = reconcile_roots(writer, &f, state, roots, None, &mut |dir| {
+    let outcome = reconcile_roots(writer, &f, state, roots, None, unrecorded, &mut |dir| {
         visible_dirs.push(dir.to_path_buf())
     })?;
     state.persist()?;
@@ -278,9 +292,10 @@ pub(crate) fn reconcile_inline(
     f: &Fields,
     state: &mut State,
     roots: &[PathBuf],
+    unrecorded: Unrecorded,
     on_dir: &mut dyn FnMut(&Path),
 ) -> Result<ReconcileOutcome> {
-    reconcile_roots(writer, f, state, roots, None, on_dir)
+    reconcile_roots(writer, f, state, roots, None, unrecorded, on_dir)
 }
 
 /// The full pass limited to `folder`, a catalogued folder in scope: what left
@@ -301,7 +316,8 @@ pub(crate) fn reconcile_folder(
             .map(|source| source.path.clone())
             .filter(|source| source != folder && source.starts_with(folder)),
     );
-    reconcile_roots(writer, f, state, &roots, Some(folder), on_dir)
+    let unrecorded = Unrecorded::MayExist;
+    reconcile_roots(writer, f, state, &roots, Some(folder), unrecorded, on_dir)
 }
 
 /// One pass over `roots`: walk the disk recording each entry's `(mtime, size)`,
@@ -319,6 +335,7 @@ fn reconcile_roots(
     state: &mut State,
     roots: &[PathBuf],
     within: Option<&Path>,
+    unrecorded: Unrecorded,
     on_dir: &mut dyn FnMut(&Path),
 ) -> Result<ReconcileOutcome> {
     let mut outcome = ReconcileOutcome::default();
@@ -349,7 +366,7 @@ fn reconcile_roots(
                 if within.is_some_and(|folder| !path.starts_with(folder)) {
                     break 'pages;
                 }
-                apply_scan_change(writer, f, state, change, &mut outcome)?;
+                apply_scan_change(writer, f, state, change, unrecorded, &mut outcome)?;
                 persist_state_if_needed(state)?;
             }
         }
@@ -436,6 +453,7 @@ fn apply_scan_change(
     f: &Fields,
     state: &mut State,
     change: ScanChange,
+    unrecorded: Unrecorded,
     outcome: &mut ReconcileOutcome,
 ) -> Result<()> {
     match change {
@@ -450,7 +468,10 @@ fn apply_scan_change(
                 // its name. Otherwise only content work is scheduled.
                 // The walk kept no metadata; only changed paths get here.
                 let md = std::fs::symlink_metadata(&path).ok();
-                upsert_path(writer, f, &path, md.as_ref())?;
+                if recorded.is_some() || unrecorded == Unrecorded::MayExist {
+                    delete_path(writer, f, &path);
+                }
+                add_name_only(writer, f, &path, md.as_ref())?;
                 outcome.index_changed = true;
             }
             state.set(&path, mtime, size);
@@ -568,6 +589,43 @@ mod tests {
         assert!(!outcome.any());
         drop(writer); // what a stop before the caller's own commit leaves
         assert_eq!(name_hits(&index, "elsewhere"), 1);
+    }
+
+    /// Guards: recovery: a stop between the index commit and the catalogue's
+    /// leaves documents without rows, which the next walk writes again.
+    #[test]
+    fn walk_replaces_unrecorded_documents() {
+        let base = scratch_dir("lsearch-scan-unrecorded");
+        let tree = base.join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(tree.join("report.md"), b"x").unwrap();
+        let index = open_or_create(&base.join("idx")).unwrap();
+        for database in ["first.sqlite", "second.sqlite"] {
+            let mut writer = index.writer(15_000_000).unwrap();
+            let mut state =
+                State::empty(&base.join(database), crate::catalogue::NAME_NAMESPACE).unwrap();
+            sync(&mut writer, std::slice::from_ref(&tree), &mut state).unwrap();
+            let names = crate::index::document_count(&index.reader().unwrap());
+            assert_eq!(names, 1, "{database}");
+        }
+    }
+
+    /// Guards: persisted data: a rebuild clears what its writer had pending.
+    #[test]
+    fn clear_covers_uncommitted_documents() {
+        let base = scratch_dir("lsearch-scan-clear");
+        let index = open_or_create(&base.join("idx")).unwrap();
+        let f = fields(&index).unwrap();
+        let mut writer = index.writer(15_000_000).unwrap();
+        upsert_path(&writer, &f, Path::new("/committed.md"), None).unwrap();
+        writer.commit().unwrap();
+        upsert_path(&writer, &f, Path::new("/pending.md"), None).unwrap();
+        crate::index::delete_all_except(&writer, f.path, &[]).unwrap();
+        upsert_path(&writer, &f, Path::new("/after.md"), None).unwrap();
+        writer.commit().unwrap();
+        assert_eq!(name_hits(&index, "committed"), 0);
+        assert_eq!(name_hits(&index, "pending"), 0);
+        assert_eq!(name_hits(&index, "after"), 1);
     }
 
     #[test]
