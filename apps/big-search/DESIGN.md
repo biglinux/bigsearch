@@ -232,8 +232,20 @@ the rest had one letter after the article.
 
 A query reads only the candidates its page needs when the index answers every
 filter, and counts its total from the postings up to a ceiling
-(`query::count_capped`). Warm, a name query takes 3 to 5 ms and a combined one
-5 to 18 ms, against 17 to 24 and 19 to 25 ms when every candidate is read.
+(`query::count_capped`). Warm, a name query takes 3 to 5 ms, against 17 to 24 ms
+when every candidate is read.
+
+A combined query ranks first the files both indexes found, so it reads the
+stored name of every candidate up to the ceiling. It looks each one up in the
+content index instead of reading that index's documents (`query::search_both`):
+with 5000 candidates on each side, 101 ms on the notebook against 151 ms.
+
+On a cold 5400 rpm disk each read costs about 10 ms, and a page of 50 results
+costs about 150 to 200 of them, many to `stat` its files. A result's type
+comes from its name, since looking it up in the index took three reads per
+result. Reading in parallel threads was slower for content and combined
+queries (BFQ waits on each thread's queue in turn), and asking the kernel for
+whole index files ahead of the query gained nothing.
 
 ### Folding and scripts
 
