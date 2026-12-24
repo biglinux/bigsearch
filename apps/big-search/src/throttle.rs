@@ -565,6 +565,23 @@ pub(crate) fn own_cgroup_dir() -> Option<std::path::PathBuf> {
         .then(|| std::path::Path::new(CGROUP_ROOT).join(relative))
 }
 
+/// Ask the kernel to drop the clean pages it holds of `path`. A pass that reads
+/// a whole database leaves it resident, and reclaim under the service's memory
+/// limit then scans millions of those pages a second without freeing one,
+/// which this call frees at once. A file that cannot be opened, or advice the
+/// kernel refuses, leaves the cache as it was.
+pub(crate) fn release_page_cache(path: &std::path::Path) {
+    use std::os::fd::AsRawFd;
+    let Ok(file) = std::fs::File::open(path) else {
+        return;
+    };
+    // SAFETY: `file` is open for the whole call; offset and length 0 cover the
+    // file, and the advice only drops clean pages: no data changes.
+    unsafe {
+        libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+    }
+}
+
 /// Whether the machine has a mains supply and none of them is plugged in.
 /// A desktop with no mains entry at all is never "on battery".
 pub(crate) fn on_battery() -> bool {

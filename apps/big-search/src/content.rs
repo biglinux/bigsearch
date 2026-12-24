@@ -5,6 +5,8 @@ use crate::content_dedupe::{ContentClaim, ContentSignatures};
 use crate::index::{ContentFields, content_fields};
 use crate::{catalogue, extract, throttle};
 use anyhow::{Context, Result};
+use std::collections::BTreeSet;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -18,7 +20,7 @@ pub struct PendingContentBatch {
     /// Files skipped this pass because they changed less than the cooldown ago
     /// (actively being edited). They are retried after `retry_in`, or at once
     /// when a content search warms the backfill.
-    pub deferred: usize,
+    pub deferred: Vec<PathBuf>,
     /// Time until the earliest deferred file leaves its cooldown.
     pub retry_in: Option<Duration>,
     /// Catalogue entries `(path, mtime, size)` the extraction policy never
@@ -33,7 +35,7 @@ impl PendingContentBatch {
         Self {
             files: Vec::new(),
             has_more: false,
-            deferred: 0,
+            deferred: Vec::new(),
             retry_in: None,
             non_candidates: Vec::new(),
         }
@@ -326,7 +328,7 @@ pub(crate) struct BatchRead {
     pub(crate) indexed: u64,
     /// Files another process held busy: they get no content row, so they stay
     /// pending until a later pass reads them.
-    pub(crate) busy: usize,
+    pub(crate) busy: Vec<PathBuf>,
 }
 
 pub(crate) fn index_content_limited_with_writer(
@@ -337,7 +339,7 @@ pub(crate) fn index_content_limited_with_writer(
 ) -> Result<BatchRead> {
     let nothing_read = BatchRead {
         indexed: 0,
-        busy: 0,
+        busy: Vec::new(),
     };
     if !crate::settings::content_index_enabled() {
         return Ok(nothing_read);
@@ -374,11 +376,11 @@ pub(crate) fn index_content_limited_with_writer(
     drop(tx); // close channel once all workers finish
 
     let indexed = write_content_results(writer, f, rx, &mut content_state)?;
-    let mut busy = 0;
+    let mut busy = Vec::new();
     for w in workers {
         // A worker that panicked outside the extractors' catch_unwind takes
-        // its count with it, as it already took the file it was reading.
-        busy += w.join().unwrap_or(0);
+        // its list with it, as it already took the file it was reading.
+        busy.extend(w.join().unwrap_or_default());
     }
     if let Some(signatures) = signatures {
         let mut signatures = signatures.lock().expect("signature lock");
@@ -395,14 +397,14 @@ pub(crate) fn index_content_limited_with_writer(
 
 /// One extraction worker: drains the shared queue at background priority and
 /// sends one result per file it could stat and another process does not hold
-/// busy; returns how many it found busy.
+/// busy; returns the files it found busy.
 fn run_extraction_worker(
     queue: &Mutex<std::vec::IntoIter<PathBuf>>,
     signatures: Option<&Mutex<ContentSignatures>>,
     tx: &mpsc::SyncSender<ContentResult>,
-) -> usize {
+) -> Vec<PathBuf> {
     throttle::lower_priority();
-    let mut busy = 0;
+    let mut busy = Vec::new();
     loop {
         let next = {
             let mut q = queue.lock().expect("queue lock");
@@ -434,7 +436,7 @@ fn run_extraction_worker(
             }
             // No result: the file stays pending and a later pass reads it.
             Err(extract::Unopened::Busy) => {
-                busy += 1;
+                busy.push(path);
                 continue;
             }
             Err(extract::Unopened::NotAFile) => None,
@@ -570,6 +572,80 @@ pub(crate) fn pending_catalog_batch_after(
     )
 }
 
+/// [`pending_catalog_batch_after`] over `paths` alone: the listed files whose
+/// catalogue row differs from the content row, so the cost follows the list and
+/// not the catalogue. `cursor` is the last listed path already handled.
+pub(crate) fn pending_listed_batch(
+    paths: &BTreeSet<String>,
+    cursor: CatalogCursor,
+    limit: usize,
+    min_change_age: Duration,
+) -> Result<(PendingContentBatch, CatalogCursor)> {
+    if !crate::settings::content_index_enabled() || limit == 0 {
+        return Ok((PendingContentBatch::empty(), None));
+    }
+    let db_path = crate::config::state_db_path();
+    // Opened, not loaded: an empty stand-in for a database that will not open
+    // would skip every listed file and end the pass as complete.
+    let catalog_state = catalogue::State::open(&db_path, crate::catalogue::NAME_NAMESPACE)?;
+    let content_state = catalogue::State::open(&db_path, crate::catalogue::CONTENT_NAMESPACE)?;
+    let mut selection =
+        CatalogSelection::new(limit, daemon_batch_byte_limit(), cursor, min_change_age);
+    let start = selection
+        .after
+        .clone()
+        .map_or(Bound::Unbounded, Bound::Excluded);
+    for path_key in paths.range::<String, _>((start, Bound::Unbounded)) {
+        let path = Path::new(path_key);
+        let Some((mtime, size)) = catalog_state.recorded(path) else {
+            continue;
+        };
+        if content_state.unchanged(path, mtime, size) {
+            continue;
+        }
+        if !selection.take(path.to_path_buf(), mtime, size) {
+            return Ok(selection.finish());
+        }
+    }
+    selection.after = None;
+    Ok(selection.finish())
+}
+
+/// Drop the content documents and rows of listed paths the name catalogue no
+/// longer has. A path that came back stays: the catalogue decides.
+///
+/// # Errors
+///
+/// Returns an error when the content index or its state cannot be written.
+pub(crate) fn prune_gone_paths(
+    writer: &mut IndexWriter,
+    fields: &ContentFields,
+    paths: &BTreeSet<String>,
+) -> Result<usize> {
+    let db_path = crate::config::state_db_path();
+    // Opened, not loaded: an empty stand-in would hold none of the paths and
+    // drop the documents of files that are still there.
+    let catalog_state = catalogue::State::open(&db_path, crate::catalogue::NAME_NAMESPACE)?;
+    let mut content_state = catalogue::State::open(&db_path, crate::catalogue::CONTENT_NAMESPACE)?;
+    let mut removed = 0;
+    for path_key in paths {
+        let path = Path::new(path_key);
+        if catalog_state.contains(path) {
+            continue;
+        }
+        writer.delete_term(crate::scan::path_term(fields.path, path));
+        content_state.remove(path);
+        removed += 1;
+    }
+    if removed > 0 {
+        // Documents first: a row persisted before its document's deletion
+        // commits would leave the document with nothing to find it by.
+        writer.commit().context("commit gone content prune")?;
+        content_state.persist()?;
+    }
+    Ok(removed)
+}
+
 fn catalog_content_batch_limit() -> usize {
     crate::settings::test_seam("BIG_SEARCH_CATALOG_CONTENT_BATCH")
         .and_then(|value| value.parse::<usize>().ok())
@@ -669,23 +745,7 @@ fn pending_catalog_batch_with_byte_limit(
         return Ok((PendingContentBatch::empty(), cursor));
     }
 
-    let now_epoch_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs() as i64)
-        .unwrap_or(0);
-    let mut selection = CatalogSelection {
-        limit,
-        byte_limit,
-        now_epoch_secs,
-        cooldown_secs: min_change_age.as_secs() as i64,
-        after: cursor,
-        files: Vec::new(),
-        estimated_bytes: 0,
-        has_more: false,
-        deferred: 0,
-        soonest_retry_secs: None,
-        non_candidates: Vec::new(),
-    };
+    let mut selection = CatalogSelection::new(limit, byte_limit, cursor, min_change_age);
     'pass: loop {
         let pending = catalog_state.entries_stale_against(
             catalogue::CONTENT_NAMESPACE,
@@ -716,12 +776,32 @@ struct CatalogSelection {
     files: Vec<PathBuf>,
     estimated_bytes: u64,
     has_more: bool,
-    deferred: usize,
+    deferred: Vec<PathBuf>,
     soonest_retry_secs: Option<i64>,
     non_candidates: Vec<(PathBuf, i64, u64)>,
 }
 
 impl CatalogSelection {
+    fn new(limit: usize, byte_limit: u64, after: CatalogCursor, min_change_age: Duration) -> Self {
+        let now_epoch_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs() as i64)
+            .unwrap_or(0);
+        Self {
+            limit,
+            byte_limit,
+            now_epoch_secs,
+            cooldown_secs: min_change_age.as_secs() as i64,
+            after,
+            files: Vec::new(),
+            estimated_bytes: 0,
+            has_more: false,
+            deferred: Vec::new(),
+            soonest_retry_secs: None,
+            non_candidates: Vec::new(),
+        }
+    }
+
     /// Handle one stale entry. Returns `false` when the batch is full; the
     /// cursor then stays where the next batch must continue.
     fn take(&mut self, path: PathBuf, mtime: i64, size: u64) -> bool {
@@ -766,7 +846,7 @@ impl CatalogSelection {
                 self.soonest_retry_secs
                     .map_or(remaining, |soonest| soonest.min(remaining)),
             );
-            self.deferred += 1;
+            self.deferred.push(path);
             self.after = Some(path_key);
             return true;
         }
@@ -849,7 +929,7 @@ fn pending_batch_with_byte_limit(
     PendingContentBatch {
         files: pending,
         has_more,
-        deferred: 0,
+        deferred: Vec::new(),
         retry_in: None,
         non_candidates: Vec::new(),
     }

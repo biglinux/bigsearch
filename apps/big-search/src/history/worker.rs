@@ -16,7 +16,7 @@ use super::disk::{
     clone_file, disk_capacity, low_disk_threshold, recovered_disk_target, shortfall,
 };
 use super::store::{Kept, all_rows, kept_at, now_secs, park};
-use super::{Reason, SharedHistory, Support, Unavailable};
+use super::{Reason, SharedHistory};
 
 /// How long a file is kept in the catalogue after its path disappears.
 const MISSING_GRACE_SECONDS: i64 = 7 * 24 * 60 * 60;
@@ -357,7 +357,7 @@ pub fn run_worker(
     offer_again: impl Fn(),
 ) {
     crate::throttle::lower_priority();
-    run_step(|| report_and_tidy(history));
+    run_step(|| tidy_store(history));
     let mut pending = Pending::new();
     let mut next_housekeeping = std::time::Instant::now() + HOUSEKEEPING;
     let mut next_missing_sweep = std::time::Instant::now() + MISSING_SWEEP;
@@ -406,14 +406,8 @@ fn run_step(step: impl FnOnce()) {
     }
 }
 
-/// Say once why versions are not kept here, and remove what a crash left.
-fn report_and_tidy(history: &SharedHistory) {
-    let support = history.lock().support();
-    if let Support::Unavailable(reason) = support
-        && reason != Unavailable::Disabled
-    {
-        log::info!("earlier versions are not kept here: {}", reason.as_str());
-    }
+/// Remove what a crash left in the store.
+fn tidy_store(history: &SharedHistory) {
     let swept = history.lock().sweep_orphans();
     if let Err(error) = swept {
         log::warn!("could not tidy the versions store: {error:#}");
@@ -458,10 +452,11 @@ fn queue_event(history: &SharedHistory, pending: &mut Pending, event: HistoryEve
             note_change(history, &to);
             pending.note(to, QUIET_PERIOD);
         }
-        // The pass that covers what no event could: the queue overflowed, or
-        // somebody saved while the service was not running and a walk or the
-        // start's catch-up recorded it. A document whose newest version
-        // matches its catalogue entry is skipped without touching the disk.
+        // The pass that covers what no event could: the queue overflowed, a
+        // pause dropped the saves, or somebody saved while the service was not
+        // running and a walking start or a rescan found it. A document whose
+        // newest version matches its catalogue entry is skipped without
+        // touching the disk.
         HistoryEvent::Catalogued(entries) => {
             let unkept = history.lock().unkept(entries);
             for path in unkept {

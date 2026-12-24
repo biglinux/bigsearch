@@ -128,7 +128,11 @@ fn catalog_batch_defers_recent_edits() {
     let (batch, _) =
         pending_catalog_batch_with_byte_limit(&catalog, None, 10, u64::MAX, cooldown).unwrap();
     assert_eq!(batch.files, vec![quiet.clone()]);
-    assert_eq!(batch.deferred, 1, "file inside cooldown must be deferred");
+    assert_eq!(
+        batch.deferred.len(),
+        1,
+        "file inside cooldown must be deferred"
+    );
     let retry = batch.retry_in.expect("deferred file sets a retry");
     assert!(retry <= cooldown && retry >= Duration::from_secs(1));
 
@@ -137,7 +141,7 @@ fn catalog_batch_defers_recent_edits() {
         pending_catalog_batch_with_byte_limit(&catalog, None, 10, u64::MAX, Duration::ZERO)
             .unwrap();
     assert_eq!(warm.files.len(), 2);
-    assert_eq!(warm.deferred, 0);
+    assert!(warm.deferred.is_empty());
 }
 
 /// A deleted file must stop answering content searches.
@@ -290,7 +294,10 @@ fn skipped_entries_become_tombstones() {
         pending_catalog_batch_with_byte_limit(&catalog, None, 10, u64::MAX, Duration::ZERO)
             .unwrap();
     assert_eq!(batch.files, vec![note.clone()]);
-    assert_eq!(batch.deferred, 0, "a directory must never be deferred");
+    assert!(
+        batch.deferred.is_empty(),
+        "a directory must never be deferred"
+    );
     assert_eq!(
         batch.non_candidates,
         vec![

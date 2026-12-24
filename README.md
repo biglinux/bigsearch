@@ -16,8 +16,8 @@ Pre-release: the socket protocol, the configuration file and the on-disk format 
   searchable without a dictionary.
 - **Live index:** inotify on every visible folder, so a saved file is
   searchable within seconds. A restart finds files created, renamed or deleted
-  while the service was down without reading every file, then, a minute
-  later, walks the folders once in the background for files edited in place.
+  while the service was down without reading every file; `big-search rescan`
+  also rereads files edited in place.
 - **Earlier versions:** on filesystems with reflinks (Btrfs, XFS) a copy of a
   document is kept before each save, within a disk budget.
 - **Origin:** where a file came from (a browser download, a copy, a move),
@@ -106,7 +106,8 @@ then on; `big-search rebuild` reads the indexed ones again under it.
 
 Extra exclusions go in `~/.config/big-search/ignore`, in gitignore syntax. A
 `!` line brings back something the built-in rules skip (`node_modules/`,
-`target/`, minified files and the like).
+`target/`, the `src/` and `pkg/` folders of a makepkg build, minified files
+and the like).
 
 The indexes and state live in `~/.local/share/big-search/`; the socket is
 `$XDG_RUNTIME_DIR/biglinux/indexd.sock`, mode `0600`.

@@ -242,9 +242,10 @@ pub fn available_sources() -> Vec<&'static Source> {
 }
 
 /// Whether `source` may change where this machine does not see it: marked
-/// removable or network, or on such a mount, or holding one.
-pub fn is_detachable(source: &Source) -> bool {
-    source.retained_when_unavailable() || crate::mounts::detachable(&source.path)
+/// removable or network, or on such a mount, or holding one where the walk
+/// goes.
+pub fn is_detachable(source: &Source, scope: &crate::scan::Scope) -> bool {
+    source.retained_when_unavailable() || crate::mounts::detachable(&source.path, scope)
 }
 
 /// Process-wide resolved sources (loaded once: config + device probe).

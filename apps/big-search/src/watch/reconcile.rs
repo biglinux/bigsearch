@@ -103,6 +103,25 @@ impl ReconcilePass<'_> {
             self.scope.excluded(path, is_dir)
         };
         if out_of_scope && recorded.is_none() {
+            // makepkg extracts `src/` before it makes `pkg/`: the folder that
+            // makes the pair a build takes out the sources indexed meanwhile.
+            let sources = path.with_file_name("src");
+            if is_dir
+                && path.file_name().is_some_and(|name| name == "pkg")
+                && state.recorded(&sources).is_some()
+                && self.scope.walk_skips(&sources, true)
+                && evict(
+                    self.writer,
+                    self.f,
+                    state,
+                    watches,
+                    &sources,
+                    false,
+                    &mut self.offline_sources,
+                )
+            {
+                self.outcome.removed();
+            }
             return Ok(()); // out of scope and never catalogued: nothing to do
         }
         // Below this line an excluded path is treated exactly like a vanished

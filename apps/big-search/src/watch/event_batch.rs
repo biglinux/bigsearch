@@ -1,7 +1,8 @@
 //! What the inotify thread heard and the watcher loop in `watch.rs` has not
 //! taken yet: the paths to reconcile, the downloads worth an origin lookup,
-//! and the saves and renames worth a version. Held in memory only: what a
-//! stop loses, the next start's catch-up or walk finds.
+//! and the saves and renames worth a version. Held in memory only: of what a
+//! stop loses, the next start's catch-up finds what moved a folder, and a file
+//! saved in place waits for `big-search rescan` or its next save.
 use super::WatchMessage;
 use crate::origin;
 use notify::event::{AccessKind, AccessMode, CreateKind, EventKind, ModifyKind, RenameMode};

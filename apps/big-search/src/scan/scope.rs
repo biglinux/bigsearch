@@ -18,6 +18,7 @@ use std::sync::{Arc, OnceLock};
 /// back what it holds too.
 pub(super) const DEFAULT_IGNORE: &str = "\
 # big-search default ignores: edit ~/.config/big-search/ignore to customize.
+# Also left out: the src/ and pkg/ folders of a makepkg build, beside a PKGBUILD.
 target/
 node_modules/
 dist/
@@ -60,7 +61,8 @@ const USER_IGNORE_TEMPLATE: &str = "\
 # big-search: your personal ignore list (gitignore syntax).
 #
 # These patterns are added on top of the built-in ignores (build artifacts like
-# target/, node_modules/, *.lock and all hidden dot-files are already skipped).
+# target/, node_modules/, *.lock, the src/ and pkg/ folders of a makepkg build
+# and all hidden dot-files are already skipped; !src/ keeps such a src/).
 # Re-read on the next reindex or service start. Edit freely: big-search never
 # overwrites this file.
 #
@@ -142,7 +144,9 @@ pub fn write_effective_ignore() -> Result<String> {
 /// file with an opinion on it ignores it: the `.ignore` files of the folders
 /// above it, nearest first, then git's (`.gitignore` up to the root of the
 /// work tree, its `info/exclude`, the global excludes file). The effective
-/// rules come first, so no folder's file brings back what they leave out.
+/// rules come first, so no folder's file brings back what they leave out. The
+/// `src` and `pkg` folders of a makepkg build are out too, unless the
+/// effective rules re-include them.
 #[derive(Clone)]
 pub struct Scope {
     /// The effective rules, compiled at `.` and matched below the source.
@@ -225,12 +229,11 @@ impl Scope {
         let hidden = path
             .file_name()
             .is_some_and(|name| name.as_bytes().first() == Some(&b'.'));
+        let ruled = self.rules.matched(below(path, source_len), is_dir);
         hidden
-            || self
-                .rules
-                .matched(below(path, source_len), is_dir)
-                .is_ignore()
+            || ruled.is_ignore()
             || files.ignore(path, is_dir)
+            || (!ruled.is_whitelist() && files.makepkg_build_dir(path, is_dir))
     }
 }
 
@@ -343,6 +346,8 @@ struct FolderFiles {
     /// Where a path below the work tree's root starts, for the global
     /// excludes; `None` outside a work tree.
     work_tree_len: Option<usize>,
+    /// Read from disk; false for [`Scope::excluded`], which decides by names.
+    on_disk: bool,
 }
 
 impl FolderFiles {
@@ -350,7 +355,10 @@ impl FolderFiles {
     /// from `/` down to it.
     fn above(dir: &Path) -> Self {
         let folders: Vec<&Path> = dir.ancestors().collect();
-        let mut files = Self::default();
+        let mut files = Self {
+            on_disk: true,
+            ..Self::default()
+        };
         for folder in folders.into_iter().rev() {
             if let Some(entered) = files.enter(folder) {
                 files = entered;
@@ -414,6 +422,23 @@ impl FolderFiles {
         first_opinion(&self.dot_ignores, path, is_dir)
             .or_else(|| self.git_opinion(path, is_dir))
             .unwrap_or(false)
+    }
+
+    /// Whether `path` is the `src` or `pkg` folder of a makepkg build: both
+    /// beside a `PKGBUILD`, holding the extracted sources and the staged
+    /// package, copies of what lies elsewhere (three kernel builds were half of
+    /// one home's entries). A project keeping its own code in `src/` beside a
+    /// `PKGBUILD` has no `pkg/`, and stays in.
+    fn makepkg_build_dir(&self, path: &Path, is_dir: bool) -> bool {
+        let sibling = match path.file_name() {
+            Some(name) if name == "src" => "pkg",
+            Some(name) if name == "pkg" => "src",
+            _ => return false,
+        };
+        self.on_disk
+            && is_dir
+            && path.with_file_name("PKGBUILD").is_file()
+            && path.with_file_name(sibling).is_dir()
     }
 
     /// Whether git ignores `path`, if any of its files has an opinion.
