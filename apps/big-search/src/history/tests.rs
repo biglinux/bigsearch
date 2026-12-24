@@ -515,6 +515,44 @@ fn working_day_kept_by_the_hour() {
     );
 }
 
+/// Five days of work in a row, saved from 09:00 to 17:00: each leaves its last
+/// version, however often it was saved.
+#[test]
+fn working_days_each_keep_one() {
+    const HOUR: i64 = 60 * 60;
+    let label = |at: i64| {
+        let (day, minute) = (at / HOUR / 24 - 20_000, at / 60 % (24 * 60));
+        format!("{day} {:02}:{:02}", minute / 60, minute % 60)
+    };
+    for (minutes, last_day) in [
+        (20, ["13:40", "14:40", "15:40", "16:40", "17:00"]),
+        (60, ["13:00", "14:00", "15:00", "16:00", "17:00"]),
+        (120, ["09:00", "11:00", "13:00", "15:00", "17:00"]),
+    ] {
+        let (_dir, mut store) = store_with_versions("bs-history-workdays", &["aa/a"]);
+        store.keep_versions = 10;
+        store.keep_days = 30;
+        let conn = store.conn.as_ref().unwrap();
+        conn.execute("DELETE FROM versions", []).unwrap();
+        for day in 1..=5 {
+            let morning = (20_000 + day) * 24 * HOUR + 9 * HOUR;
+            for now in (morning..=morning + 8 * HOUR).step_by(minutes * 60) {
+                conn.execute(
+                    "INSERT INTO versions(file_id, saved_at, mtime_s, mtime_ns, size, object, reason)
+                     VALUES (1, ?1, 0, 0, 1, ?2, 'saved')",
+                    params![now, label(now)],
+                )
+                .unwrap();
+                store.prune_file(1, now).unwrap();
+            }
+        }
+        let mut expected = vec!["1 09:00".to_owned()];
+        expected.extend((1..=4).map(|day| format!("{day} 17:00")));
+        expected.extend(last_day.map(|time| format!("5 {time}")));
+        assert_eq!(kept_objects(&store), expected, "every {minutes} minutes");
+    }
+}
+
 /// A computer that starts with its clock years behind drops no version for it.
 #[test]
 fn early_clock_drops_nothing() {

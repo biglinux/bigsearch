@@ -32,8 +32,8 @@ impl History {
     /// Ten presses of Ctrl+S in five minutes are ten nearly identical versions,
     /// and keeping "the newest ten" would throw away yesterday's, the one that
     /// mattered. So: the last day keeps one per clock hour, this week one per
-    /// day, then one per week. The last day takes at most half of the count, or
-    /// a day of work would push out the days before it.
+    /// day, then one per week. The hours take at most half of the count, or a day
+    /// of work would push out the days before it.
     pub(super) fn prune_file(&self, file_id: i64, now: i64) -> Result<()> {
         let Some(conn) = &self.conn else {
             return Ok(());
@@ -41,7 +41,7 @@ impl History {
         let mut kept: Vec<(i64, String)> = Vec::new();
         let mut dropped: Vec<(i64, String)> = Vec::new();
         let mut seen_buckets: Vec<i64> = Vec::new();
-        let mut kept_of_last_day = 0;
+        let mut kept_hours = 0;
         let oldest_allowed = now - i64::from(self.keep_days) * DAY;
 
         let mut statement = conn.prepare(
@@ -81,8 +81,14 @@ impl History {
             replaced_at = saved_at;
             // Not one of a clock set back since, whose date is to come.
             let of_last_day = (0..DAY).contains(&(now - saved_at));
+            // Yesterday's last version already stands for its day: as one of the
+            // hours, today's would push it out before it is a day old.
+            let ends_its_day = of_last_day
+                && saved_at / DAY != now / DAY
+                && !seen_buckets.contains(&day_bucket(saved_at));
+            let is_an_hour = of_last_day && !ends_its_day;
             let too_many = kept.len() >= self.keep_versions as usize
-                || (of_last_day && kept_of_last_day >= self.keep_versions.div_ceil(2));
+                || (is_an_hour && kept_hours >= self.keep_versions.div_ceil(2));
             if newest
                 || (!too_old
                     && (first_ever
@@ -90,7 +96,10 @@ impl History {
                         || (!too_many && !seen_buckets.contains(&bucket))))
             {
                 seen_buckets.push(bucket);
-                kept_of_last_day += u32::from(of_last_day);
+                if ends_its_day {
+                    seen_buckets.push(day_bucket(saved_at));
+                }
+                kept_hours += u32::from(is_an_hour);
                 kept.push((id, object));
             } else {
                 dropped.push((id, object));
@@ -271,18 +280,22 @@ impl History {
 /// Which coarse slot in time a version falls in, so only one is kept per slot.
 ///
 /// Clock hours for the last day, days this week, weeks after that: fixed slots,
-/// since one that moved with `now` would be shared with each new save. Older versions are worth
-/// keeping further apart: nobody wants the eleven o'clock and the noon copies of
-/// something they wrote three weeks ago.
+/// since one that moved with `now` would be shared with each new save. Older
+/// versions are worth keeping further apart: nobody wants the eleven o'clock and
+/// the noon copies of something they wrote three weeks ago.
 fn time_bucket(now: i64, saved_at: i64) -> i64 {
     let age = now - saved_at;
     if age < DAY {
         saved_at / HOUR
     } else if age < 7 * DAY {
-        1_000_000 + saved_at / DAY
+        day_bucket(saved_at)
     } else {
         2_000_000 + saved_at / (7 * DAY)
     }
+}
+
+fn day_bucket(saved_at: i64) -> i64 {
+    1_000_000 + saved_at / DAY
 }
 
 #[cfg(test)]
