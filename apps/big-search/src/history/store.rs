@@ -363,17 +363,21 @@ pub(super) fn first_stored<'a>(
 ///
 /// Named after nothing in the document, because the document will be renamed and
 /// the object must not have to follow.
-pub(super) fn object_name() -> String {
+///
+/// # Errors
+///
+/// Returns an error when the kernel gives no random bytes: a guessable name
+/// would be taken twice.
+pub(super) fn object_name() -> Result<String> {
     let mut bytes = [0u8; 16];
     // SAFETY: `getrandom` writes at most `len` bytes into the buffer given.
     let filled =
         unsafe { libc::getrandom(bytes.as_mut_ptr().cast::<libc::c_void>(), bytes.len(), 0) };
     if filled != bytes.len() as isize {
-        let now = now_secs().to_le_bytes();
-        bytes[..8].copy_from_slice(&now);
+        return Err(std::io::Error::last_os_error()).context("name a version");
     }
     let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-    format!("{}/{}", &hex[..2], &hex[2..])
+    Ok(format!("{}/{}", &hex[..2], &hex[2..]))
 }
 
 pub(super) fn now_secs() -> i64 {

@@ -225,8 +225,8 @@ fn disabled_store_erases_its_files() {
 /// Two objects never collide, and each lands in a shard.
 #[test]
 fn every_object_gets_its_own_name() {
-    let first = object_name();
-    let second = object_name();
+    let first = object_name().unwrap();
+    let second = object_name().unwrap();
     assert_ne!(first, second);
     assert_eq!(first.len(), 33, "{first}");
     assert_eq!(&first[2..3], "/");

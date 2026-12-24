@@ -638,7 +638,7 @@ impl History {
             }
             return Ok(None);
         }
-        let name = object_name();
+        let name = object_name()?;
         Ok(Some(VersionToCopy {
             object: self.objects.join(&name),
             name,
