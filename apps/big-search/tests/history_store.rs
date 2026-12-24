@@ -16,6 +16,7 @@
 )]
 
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use big_search::history::{History, Reason, SharedHistory, Support, Unavailable, check_kept_paths};
 
@@ -57,6 +58,8 @@ fn versions_survive_replacing_saves() {
     folder_rename_carries_the_history(&history, &home);
     forget_after_a_move_while_stopped(&history, &home);
     folder_moved_onto_a_vanished_one(&history, &home);
+    document_renamed_onto_a_deleted_one(&history, &home);
+    undo_kept_before_a_move_is_heard(&history, &home);
     folder_moved_while_stopped(&mut history, &home);
     rename_chain_while_stopped(&mut history, &home);
     created_where_a_document_left(&mut history, &home);
@@ -300,6 +303,7 @@ fn folder_moved_onto_a_vanished_one(history: &SharedHistory, home: &Path) {
         objects.extend(listed_objects(history, document));
     }
     std::fs::remove_dir_all(docs.join("velha")).expect("delete the folder");
+    heard_deletion(history, &docs.join("velha"));
     kept_twice(history, &docs.join("nova/e.odt"));
     let arriving = listed_objects(history, &docs.join("nova/e.odt"));
     std::fs::rename(docs.join("nova"), docs.join("velha")).expect("move the folder");
@@ -321,6 +325,88 @@ fn folder_moved_onto_a_vanished_one(history: &SharedHistory, home: &Path) {
     }
     for object in objects {
         assert!(!object.exists(), "{} was left behind", object.display());
+    }
+}
+
+fn heard_deletion(history: &SharedHistory, path: &Path) {
+    history
+        .lock()
+        .note_gone(path, Instant::now())
+        .expect("note the deletion");
+}
+
+/// Guards: persisted data: `rm a; mv b a` lists `b`'s versions at `a` and not
+/// the deleted document's, while a save that deletes first, with no history of
+/// its own to bring, keeps the document's.
+fn document_renamed_onto_a_deleted_one(history: &SharedHistory, home: &Path) {
+    let folder = home.join("Documentos/troca");
+    let (deleted, renamed) = (folder.join("a.odt"), folder.join("b.odt"));
+    kept_twice(history, &deleted);
+    kept_twice(history, &renamed);
+    let first = listed_objects(history, &deleted);
+    let arriving = listed_objects(history, &renamed);
+
+    std::fs::remove_file(&deleted).expect("delete");
+    heard_deletion(history, &deleted);
+    std::fs::write(&deleted, "saved after deleting").expect("write");
+    heard_save(history, &deleted);
+    let saved = listed_objects(history, &deleted);
+    assert!(first.iter().all(|object| saved.contains(object)));
+
+    std::fs::remove_file(&deleted).expect("delete");
+    heard_deletion(history, &deleted);
+    std::fs::rename(&renamed, &deleted).expect("rename");
+    history
+        .note_rename(&renamed, &deleted)
+        .expect("note the rename");
+    heard_save(history, &deleted);
+    assert_eq!(listed_objects(history, &deleted), arriving);
+}
+
+/// Guards: persisted data: a document restored right after `rm -r velho; mv
+/// novo velho`, before either is heard, lists the state the restore replaced.
+/// The same for a document moved alone.
+fn undo_kept_before_a_move_is_heard(history: &SharedHistory, home: &Path) {
+    for (from, to, document) in [
+        ("cedo/novo", "cedo/velho", "cedo/velho/a.odt"),
+        ("cedo/b.odt", "cedo/c.odt", "cedo/c.odt"),
+    ] {
+        let docs = home.join("Documentos");
+        let (from, to, document) = (docs.join(from), docs.join(to), docs.join(document));
+        let source = from.join(document.strip_prefix(&to).expect("below the destination"));
+        let source = if document == to { from.clone() } else { source };
+        kept_twice(history, &source);
+        kept_twice(history, &document);
+        let deleted_at = Instant::now();
+        if to.is_dir() {
+            std::fs::remove_dir_all(&to).expect("delete the folder");
+        } else {
+            std::fs::remove_file(&to).expect("delete the document");
+        }
+        std::fs::rename(&from, &to).expect("move");
+        write_by_replacing(&document, "unsaved until the restore");
+        assert!(
+            history
+                .save_version(&document, Reason::BeforeRestore)
+                .expect("keep the undo")
+        );
+        write_by_replacing(&document, "restored");
+        history
+            .lock()
+            .note_gone(&to, deleted_at)
+            .expect("note the deletion");
+        history.note_rename(&from, &to).expect("note the rename");
+        heard_save(history, &document);
+        assert!(
+            listed_objects(history, &document)
+                .iter()
+                .any(
+                    |object| std::fs::read_to_string(object).expect("read a version")
+                        == "unsaved until the restore"
+                ),
+            "{} lost its undo",
+            document.display()
+        );
     }
 }
 

@@ -27,10 +27,11 @@
 //! * Never delays the search. A failure here is a version that does not exist,
 //!   and nothing else.
 
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{Instant, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -210,6 +211,12 @@ pub struct History {
     /// [`born`] counts in: a file born before it may have reached its path
     /// while nothing watched.
     started_at: i64,
+    /// Rows whose document was heard leaving its path, until a file is heard
+    /// or kept there. One that arrives with no row of its own is the same
+    /// document saved again, as an editor that deletes first saves it.
+    gone: HashSet<i64>,
+    /// When a restore last kept its undo in each row.
+    restored: HashMap<i64, Instant>,
 }
 
 impl History {
@@ -234,6 +241,8 @@ impl History {
                 respect_gitignore: settings.respect_gitignore,
             },
             started_at: now_nanos(),
+            gone: HashSet::new(),
+            restored: HashMap::new(),
         };
         let disabled = |reason| store(None, Support::Unavailable(reason), 0);
         if !settings.enabled {
@@ -401,40 +410,75 @@ impl History {
             .collect())
     }
 
-    /// [`SharedHistory::note_rename`], given the ids of the
-    /// [`Self::missing_rows_moved`] whose own files arrived.
-    fn note_rename(&self, from: &Path, to: &Path, arrived: &[i64]) -> Result<()> {
+    /// Note that what was at `path`, a document or a folder of them, left it.
+    /// `heard` is when: a row a restore kept its undo in since then belongs
+    /// to a document that arrived meanwhile.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the versions database cannot be read.
+    pub fn note_gone(&mut self, path: &Path, heard: Instant) -> Result<()> {
         let Some(conn) = &self.conn else {
             return Ok(());
         };
-        let mut moves: Vec<(PathBuf, PathBuf)> = rows_under(conn, from)?
+        let below = rows_under(conn, path)?.into_iter().map(|(id, _)| id);
+        let left = file_id_for_path(conn, path)?.into_iter().chain(below);
+        self.gone.extend(left.filter(|id| {
+            self.restored
+                .get(id)
+                .is_none_or(|restored| *restored < heard)
+        }));
+        Ok(())
+    }
+
+    /// [`SharedHistory::note_rename`], given the ids of the
+    /// [`Self::missing_rows_moved`] whose own files arrived.
+    fn note_rename(&mut self, from: &Path, to: &Path, arrived: &[i64]) -> Result<()> {
+        let Some(conn) = &self.conn else {
+            return Ok(());
+        };
+        let mut moves: Vec<(i64, PathBuf, PathBuf)> = rows_under(conn, from)?
             .into_iter()
-            .filter_map(|(_, kept)| {
+            .filter_map(|(id, kept)| {
                 let moved = to.join(kept.strip_prefix(from).ok()?);
-                Some((kept, moved))
+                Some((id, kept, moved))
             })
             .collect();
-        moves.push((from.to_path_buf(), to.to_path_buf()));
+        if let Some(id) = file_id_for_path(conn, from)? {
+            moves.push((id, from.to_path_buf(), to.to_path_buf()));
+        }
         // Only to a place the versions could be asked for again. A document
         // renamed into a hidden name is on its way out: a file manager deletes
         // for good with one rename to `.something-delete-...` and then an
         // unlink, and following it there would file the history
         // under a name nobody can type, out of reach of the request to forget it.
-        moves.retain(|(_, moved)| eligible_name(moved).is_ok());
-        // rename(2) moves a folder only onto an empty one, and nothing lies
-        // below a file, so every row below the destination is a document's
-        // that left it, deleted or moved while the service was stopped:
-        // parked, never handed to one arriving there.
+        for (id, _, moved) in &moves {
+            if eligible_name(moved).is_ok() {
+                self.gone.remove(id);
+            } else {
+                self.gone.insert(*id);
+            }
+        }
+        moves.retain(|(id, _, _)| !self.gone.contains(id));
+        // rename(2) moves a folder only onto an empty one, so a row below the
+        // destination is a document's that left it, parked and never handed to
+        // one arriving there, or that of a document that arrived with the
+        // folder and was restored before the rename was heard here.
         let transaction = conn.unchecked_transaction()?;
-        for (file_id, _) in rows_under(&transaction, to)? {
-            park(&transaction, file_id)?;
+        for (file_id, kept) in rows_under(&transaction, to)? {
+            let missing =
+                kept_at(&transaction, &kept)?.is_some_and(|row| row.missing_since.is_some());
+            if missing || self.gone.contains(&file_id) {
+                park(&transaction, file_id)?;
+            }
         }
         follow_renames(
             &transaction,
             moves
                 .iter()
-                .map(|(kept, moved)| (kept.as_path(), moved.as_path())),
+                .map(|(_, kept, moved)| (kept.as_path(), moved.as_path())),
             arrived,
+            &self.gone,
         )?;
         transaction.commit()?;
         Ok(())
@@ -524,6 +568,10 @@ impl History {
         reason: Reason,
     ) -> Result<Option<VersionToCopy>> {
         let file_id = self.upsert_file(path, kept, &metadata, file)?;
+        self.gone.remove(&file_id);
+        if reason == Reason::BeforeRestore {
+            self.restored.insert(file_id, Instant::now());
+        }
         if self.matches_newest_version(file_id, &metadata)? {
             // The state is already kept, so there is nothing to clone. But when
             // the file manager is about to write an older version over this one,

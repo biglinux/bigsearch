@@ -777,13 +777,19 @@ D-Bus. `deny.toml` admits crates.io only, and `Cargo.lock` is committed.
   kept under the path as spelled and under where it lands, those parked from
   either, and every row recorded for the file where it lands (filesystem,
   `ino`, birth time), whoever they were kept for.
-- History follows a document only through what the watcher hears: a rename
-  moves its rows, a folder's rename the rows below it, and every other row
-  below the destination is parked (a folder is renamed only onto an empty
-  one, so they are deleted documents' or those of documents moved away while
-  the service was stopped). A heard save keeps the row at the path, since an
-  editor's save is a new file there. Nothing hands rows to a file by its
-  identity. A row is parked when its path holds a file it does not record
+- History follows a document only through what the watcher hears, in the
+  order it hears it: a rename moves its rows, a folder's rename the rows below
+  it. A heard deletion, or a move out of the watched folders, leaves the row at
+  its path until something arrives there. A new file, or one renamed there
+  with no row of its own, keeps the row: an editor may delete the original
+  before it saves. A document that arrives with its own row parks it, and a
+  folder that arrives parks every such row below its path. Without a deletion,
+  a document renamed over another takes its versions over: they hold what the
+  rename overwrote. A restore can keep its undo at a path before the worker
+  learns of the move that brought the document there: that row was used after
+  the deletion was heard, so it is joined, not parked. When events were lost,
+  the missing sweep runs at once. A heard save keeps the row at the path.
+  Nothing hands rows to a file by its identity. A row is parked when its path holds a file it does not record
   that the service cannot have seen arrive: one born before the run (checked
   for every row at a start, before anything heard), or one arriving where
   the row's document was found gone by the missing sweep; also a row that

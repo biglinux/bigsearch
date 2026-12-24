@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{Instant, UNIX_EPOCH};
 
 use big_search::history::{History, Reason, SharedHistory, Support, Unavailable, check_kept_paths};
 use big_search::settings::{normalized_client_path, sources};
@@ -398,6 +398,16 @@ impl World {
         }
     }
 
+    /// A deletion the watcher hears while the service runs.
+    fn deleted(&mut self, path: &Path) {
+        if let Some(history) = &self.history {
+            history
+                .lock()
+                .note_gone(path, Instant::now())
+                .expect("note the deletion");
+        }
+    }
+
     fn step_once(&mut self) {
         let reached = self.rng.below(self.catch_up.len() + 1);
         self.catch_up_on(reached);
@@ -423,6 +433,7 @@ impl World {
                     self.note(&format!("rm {}", document.display()));
                     std::fs::remove_file(&document).expect("delete a document");
                     self.lineage.remove(&document);
+                    self.deleted(&document);
                 }
             }
             17 => {
@@ -430,6 +441,7 @@ impl World {
                     self.note(&format!("rm -r {}", folder.display()));
                     std::fs::remove_dir_all(&folder).expect("delete a folder");
                     self.bury(&folder);
+                    self.deleted(&folder);
                 }
             }
             18 | 19 => self.rename_document(&tree),
@@ -558,6 +570,7 @@ impl World {
         ));
         std::fs::remove_dir_all(&replaced).expect("delete the folder");
         self.bury(&replaced);
+        self.deleted(&replaced);
         std::os::unix::fs::symlink(&target, &replaced).expect("link in its place");
     }
 
@@ -611,6 +624,13 @@ impl World {
             return false;
         }
         self.note(&format!("mv {} {}", from.display(), to.display()));
+        // With nothing there, the row at the destination is a deleted
+        // document's, which no other document with a row takes over.
+        let left = row_at(&self.store, to).filter(|_| {
+            self.history.is_some()
+                && std::fs::symlink_metadata(to).is_err()
+                && row_at(&self.store, from).is_some()
+        });
         std::fs::rename(from, to).expect("rename a document");
         let lineage = self.lineage.remove(from).expect("a living document");
         self.lineage.insert(to.to_path_buf(), lineage);
@@ -619,6 +639,14 @@ impl World {
             None => {
                 self.scattered.insert(lineage);
             }
+        }
+        if let Some(id) = left
+            && !parked_from(&self.store, to).contains(&id)
+        {
+            self.fail(&format!(
+                "the row of the document deleted at {} was not parked",
+                to.display()
+            ));
         }
         self.saved(to);
         true

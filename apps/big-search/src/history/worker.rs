@@ -238,6 +238,11 @@ pub enum HistoryEvent {
     Changed(PathBuf),
     /// The kernel reported both names of a rename in one event.
     Renamed(PathBuf, PathBuf),
+    /// What was at this path, a document or a folder of them, was deleted or
+    /// moved out of the watched folders, heard at this time.
+    Gone(PathBuf, std::time::Instant),
+    /// Renames or deletions went unheard.
+    Missed,
     /// A page of the catalogue's documents with the `(mtime, size)` it holds,
     /// for the pass that covers what no event did.
     Catalogued(Vec<(PathBuf, i64, u64)>),
@@ -472,6 +477,16 @@ fn queue_event(history: &SharedHistory, pending: &mut Pending, event: HistoryEve
             note_change(history, &to);
             pending.note(to, QUIET_PERIOD);
         }
+        HistoryEvent::Gone(path, heard) => {
+            let noted = history.lock().note_gone(&path, heard);
+            if let Err(error) = noted {
+                log::warn!(
+                    "could not note the deletion of {}: {error:#}",
+                    path.display()
+                );
+            }
+        }
+        HistoryEvent::Missed => sweep_missing(history),
         // The pass that covers what no event could: the queue overflowed, a
         // pause dropped the saves, or somebody saved while the service was not
         // running and a walking start or a rescan found it. A document whose
@@ -531,9 +546,13 @@ fn keep_house(history: &SharedHistory, next_missing_sweep: &mut std::time::Insta
     }
     if std::time::Instant::now() >= *next_missing_sweep {
         *next_missing_sweep = std::time::Instant::now() + MISSING_SWEEP;
-        if let Err(error) = check_kept_paths(history) {
-            log::warn!("could not check the kept documents: {error:#}");
-        }
+        sweep_missing(history);
+    }
+}
+
+fn sweep_missing(history: &SharedHistory) {
+    if let Err(error) = check_kept_paths(history) {
+        log::warn!("could not check the kept documents: {error:#}");
     }
 }
 

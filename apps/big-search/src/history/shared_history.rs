@@ -212,13 +212,18 @@ impl SharedHistory {
             let Ok(metadata) = std::fs::symlink_metadata(path) else {
                 return Ok(());
             };
-            if !metadata.is_file() || kept.records(&metadata) {
+            if !metadata.is_file() {
+                return Ok(());
+            }
+            if kept.records(&metadata) {
+                self.lock().gone.remove(&kept.id);
                 return Ok(());
             }
             let file =
                 identity(path, &metadata).with_context(|| format!("read {}", path.display()))?;
-            let store = self.lock();
+            let mut store = self.lock();
             if store.row_at(path)?.as_ref() == Some(&kept) {
+                store.gone.remove(&kept.id);
                 return store.settle_row(&kept, file);
             }
         }

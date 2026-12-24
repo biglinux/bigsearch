@@ -450,7 +450,7 @@ impl WatchLoop<'_> {
     fn pass_on_saves(&mut self) {
         if let Some(batch) = self.heard.take() {
             observe_origin_batch(&self.origin_writer, &batch);
-            self.send_history(batch.history_renames, batch.history_paths);
+            self.send_history(batch.history_events, batch.history_missed);
         }
     }
 
@@ -749,10 +749,9 @@ impl WatchLoop<'_> {
         observe_origin_batch(&self.origin_writer, &batch);
         // Reconciled first, history second: the search never waits on this. The
         // worker is told of the saves even when the index failed on them.
-        let history_paths = std::mem::take(&mut batch.history_paths);
-        let history_renames = std::mem::take(&mut batch.history_renames);
+        let history_events = std::mem::take(&mut batch.history_events);
         let reconciled = self.reconcile_heard(batch.paths, &batch.folders);
-        self.send_history(history_renames, history_paths);
+        self.send_history(history_events, batch.history_missed);
         let mut outcome = reconciled?;
         if batch.history_overflow {
             self.begin_versions_pass();
@@ -800,19 +799,16 @@ impl WatchLoop<'_> {
         Ok(outcome)
     }
 
-    fn send_history(
-        &self,
-        renames: Vec<(PathBuf, PathBuf)>,
-        saves: std::collections::HashSet<PathBuf>,
-    ) {
+    fn send_history(&self, events: Vec<crate::history::HistoryEvent>, missed: bool) {
         let Some(history_tx) = &self.history_tx else {
             return;
         };
-        for (from, to) in renames {
-            let _ = history_tx.send(crate::history::HistoryEvent::Renamed(from, to));
+        for event in events {
+            let _ = history_tx.send(event);
         }
-        for path in saves {
-            let _ = history_tx.send(crate::history::HistoryEvent::Changed(path));
+        // Last: a document whose rename was heard is found at its new path.
+        if missed {
+            let _ = history_tx.send(crate::history::HistoryEvent::Missed);
         }
     }
 

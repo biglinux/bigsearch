@@ -83,6 +83,58 @@ fn paused_loop_keeps_history_events() {
     );
 }
 
+/// What names a document had reaches the versions worker in the order heard: a
+/// rename once, not also as its two halves; and a lost event last.
+#[test]
+fn history_events_keep_order() {
+    let (wake, _woken) = std::sync::mpsc::channel();
+    let heard = Heard::new(vec![PathBuf::from("/d")], wake);
+    let name = |mode| EventKind::Modify(ModifyKind::Name(mode));
+    let removed = EventKind::Remove(notify::event::RemoveKind::File);
+    for (kind, paths) in [
+        (EventKind::Create(CreateKind::File), vec!["/d/a.odt"]),
+        (EventKind::Create(CreateKind::File), vec!["/d/a.odt"]),
+        (removed, vec!["/d/a.odt"]),
+        (removed, vec!["/d/a.o"]),
+        (name(RenameMode::From), vec!["/d/b.odt"]),
+        (name(RenameMode::To), vec!["/d/a.odt"]),
+        (name(RenameMode::Both), vec!["/d/b.odt", "/d/a.odt"]),
+        (EventKind::Create(CreateKind::File), vec!["/d/a.odt"]),
+        (name(RenameMode::From), vec!["/d/folder"]),
+    ] {
+        let event = paths.iter().fold(notify::Event::new(kind), |event, path| {
+            event.add_path(PathBuf::from(path))
+        });
+        heard.hear(Ok(event));
+    }
+    let batch = heard.take().unwrap();
+    let told: Vec<String> = batch
+        .history_events
+        .iter()
+        .map(|event| match event {
+            HistoryEvent::Changed(path) => format!("changed {}", path.display()),
+            HistoryEvent::Renamed(from, to) => {
+                format!("renamed {} {}", from.display(), to.display())
+            }
+            HistoryEvent::Gone(path, _) => format!("gone {}", path.display()),
+            HistoryEvent::Missed | HistoryEvent::Catalogued(_) => "other".to_string(),
+        })
+        .collect();
+    assert_eq!(
+        told,
+        [
+            "changed /d/a.odt",
+            "gone /d/a.odt",
+            "renamed /d/b.odt /d/a.odt",
+            "changed /d/a.odt",
+            "gone /d/folder",
+        ]
+    );
+    assert!(!batch.history_missed);
+    heard.hear(Err(notify::Error::generic("lost")));
+    assert!(heard.take().unwrap().history_missed);
+}
+
 /// Saves past what one batch offers the versions worker are not lost: the
 /// worker is offered the catalogue again, once it holds them.
 #[test]

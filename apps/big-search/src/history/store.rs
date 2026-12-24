@@ -5,7 +5,7 @@
 //! once parked; `versions` holds one row per kept copy, pointing at an object
 //! under `objects/`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -189,10 +189,10 @@ pub(super) fn parked_from(conn: &Connection, keys: &[&Path]) -> Result<Vec<i64>>
 /// When `to` has a row of its own (`mv a.md b.md` over a document with
 /// history), its versions join `from`'s: they hold what the rename overwrote.
 /// Left alone, the unique path would refuse the move, and `from`'s row would
-/// expire with every version in it. A row whose document was found gone is
-/// parked instead: at `to` it held nothing the rename overwrote, and at
-/// `from` it moves only with its own file, when `arrived` names the row, not
-/// with another one that arrived there.
+/// expire with every version in it. A row whose document was found gone, or
+/// heard leaving (`gone`), is parked instead: at `to` it held nothing the
+/// rename overwrote. One found gone at `from` moves only with its own file,
+/// when `arrived` names the row, not with another one that arrived there.
 ///
 /// # Errors
 ///
@@ -203,6 +203,7 @@ pub(super) fn follow_renames<'a>(
     conn: &rusqlite::Transaction<'_>,
     moves: impl IntoIterator<Item = (&'a Path, &'a Path)>,
     arrived: &[i64],
+    gone: &HashSet<i64>,
 ) -> Result<()> {
     for (from, to) in moves {
         let Some(moved) = kept_at(conn, from)? else {
@@ -220,7 +221,9 @@ pub(super) fn follow_renames<'a>(
             );
         };
         match kept_at(conn, to)? {
-            Some(overwritten) if overwritten.missing_since.is_some() => {
+            Some(overwritten)
+                if overwritten.missing_since.is_some() || gone.contains(&overwritten.id) =>
+            {
                 park(conn, overwritten.id)?;
             }
             Some(overwritten) => join_rows(conn, from_id, &[overwritten.id])?,

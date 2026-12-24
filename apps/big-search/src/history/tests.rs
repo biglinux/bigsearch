@@ -18,6 +18,8 @@ pub(super) fn store_with(conn: Connection, dir: &Path) -> History {
             respect_gitignore: false,
         },
         started_at: 0,
+        gone: HashSet::new(),
+        restored: HashMap::new(),
     }
 }
 
@@ -57,6 +59,7 @@ fn rename_over_a_kept_document() {
         &transaction,
         [(Path::new("/d/a.md"), Path::new("/d/b.md"))],
         &[],
+        &HashSet::new(),
     )
     .unwrap();
     transaction.commit().unwrap();
@@ -95,6 +98,7 @@ fn rename_with_a_missing_document() {
             (Path::new("/d/c.md"), Path::new("/d/e.md")),
         ],
         &[],
+        &HashSet::new(),
     )
     .unwrap();
     transaction.commit().unwrap();
@@ -415,7 +419,13 @@ fn copy_follows_rows_changed_meanwhile() {
         .unwrap()
         .unchecked_transaction()
         .unwrap();
-    follow_renames(&transaction, [(renamed.as_path(), real.as_path())], &[]).unwrap();
+    follow_renames(
+        &transaction,
+        [(renamed.as_path(), real.as_path())],
+        &[],
+        &HashSet::new(),
+    )
+    .unwrap();
     transaction.commit().unwrap();
     assert!(store.finish_version(version, Ok(())).unwrap());
     let owner: i64 = store
@@ -780,7 +790,15 @@ fn rename_into_non_utf8_refused() {
     .unwrap();
     let latin1 = Path::new(std::ffi::OsStr::from_bytes(b"/d/Relat\xf3rios.md"));
     let transaction = conn.unchecked_transaction().unwrap();
-    assert!(follow_renames(&transaction, [(Path::new("/d/a.md"), latin1)], &[]).is_err());
+    assert!(
+        follow_renames(
+            &transaction,
+            [(Path::new("/d/a.md"), latin1)],
+            &[],
+            &HashSet::new()
+        )
+        .is_err()
+    );
     drop(transaction);
     assert_eq!(
         file_id_for_path(&conn, Path::new("/d/a.md")).unwrap(),
