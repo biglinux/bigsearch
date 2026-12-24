@@ -690,7 +690,7 @@ symlink_policy = \"personal-local\" # personal-local | local-exact
 # Earlier versions of your documents.
 # [history]
 # enabled = true          # keep earlier versions where the disk can
-# keep_versions = 10      # most versions kept per document
+# keep_versions = 10      # most versions kept per document, half for the last day
 # keep_days = 30          # days a version is kept after a newer one replaced it
 # max_total_gib = 0       # disk the history may use. 0 = 1/20 of the disk, at most 10 GiB
 # skip_git_repositories = true # keep nothing inside a git or jj work tree

@@ -655,7 +655,7 @@ impl History {
         // The person is about to put one of the older versions back: the next
         // save thins them.
         if version.reason != Reason::BeforeRestore
-            && let Err(error) = self.prune_file(file_id)
+            && let Err(error) = self.prune_file(file_id, store::now_secs())
         {
             log::warn!(
                 "kept a version of {}, but could not thin its older ones: {error:#}",

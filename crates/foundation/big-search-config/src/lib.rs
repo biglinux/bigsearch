@@ -155,7 +155,7 @@ pub struct FileHistory {
     /// Keep earlier versions at all, where the filesystem supports it.
     pub enabled: bool,
     /// Most versions kept per document. A ceiling, not a target: the thinning
-    /// by age below usually keeps fewer.
+    /// by age below usually keeps fewer, and the last day takes at most half.
     pub keep_versions: u32,
     /// Days a version is kept after a newer one replaced it.
     pub keep_days: u32,

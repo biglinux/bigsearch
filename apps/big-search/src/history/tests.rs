@@ -468,8 +468,73 @@ fn stale_document_keeps_its_way_back() {
     let first_out = store.oldest_versions_totaling(1).unwrap();
     assert_eq!(first_out[0].1, "aa/a");
     let file_id = row_ids(store.conn.as_ref().unwrap())[0];
-    store.prune_file(file_id).unwrap();
+    store.prune_file(file_id, now).unwrap();
     assert_eq!(kept_objects(&store), ["bb/b", "cc/c"]);
+}
+
+/// Somebody who saves every twenty minutes for eight hours can go back hour by
+/// hour, and still to the days before.
+#[test]
+fn working_day_kept_by_the_hour() {
+    const HOUR: i64 = 60 * 60;
+    let days: Vec<String> = (0..8).map(|day| format!("day/{day}")).collect();
+    let days: Vec<&str> = days.iter().map(String::as_str).collect();
+    let (_dir, mut store) = store_with_versions("bs-history-workday", &days);
+    store.keep_versions = 10;
+    store.keep_days = 30;
+    // On a clock hour, so that the saves of an hour share it.
+    let morning = 500_000 * HOUR;
+    let conn = store.conn.as_ref().unwrap();
+    for (age, object) in (2..).zip(&days) {
+        conn.execute(
+            "UPDATE versions SET saved_at = ?2 WHERE object = ?1",
+            params![object, morning - age * 24 * HOUR],
+        )
+        .unwrap();
+    }
+    for save in 0..25 {
+        let now = morning + save * HOUR / 3;
+        conn.execute(
+            "INSERT INTO versions(file_id, saved_at, mtime_s, mtime_ns, size, object, reason)
+             VALUES (1, ?1, 0, 0, 1, ?2, 'saved')",
+            params![now, format!("save/{save:02}")],
+        )
+        .unwrap();
+        store.prune_file(1, now).unwrap();
+    }
+    let kept = kept_objects(&store);
+    // The days before up to the count, and the first state ever kept.
+    assert_eq!(
+        kept[..6],
+        ["day/0", "day/1", "day/2", "day/3", "day/4", "day/7"]
+    );
+    // The last save of each of the last hours, and the newest.
+    assert_eq!(
+        kept[6..],
+        ["save/14", "save/17", "save/20", "save/23", "save/24"]
+    );
+}
+
+/// A computer that starts with its clock years behind drops no version for it.
+#[test]
+fn early_clock_drops_nothing() {
+    const DAY: i64 = 24 * 60 * 60;
+    let days: Vec<String> = (0..8).map(|day| format!("day/{day}")).collect();
+    let days: Vec<&str> = days.iter().map(String::as_str).collect();
+    let (_dir, mut store) = store_with_versions("bs-history-early-clock", &days);
+    store.keep_versions = 10;
+    store.keep_days = 30;
+    let conn = store.conn.as_ref().unwrap();
+    let real_time = store::now_secs();
+    for (age, object) in (1..).zip(&days) {
+        conn.execute(
+            "UPDATE versions SET saved_at = ?2 WHERE object = ?1",
+            params![object, real_time - age * DAY],
+        )
+        .unwrap();
+    }
+    store.prune_file(1, real_time - 3650 * DAY).unwrap();
+    assert_eq!(kept_objects(&store), days);
 }
 
 /// The way back kept before a restore must not take the place of the version the
