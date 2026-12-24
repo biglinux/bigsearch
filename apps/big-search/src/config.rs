@@ -109,11 +109,11 @@ pub fn socket_path() -> Option<PathBuf> {
     big_indexd_client::default_socket()
 }
 
-/// Single-instance daemon lock, beside the socket. Held for the daemon's
-/// lifetime so a second `daemon` invocation refuses instead of stealing the socket
-/// and colliding on the Tantivy writer lock.
-pub fn lock_path() -> Option<PathBuf> {
-    Some(socket_path()?.with_file_name("indexd.lock"))
+/// The lock on the indexes and state in [`data_dir`], held by the daemon for its
+/// lifetime and by a `reindex`. In the folder it protects, since a session
+/// without a runtime directory (cron, `su`) reaches the same indexes.
+pub fn lock_path() -> PathBuf {
+    data_dir().join("indexd.lock")
 }
 
 #[cfg(test)]
