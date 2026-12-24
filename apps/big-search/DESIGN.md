@@ -814,6 +814,12 @@ D-Bus. `deny.toml` admits crates.io only, and `Cargo.lock` is committed.
   stopped, or present when versions are turned on, gets its first version at
   the next rescan or its first heard save. Origin and browser downloads are
   optional the same way (`origin`, `origin-browser-history`).
+- A recorded origin leaves with its file. When the watcher hears a file deleted
+  or moved out of the watched folders and its path is still vacant 5 seconds
+  later, the record is deleted, so a new file under that name shows no origin;
+  after a rename it follows the file. The wait keeps the record of a file an
+  editor deletes and writes again. A file taken back from the trash has lost
+  its origin, and one deleted while the service was stopped leaves its record.
 - Extraction subprocesses get argv arrays, never `sh -c`. One that fails or
   reaches a limit leaves the file with the text it had written, and never stops
   the daemon; a hang is logged.

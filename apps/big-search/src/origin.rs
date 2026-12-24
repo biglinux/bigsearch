@@ -14,10 +14,12 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod departures;
 mod downloads;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use departures::{Departure, Departures};
 pub(crate) use downloads::domain_from_url;
 use downloads::{read_xdg_origin_domain, should_probe_xdg_origin};
 

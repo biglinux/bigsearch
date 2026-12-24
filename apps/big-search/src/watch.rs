@@ -224,6 +224,7 @@ pub fn run(
         history_has_room,
         history_tx,
         origin_writer,
+        origin_departures: origin::Departures::default(),
         watches,
         heard: inotify.heard,
         path_scope,
@@ -359,6 +360,7 @@ struct WatchLoop<'a> {
     history_has_room: Arc<AtomicBool>,
     history_tx: Option<Sender<crate::history::HistoryEvent>>,
     origin_writer: origin::OriginWriter,
+    origin_departures: origin::Departures,
     watches: Watches,
     heard: Arc<Heard>,
     path_scope: scan::Scope,
@@ -448,16 +450,28 @@ impl WatchLoop<'_> {
     /// Hand what was heard to the versions worker and the origin store without
     /// indexing it.
     fn pass_on_saves(&mut self) {
-        if let Some(batch) = self.heard.take() {
-            observe_origin_batch(&self.origin_writer, &batch);
+        if let Some(mut batch) = self.heard.take() {
+            self.pass_on_origins(&mut batch);
             self.send_history(batch.history_events, batch.history_missed);
         }
+    }
+
+    fn pass_on_origins(&mut self, batch: &mut WatchBatch) {
+        for departure in batch.origin_departures.drain(..) {
+            if let Err(error) = self.origin_departures.note(&self.origin_writer, departure) {
+                log::warn!("could not look up the origin of a file that left: {error:#}");
+            }
+        }
+        observe_origin_batch(&self.origin_writer, batch);
     }
 
     /// Wait for the next message, doing idle work (a content backfill batch,
     /// a page of the versions pass) each time the wait runs out.
     fn next_message(&mut self) -> Result<WatchMessage> {
         loop {
+            if let Err(error) = self.origin_departures.settle(&self.origin_writer) {
+                log::warn!("could not update the origin of a file that left: {error:#}");
+            }
             // The pass over the catalogue also runs when there is no indexing
             // left to do, which is most of the time, or none before a cooldown
             // ends: a document must not wait for that to get its first version.
@@ -475,7 +489,11 @@ impl WatchLoop<'_> {
             } else {
                 None
             };
-            let received = match idle_wait {
+            let settle_wait = self
+                .origin_departures
+                .wait()
+                .filter(|wait| idle_wait.is_none_or(|idle_wait| *wait < idle_wait));
+            let received = match settle_wait.or(idle_wait) {
                 Some(wait) => self.rx.recv_timeout(wait),
                 None => self.rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
@@ -484,6 +502,7 @@ impl WatchLoop<'_> {
                 Err(RecvTimeoutError::Disconnected) => {
                     anyhow::bail!("every sender of the watcher's messages is gone")
                 }
+                Err(RecvTimeoutError::Timeout) if settle_wait.is_some() => {}
                 Err(RecvTimeoutError::Timeout) if backfill => self.idle_backfill_turn(),
                 Err(RecvTimeoutError::Timeout) if history_page => {
                     self.offer_history_page();
@@ -746,7 +765,7 @@ impl WatchLoop<'_> {
     /// Reconcile one batch, commit the name index and persist the catalogue
     /// when they changed, and hand the saves it saw to the versions worker.
     fn apply_batch(&mut self, mut batch: WatchBatch) -> Result<()> {
-        observe_origin_batch(&self.origin_writer, &batch);
+        self.pass_on_origins(&mut batch);
         // Reconciled first, history second: the search never waits on this. The
         // worker is told of the saves even when the index failed on them.
         let history_events = std::mem::take(&mut batch.history_events);

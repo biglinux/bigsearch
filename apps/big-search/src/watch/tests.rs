@@ -517,6 +517,7 @@ fn stopping_loop<'a>(
         history_has_room: Arc::new(AtomicBool::new(true)),
         history_tx: Some(history_tx),
         origin_writer: origin::OriginWriter::disabled(),
+        origin_departures: origin::Departures::default(),
         watches,
         heard: inotify.heard,
         path_scope: scan::Scope::compile(),

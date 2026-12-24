@@ -24,6 +24,7 @@ pub(super) const MAX_FOLDERS: usize = 256;
 /// Events a batch keeps for the versions worker; past it a renamed document's
 /// versions stay under its old path.
 const MAX_HISTORY_EVENTS: usize = 16_384;
+const MAX_DEPARTURES: usize = 16_384;
 
 /// Filled by the inotify thread, one entry per path however often it
 /// changes, and taken whole by the watcher loop.
@@ -104,6 +105,9 @@ pub(super) struct WatchBatch {
     pub(super) rescan: Option<Rescan>,
     origin_paths: Vec<PathBuf>,
     origin_overflow: bool,
+    /// What left its path, for the origin store, in the order heard. Bounded by
+    /// [`MAX_DEPARTURES`]; past it a record outlives its file.
+    pub(super) origin_departures: Vec<origin::Departure>,
     /// Saves, renames and deletions for the versions worker, in the order
     /// heard: which document a name belongs to depends on it.
     pub(super) history_events: Vec<HistoryEvent>,
@@ -126,6 +130,7 @@ impl WatchBatch {
             rescan: None,
             origin_paths: Vec::new(),
             origin_overflow: false,
+            origin_departures: Vec::new(),
             history_events: Vec::new(),
             history_saves: HashSet::new(),
             history_overflow: false,
@@ -144,6 +149,34 @@ impl WatchBatch {
                 return;
             }
             self.origin_paths.push(path.clone());
+        }
+    }
+
+    fn add_departures(&mut self, kind: EventKind, paths: &[PathBuf]) {
+        if !origin::settings().watch_enabled {
+            return;
+        }
+        let (left, to) = match (kind, paths) {
+            (EventKind::Modify(ModifyKind::Name(RenameMode::Both)), [from, to]) => {
+                // The pair repeats its first half, heard just before.
+                self.origin_departures
+                    .pop_if(|last| last.to.is_none() && last.from == *from);
+                (std::slice::from_ref(from), Some(to))
+            }
+            (
+                EventKind::Modify(ModifyKind::Name(RenameMode::From))
+                | EventKind::Remove(RemoveKind::File | RemoveKind::Folder),
+                paths,
+            ) => (paths, None),
+            _ => return,
+        };
+        for from in left {
+            if self.origin_departures.len() < MAX_DEPARTURES {
+                self.origin_departures.push(origin::Departure {
+                    from: from.clone(),
+                    to: to.cloned(),
+                });
+            }
         }
     }
 
@@ -234,6 +267,7 @@ impl WatchBatch {
             self.give_up_paths(Rescan::Overflowed);
         }
         self.add_origin_paths(origin_paths_for_event(event.kind, &event.paths));
+        self.add_departures(event.kind, &event.paths);
         self.add_history(event.kind, &event.paths);
         for path in event.paths {
             self.add_path(path, roots);
