@@ -465,17 +465,20 @@ fn first_start_needs_ignore_rules() {
     fs::create_dir_all(home.join("node_modules")).unwrap();
     fs::create_dir_all(data.join("run")).unwrap();
     fs::create_dir_all(data.join("cfg/big-search/ignore")).unwrap();
-    let mut service = daemon::KillOnDrop(
-        big_search(&home, &data, &["daemon"])
-            .env("BIG_SEARCH_FAILURE_WAIT_MS", "2000")
-            .spawn()
-            .unwrap(),
-    );
+    let start = |wait_ms| {
+        daemon::KillOnDrop(
+            big_search(&home, &data, &["daemon"])
+                .env("BIG_SEARCH_FAILURE_WAIT_MS", wait_ms)
+                .spawn()
+                .unwrap(),
+        )
+    };
+    assert_eq!(start("1").0.wait().unwrap().code(), Some(1));
+    let _service = start("600000");
     assert!(daemon::settles(|| {
         let status = big_search(&home, &data, &["status"]).output().unwrap();
         String::from_utf8_lossy(&status.stdout).contains("indexing failed")
     }));
-    assert_eq!(service.0.wait().unwrap().code(), Some(1));
 }
 
 /// A session without a runtime directory (cron, `su`) searches the index.

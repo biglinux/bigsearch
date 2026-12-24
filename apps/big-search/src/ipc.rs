@@ -663,6 +663,14 @@ fn register_origin(f: impl FnOnce(&origin::OriginWriter) -> Result<()>) -> Reply
 }
 
 fn send_control_command(control: &Control, control_command: WatchControlCommand) -> Reply {
+    if control.activity.load(Ordering::Relaxed) == crate::watch::ACTIVITY_FAILED
+        && matches!(
+            control_command,
+            WatchControlCommand::Rebuild | WatchControlCommand::ReindexPath(_)
+        )
+    {
+        return err("indexing failed; ask again after the service starts anew");
+    }
     match control
         .commands
         .send(WatchMessage::ControlCommand(control_command))

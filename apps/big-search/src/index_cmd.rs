@@ -3,7 +3,7 @@
 
 use super::*;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU8};
 
 pub(super) fn cmd_reindex(roots: &[String]) -> Result<()> {
     // A running daemon holds the index writers and the state database, and the
@@ -305,7 +305,7 @@ pub(super) fn cmd_daemon() -> Result<()> {
         pending_content: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         unwatched_dirs: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
     };
-    stop_on_signal(control.commands.clone())?;
+    stop_on_signal(control.commands.clone(), control.activity.clone())?;
     // One versions store shared by the watcher (writes) and IPC (answers).
     let history = big_search::history::SharedHistory::new(big_search::history::History::open(
         &big_search_config::read().history,
@@ -329,7 +329,13 @@ pub(super) fn cmd_daemon() -> Result<()> {
     });
     spawn_watcher(&index, &content_index, &control, rx, &history, available)?;
     match mounts {
-        Ok((table, points)) => spawn_mount_watch(control.commands.clone(), started, table, points),
+        Ok((table, points)) => spawn_mount_watch(
+            control.commands.clone(),
+            control.activity.clone(),
+            started,
+            table,
+            points,
+        ),
         Err(e) => log::warn!("mounts are not followed: {e}"),
     }
 
@@ -356,7 +362,10 @@ const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// save heard in the last moments before a stop would never reach the
 /// versions worker, and the next start would take the file for one that
 /// arrived while nothing watched.
-fn stop_on_signal(commands: std::sync::mpsc::Sender<watch::WatchMessage>) -> Result<()> {
+fn stop_on_signal(
+    commands: std::sync::mpsc::Sender<watch::WatchMessage>,
+    activity: Arc<AtomicU8>,
+) -> Result<()> {
     let mut signals = signal_hook::iterator::Signals::new([
         signal_hook::consts::SIGTERM,
         signal_hook::consts::SIGINT,
@@ -367,7 +376,7 @@ fn stop_on_signal(commands: std::sync::mpsc::Sender<watch::WatchMessage>) -> Res
         .spawn(move || {
             if let Some(signal) = signals.forever().next() {
                 log::info!("stopping on signal {signal}");
-                stop(&commands, 0);
+                stop(&commands, &activity, 0);
             }
         })
         .context("start the stop thread")?;
@@ -376,9 +385,15 @@ fn stop_on_signal(commands: std::sync::mpsc::Sender<watch::WatchMessage>) -> Res
 
 /// Ask the watcher to apply what it heard and end the process with `status`;
 /// end it here after [`STOP_WAIT`] if the watcher has not.
-fn stop(commands: &std::sync::mpsc::Sender<watch::WatchMessage>, status: i32) -> ! {
-    // With the watcher gone after a failure there is nothing to wait for.
-    if commands.send(watch::WatchMessage::Stop(status)).is_ok() {
+fn stop(
+    commands: &std::sync::mpsc::Sender<watch::WatchMessage>,
+    activity: &AtomicU8,
+    status: i32,
+) -> ! {
+    let taken = commands.send(watch::WatchMessage::Stop(status)).is_ok();
+    // A watcher that took an earlier stop may still be saving versions; after a
+    // failure there is nothing to wait for.
+    if taken || activity.load(Ordering::Relaxed) != watch::ACTIVITY_FAILED {
         std::thread::sleep(STOP_WAIT);
         log::warn!("the watcher did not stop within {STOP_WAIT:?}; exiting without it");
     }
@@ -397,6 +412,7 @@ fn stop(commands: &std::sync::mpsc::Sender<watch::WatchMessage>, status: i32) ->
 /// new set.
 fn spawn_mount_watch(
     commands: std::sync::mpsc::Sender<watch::WatchMessage>,
+    activity: Arc<AtomicU8>,
     started: Vec<PathBuf>,
     mut table: mounts::MountTable,
     mut before: Vec<(PathBuf, u64)>,
@@ -419,7 +435,7 @@ fn spawn_mount_watch(
                     log::info!(
                         "a source came or went; stopping with status {EXIT_RESTART} for the service manager to start it again"
                     );
-                    stop(&commands, EXIT_RESTART);
+                    stop(&commands, &activity, EXIT_RESTART);
                 }
                 // The rules are compiled at a change inside a source: the
                 // watcher writes them at its start, after this thread began.
@@ -836,12 +852,17 @@ impl Drop for WatcherExitGuard {
         self.activity
             .store(watch::ACTIVITY_FAILED, std::sync::atomic::Ordering::Relaxed);
         // The batch it failed on may be lost: the next start walks.
-        let watch_list =
-            catalogue::State::load(&config::state_db_path(), catalogue::WATCH_NAMESPACE);
-        if let Err(e) = watch::forget_saved_run(&watch_list) {
-            log::error!("forget the saved folders: {e:#}");
-        }
+        let forget_run = || {
+            let watch_list =
+                catalogue::State::load(&config::state_db_path(), catalogue::WATCH_NAMESPACE);
+            if let Err(e) = watch::forget_saved_run(&watch_list) {
+                log::error!("forget the saved folders: {e:#}");
+            }
+        };
+        forget_run();
         std::thread::sleep(wait);
+        // Again: a disk full at the failure may have refused it.
+        forget_run();
         std::process::exit(1);
     }
 }

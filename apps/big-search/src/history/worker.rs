@@ -361,8 +361,8 @@ fn give_space_back(history: &SharedHistory, mut available: u64, cost: u64) -> Re
 }
 
 /// Run the versions worker until the sender goes away, then save what still
-/// waits, for at most [`WORK_BUDGET`]: no later start would find a document
-/// saved within [`QUIET_PERIOD`] of a stop.
+/// waits, for at most `WORK_BUDGET`: no later start would find a document
+/// saved within `QUIET_PERIOD` of a stop.
 ///
 /// Its own thread on purpose: the search must never wait for a version, and a
 /// failure here must never be able to stop the watcher.
@@ -498,7 +498,7 @@ fn note_change(history: &SharedHistory, path: &Path) {
     }
 }
 
-/// Save a version of each document, for at most [`WORK_BUDGET`]. True when at
+/// Save a version of each document, for at most `WORK_BUDGET`. True when at
 /// least one was kept.
 fn save_versions(history: &SharedHistory, mut documents: impl Iterator<Item = PathBuf>) -> bool {
     let mut kept_any = false;

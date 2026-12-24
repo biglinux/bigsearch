@@ -54,15 +54,12 @@ pub fn failure_wait() -> Duration {
 }
 
 pub fn activity_label(paused: bool, activity: u8) -> &'static str {
-    if paused {
-        "paused"
-    } else {
-        match activity {
-            ACTIVITY_INDEXING => "indexing",
-            ACTIVITY_BACKFILLING => "backfilling",
-            ACTIVITY_FAILED => "failed",
-            _ => "idle",
-        }
+    match activity {
+        ACTIVITY_FAILED => "failed",
+        _ if paused => "paused",
+        ACTIVITY_INDEXING => "indexing",
+        ACTIVITY_BACKFILLING => "backfilling",
+        _ => "idle",
     }
 }
 
@@ -384,7 +381,10 @@ impl WatchLoop<'_> {
             let handled = self.next_message().and_then(|message| self.handle(message));
             if let Err(error) = handled {
                 log::error!("indexing failed: {error:#}");
-                return self.outlast_failure();
+                return match self.stop_status {
+                    Some(status) => status,
+                    None => self.outlast_failure(),
+                };
             }
             if let Some(status) = self.stop_status {
                 return status;
@@ -392,14 +392,12 @@ impl WatchLoop<'_> {
         }
     }
 
-    /// Wait out [`failure_wait`] without indexing, or less when a stop, a
-    /// rescan or a rebuild asks for the new start. Saves still reach the
+    /// Wait out [`failure_wait`] without indexing, or less when a stop or a
+    /// rescan asks for the new start. Saves still reach the
     /// versions worker: the next start parks the rows of documents replaced
     /// while nothing listened.
     fn outlast_failure(mut self) -> i32 {
-        if let Err(error) = self.watches.forget_run() {
-            log::error!("forget the saved folders: {error:#}");
-        }
+        self.forget_failed_run();
         self.writer = None;
         self.content_writer = None;
         self.runtime
@@ -414,15 +412,24 @@ impl WatchLoop<'_> {
                     status = asked;
                     break;
                 }
-                Ok(WatchMessage::ControlCommand(
-                    WatchControlCommand::Rescan | WatchControlCommand::Rebuild,
-                ))
-                | Err(_) => break,
+                Ok(WatchMessage::ControlCommand(WatchControlCommand::Rescan)) | Err(_) => break,
                 Ok(_) => {}
             }
         }
         self.pass_on_saves();
+        // Again: a disk full at the failure may have refused it.
+        self.forget_failed_run();
+        // The versions worker is still to be joined: a second stop waits for it.
+        self.runtime
+            .activity
+            .store(ACTIVITY_IDLE, Ordering::Relaxed);
         status
+    }
+
+    fn forget_failed_run(&mut self) {
+        if let Err(error) = self.watches.forget_run() {
+            log::error!("forget the saved folders: {error:#}");
+        }
     }
 
     /// Hand what was heard to the versions worker and the origin store without
@@ -694,6 +701,10 @@ impl WatchLoop<'_> {
             .activity
             .store(ACTIVITY_INDEXING, Ordering::Relaxed);
         let deferred = self.wait_out_burst(Instant::now() + DEBOUNCE);
+        if let Some(WatchMessage::Stop(status)) = deferred {
+            // Known before the batch: its failure must not outlast the stop.
+            self.stop_status = Some(status);
+        }
         if let Some(batch) = self.heard.take() {
             self.apply_batch(batch)?;
         }

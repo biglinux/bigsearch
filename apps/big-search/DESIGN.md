@@ -640,8 +640,9 @@ daemon exits after 5 s without it.
 
 After a failure (a full disk, rules that cannot be read) the next start walks
 every source, so the daemon does not exit at once: it answers searches from the
-last commit for 5 more minutes, `status` says `failed`, and saves still reach
-the versions worker. A stop, a mounted source or `systemctl --user restart`
+last commit for 5 more minutes and `status` says `failed`. Saves still reach the
+versions worker, unless the start itself failed, before the folders were
+watched. A stop, a mounted source or `systemctl --user restart`
 ends the wait.
 
 The settings are conservative for old machines: `cache_size=-2048` (2 MiB),

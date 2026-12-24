@@ -316,8 +316,15 @@ pub(crate) fn reconcile_folder(
             .map(|source| source.path.clone())
             .filter(|source| source != folder && source.starts_with(folder)),
     );
-    let unrecorded = Unrecorded::MayExist;
-    reconcile_roots(writer, f, state, &roots, Some(folder), unrecorded, on_dir)
+    reconcile_roots(
+        writer,
+        f,
+        state,
+        &roots,
+        Some(folder),
+        Unrecorded::MayExist,
+        on_dir,
+    )
 }
 
 /// One pass over `roots`: walk the disk recording each entry's `(mtime, size)`,

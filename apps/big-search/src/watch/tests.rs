@@ -393,6 +393,35 @@ fn failed_index_passes_saves_on() {
     assert_eq!(kept, [during, after]);
 }
 
+/// Guards: recovery: a stop already taken ends the daemon with its own status,
+/// also when the batch before it fails.
+#[test]
+fn stop_outranks_failed_batch() {
+    let _lock = env_lock();
+    let base = scratch_dir("bs-watch-stop-failed");
+    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
+    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let _wait = EnvVarGuard::set("BIG_SEARCH_FAILURE_WAIT_MS", "1");
+    let roots = [base.join("docs")];
+    std::fs::create_dir_all(&roots[0]).unwrap();
+    let saved = roots[0].join("saved.odt");
+    std::fs::write(&saved, "saved").unwrap();
+    for wakes in [vec![], vec![WatchMessage::Heard]] {
+        let case = base.join(format!("case-{}", wakes.len()));
+        let (watch_loop, tx, _history_rx) = stopping_loop(&case, &roots);
+        rusqlite::Connection::open(case.join("state.db"))
+            .unwrap()
+            .execute_batch("DROP TABLE file_state")
+            .unwrap();
+        watch_loop.heard.hear(Ok(created(saved.clone())));
+        for wake in wakes {
+            tx.send(wake).unwrap();
+        }
+        tx.send(WatchMessage::Stop(75)).unwrap();
+        assert_eq!(watch_loop.run_until_stopped(), 75);
+    }
+}
+
 fn created(path: PathBuf) -> notify::Event {
     notify::Event::new(EventKind::Create(CreateKind::File)).add_path(path)
 }
