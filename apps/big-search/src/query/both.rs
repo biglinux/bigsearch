@@ -75,11 +75,7 @@ pub(crate) fn search_both(
 }
 
 /// Gives each name its body score, and takes the bodies found that way out of
-/// `body_only`.
-///
-/// The names are looked up in the content index rather than its documents
-/// read: a lookup costs a fraction of a stored document, and there are as many
-/// as names, not as many as files that hold a common word.
+/// `body_only`. A lookup by path costs a fraction of reading a stored document.
 fn join_bodies(
     names: Vec<(NameMatch, Hit)>,
     bodies: &tantivy::Searcher,

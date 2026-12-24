@@ -63,35 +63,12 @@ pub(super) fn ranked_names(
         unread = rest;
         let addresses: Vec<_> = batch.iter().map(|(_, addr)| *addr).collect();
         for (((score, _), _), doc) in batch.iter().zip(stored_documents(&searcher, &addresses)) {
-            let doc = doc?;
-            let Some(path) = doc.get_first(f.path).and_then(|v| v.as_str()) else {
+            let Some((quality, hit)) = name_hit(&doc?, &f, &words, *score) else {
                 continue;
             };
-            if seen_paths.contains(path) {
-                continue;
+            if seen_paths.insert(hit.path.clone()) {
+                ranked.push((quality, hit));
             }
-            let name = file_name(path);
-            // The grams only say the letters are there; this says how.
-            let Some(quality) = name_match(&name, &words) else {
-                continue;
-            };
-            seen_paths.insert(path.to_string());
-            let source = doc
-                .get_first(f.source)
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            ranked.push((
-                quality,
-                Hit {
-                    path: path.to_string(),
-                    name,
-                    score: *score,
-                    source,
-                    mime: stored_mime(&doc, &f),
-                    ..Default::default()
-                },
-            ));
             if ranked.len() >= limit {
                 break;
             }
@@ -101,6 +78,29 @@ pub(super) fn ranked_names(
     // shorter name first) stays.
     ranked.sort_by_key(|(quality, _)| std::cmp::Reverse(*quality));
     Ok(ranked)
+}
+
+/// The hit `doc` stores and how its name answers `words`; `None` when it does
+/// not: the grams only say the letters are there.
+fn name_hit(
+    doc: &TantivyDocument,
+    f: &crate::index::Fields,
+    words: &[String],
+    score: tantivy::Score,
+) -> Option<(NameMatch, Hit)> {
+    let stored = |field| doc.get_first(field).and_then(|value| value.as_str());
+    let path = stored(f.path)?;
+    let name = file_name(path);
+    let quality = name_match(&name, words)?;
+    let hit = Hit {
+        path: path.to_string(),
+        name,
+        score,
+        source: stored(f.source).unwrap_or_default().to_string(),
+        mime: stored_mime(doc, f),
+        ..Default::default()
+    };
+    Some((quality, hit))
 }
 
 /// The top `limit` matches of `query`, each with its score and the day of
