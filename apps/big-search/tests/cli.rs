@@ -235,6 +235,7 @@ fn reindex_root_absolute_and_checked() {
     );
     let missing = in_home(&["reindex", "no-such-folder"]);
     assert_eq!(missing.status.code(), Some(1));
+    assert_eq!(in_home(&["reindex", "docs/a.txt"]).status.code(), Some(1));
     // Only docs/a.txt: the entries strictly under the root.
     assert_eq!(run(&home, &xdg_storage_home, &["count"]), "1");
 }
@@ -312,5 +313,51 @@ fn versions_without_service_named() {
         assert_eq!(output.status.code(), Some(1), "{command}");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("daemon"), "{command}: {stderr}");
+    }
+}
+
+/// An argument a command does not take is refused, never dropped: `rebuild
+/// Documents` would otherwise rebuild everything.
+#[test]
+fn stray_arguments_refused() {
+    let base = scratch::scratch_dir("bs-cli-stray");
+    let (home, data) = (base.join("home"), base.join("data"));
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(data.join("run")).unwrap();
+    for args in [
+        &["daemon", "x"][..],
+        &["rebuild", "Documents"],
+        &["status", "extra"],
+        &["-n", "abc", "x"],
+        &["list", "--under"],
+        &["x", "-e"],
+    ] {
+        let output = big_search(&home, &data, args).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(
+            stderr.contains("takes no argument") || stderr.contains("needs a"),
+            "{args:?}: {stderr}"
+        );
+    }
+    assert!(run(&home, &data, &["daemon", "--help"]).contains("Usage"));
+}
+
+/// A session without a runtime directory (cron, `su`) searches the index.
+#[test]
+fn search_without_runtime_directory() {
+    let base = scratch::scratch_dir("bs-cli-no-runtime");
+    let (home, data) = (base.join("home"), base.join("data"));
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&data).unwrap();
+    fs::write(home.join("alpha.txt"), "zebra").unwrap();
+    run(&home, &data, &["reindex"]);
+    for args in [&["alpha"][..], &["content", "zebra"]] {
+        let output = big_search(&home, &data, args)
+            .env_remove("XDG_RUNTIME_DIR")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("alpha.txt"));
     }
 }

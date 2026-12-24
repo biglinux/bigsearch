@@ -182,6 +182,14 @@ fn cli_exposes_origin_commands() {
     assert!(origin.contains("label: Created by Text Editor"), "{origin}");
     assert!(origin.contains("source_app: big-text-editor"), "{origin}");
 
+    // Read against the caller's folder, not the daemon's.
+    let relative = daemon::env_cmd(&["origin", "note.txt"], &home, &xdg_storage_home, &run)
+        .current_dir(home.join("docs"))
+        .output()
+        .unwrap();
+    let relative = String::from_utf8_lossy(&relative.stdout);
+    assert!(relative.contains("kind: app_created"), "{relative}");
+
     let query = run_stdout(&["--origin", "note"], &home, &xdg_storage_home, &run);
     assert!(query.contains("note.txt"), "{query}");
     assert!(query.contains("origin: Created by Text Editor"), "{query}");
