@@ -666,6 +666,25 @@ mod tests {
         );
     }
 
+    /// Git matches bytes, so a line in another encoding leaves the others in
+    /// force.
+    #[test]
+    fn ignore_file_survives_bad_bytes_and_size() {
+        let base = scratch_dir("lsearch-scan-ignore-bytes");
+        std::fs::create_dir(base.join(".git")).unwrap();
+        std::fs::write(base.join(".gitignore"), b"# n\xe3o\n*.key\r\n").unwrap();
+        assert!(repo_ignored(&base.join("a.key"), false));
+
+        // The rules before the limit apply; the line it cuts does not.
+        let mut long = b"*.key\n".to_vec();
+        long.extend(b"#\n".repeat(128 * 1024 - 4));
+        long.extend(b"*.txt\n");
+        std::fs::write(base.join(".gitignore"), long).unwrap();
+        assert!(repo_ignored(&base.join("a.key"), false));
+        assert!(!repo_ignored(&base.join("a.t"), false));
+        assert!(!repo_ignored(&base.join("a.txt"), false));
+    }
+
     /// gitignore(5): git does not follow a link when it reads a `.gitignore`.
     #[test]
     fn linked_gitignore_is_not_read() {

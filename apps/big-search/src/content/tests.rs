@@ -563,6 +563,22 @@ fn catalog_pass_indexes_every_batch() {
     );
 }
 
+/// The text is read once: by the extension, or by what the bytes are when the
+/// extension is wrong.
+#[test]
+fn document_text_indexed_once() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let dir = crate::test_env::scratch_dir("lsearch-body-once");
+    let page = "<!DOCTYPE html><html><body>segredo</body></html>";
+    for name in ["page.html", "page", "page.docx", "page.doc"] {
+        let path = dir.join(name);
+        std::fs::write(&path, page).unwrap();
+        let body = extract_body(&path).unwrap_or_default();
+        assert_eq!(body.matches("segredo").count(), 1, "{name}: {body:?}");
+        assert!(!body.contains("<body>"), "{name}: {body:?}");
+    }
+}
+
 #[test]
 fn body_upsert_keeps_one_document() {
     let base = crate::test_env::scratch_dir("lsearch-content");

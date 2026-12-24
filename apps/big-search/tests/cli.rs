@@ -344,16 +344,23 @@ fn stray_arguments_refused() {
 }
 
 /// README: files on an unplugged removable disk stay searchable, whether its
-/// folder is left empty or goes away with it.
+/// folder is left empty or goes away with it, and named directly or by a link.
 #[test]
 fn reindex_keeps_unplugged_source() {
-    for (follow, folder_stays) in [(false, true), (false, false), (true, true), (true, false)] {
-        let base = scratch::scratch_dir(&format!("bs-cli-unplugged-{follow}-{folder_stays}"));
+    for case in 0..8 {
+        let (follow, folder_stays, linked) = (case & 1 == 0, case & 2 == 0, case & 4 == 0);
+        let base = scratch::scratch_dir(&format!("bs-cli-unplugged-{case}"));
         let (home, data) = (base.join("home"), base.join("data"));
         let disk = base.join("media/BACKUP");
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&disk).unwrap();
         fs::write(disk.join("zebrafish.txt"), "aquarium").unwrap();
+        let source = if linked {
+            std::os::unix::fs::symlink("media/BACKUP", base.join("Backup")).unwrap();
+            base.join("Backup")
+        } else {
+            disk.clone()
+        };
         let config_home = data.join("cfg");
         fs::create_dir_all(config_home.join("big-search")).unwrap();
         fs::write(
@@ -361,7 +368,7 @@ fn reindex_keeps_unplugged_source() {
             format!(
                 "[[source]]\npath = \"{}\"\n\n[[source]]\npath = \"{}\"\nremovable = true\nfollow_symlinks = {follow}\n",
                 home.display(),
-                disk.display()
+                source.display()
             ),
         )
         .unwrap();
@@ -375,10 +382,31 @@ fn reindex_keeps_unplugged_source() {
         for args in [&["zebrafish"][..], &["content", "aquarium"]] {
             assert!(
                 run(&home, &data, args).contains("zebrafish.txt"),
-                "follow_symlinks {follow}, folder stays {folder_stays}: {args:?}"
+                "follow_symlinks {follow}, folder stays {folder_stays}, linked {linked}: {args:?}"
             );
         }
     }
+}
+
+/// With no rules written yet, a service that cannot read the user's own must
+/// not index what they, or the built-in ones, exclude.
+#[test]
+fn first_start_needs_ignore_rules() {
+    let base = scratch::scratch_dir("bs-cli-first-rules");
+    let (home, data) = (base.join("home"), base.join("data"));
+    fs::create_dir_all(home.join("node_modules")).unwrap();
+    fs::create_dir_all(data.join("run")).unwrap();
+    fs::create_dir_all(data.join("cfg/big-search/ignore")).unwrap();
+    let mut service = daemon::KillOnDrop(big_search(&home, &data, &["daemon"]).spawn().unwrap());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = service.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(std::time::Instant::now() < deadline, "the service runs");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(1));
 }
 
 /// A session without a runtime directory (cron, `su`) searches the index.

@@ -1,5 +1,5 @@
 //! Content extraction. Plain text in-process; PDF via a `pdftotext` subprocess
-//! (argv array, hard wall-clock timeout, capped output), which is faster and
+//! (argv array, CPU-time limit, capped output), which is faster and
 //! lighter than in-process Rust PDF libraries (DESIGN.md, "Extraction").
 //! Word 97-2003 `.doc` the same way through `antiword`.
 mod epub;
@@ -136,8 +136,8 @@ fn read_titled(path: &Path, ext: &str) -> Option<(String, Option<String>)> {
 }
 
 /// A `.doc` by what it holds: a Word 97-2003 file (OLE2) through `antiword`,
-/// RTF, which Word also saves under `.doc` and `antiword` refuses, or plain text
-/// (old README-style `.doc` files).
+/// RTF, which Word also saves under `.doc` and `antiword` refuses, a web page, as
+/// web applications export reports, or plain text (old README-style `.doc` files).
 fn read_doc(path: &Path) -> Option<(String, Option<String>)> {
     if exceeds_input_cap(path) {
         return None;
@@ -149,7 +149,18 @@ fn read_doc(path: &Path) -> Option<(String, Option<String>)> {
     } else if magic.starts_with(b"{\\rtf") {
         rtf_text(&read_capped_bytes(path)?)
     } else {
-        read_text(path).map(|text| (text, None))
+        let text = read_text(path)?;
+        let opening = text.trim_start().as_bytes();
+        let is_page = [&b"<!doctype html"[..], b"<html"].iter().any(|tag| {
+            opening
+                .get(..tag.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(tag))
+        });
+        Some(if is_page {
+            (html_text(&text), html_element(&text, "title"))
+        } else {
+            (text, None)
+        })
     }
 }
 

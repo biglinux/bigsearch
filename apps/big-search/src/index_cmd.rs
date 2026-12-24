@@ -599,6 +599,10 @@ fn startup_sync(
 fn run_fingerprint(roots: &[PathBuf]) -> Option<i64> {
     let rules = match scan::write_effective_ignore() {
         Ok(rules) => rules,
+        // With no rules written before, a walk would index what they exclude.
+        Err(e) if !config::effective_ignore().exists() => {
+            exit_for_restart(&e.context("ignore rules"))
+        }
         Err(e) => {
             log::warn!("ignore file: {e:#}");
             return None;

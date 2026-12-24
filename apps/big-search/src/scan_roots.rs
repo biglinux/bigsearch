@@ -19,6 +19,45 @@ pub(crate) enum MountKind {
     Unknown,
 }
 
+/// Links followed while resolving a path by hand, as many as the kernel does.
+const MAX_LINKS: usize = 40;
+
+/// The real path of a source, under which its rows are stored. That of an
+/// unplugged one, whose folder is gone, is what its links and the folders still
+/// there make of it, so that its rows are known to be offline.
+pub(crate) fn resolved(path: &Path) -> PathBuf {
+    let (mut head, mut gone) = (path.to_path_buf(), PathBuf::new());
+    let mut links = 0;
+    loop {
+        if let Ok(real) = std::fs::canonicalize(&head) {
+            return if gone.as_os_str().is_empty() {
+                real
+            } else {
+                real.join(gone)
+            };
+        }
+        let Some(parent) = head.parent() else {
+            return path.to_path_buf();
+        };
+        if let Ok(target) = std::fs::read_link(&head)
+            && links < MAX_LINKS
+        {
+            links += 1;
+            head = parent.join(target);
+            continue;
+        }
+        let Some(name) = head.file_name() else {
+            return path.to_path_buf();
+        };
+        gone = if gone.as_os_str().is_empty() {
+            PathBuf::from(name)
+        } else {
+            Path::new(name).join(gone)
+        };
+        head = parent.to_path_buf();
+    }
+}
+
 /// Expand a base root set for symlink-aware scanning. The walk itself never
 /// follows symlinks, so deep links and loops are left alone. Only top-level links
 /// under a configured root are evaluated, and the target policy decides which
@@ -42,9 +81,7 @@ fn resolve_roots_with_mount_classifier(
     }
     let mut targets: Vec<PathBuf> = Vec::new();
     for root in base {
-        // The folder of an unplugged source does not resolve; the source stays,
-        // as configured, so that its rows are known to be offline.
-        targets.push(std::fs::canonicalize(root).unwrap_or_else(|_| root.clone()));
+        targets.push(resolved(root));
         let Ok(entries) = std::fs::read_dir(root) else {
             continue;
         };

@@ -273,7 +273,7 @@ fn spawn_capped(
 
 /// Wall-clock deadline for one extraction subprocess, enforced through a pidfd:
 /// a watcher thread polls the pidfd and SIGKILLs on expiry, unless the child
-/// used CPU meanwhile: one kept waiting on a busy machine is left to
+/// ran or waited for a CPU meanwhile: one kept waiting on a busy machine is left to
 /// `RLIMIT_CPU`. The pidfd is a stable handle to that exact process: the
 /// liveness wait cannot race a recycled PID, and the poll wakes as soon as the
 /// child exits. On expiry the whole process group is killed, as
@@ -316,33 +316,43 @@ impl SubprocessDeadline {
     }
 }
 
-/// CPU time `pid` has used, or `None` when it cannot be read.
-fn cpu_time_used(pid: libc::pid_t) -> Option<Duration> {
-    let mut clock: libc::clockid_t = 0;
-    // SAFETY: writes one clockid_t to a live local.
-    if unsafe { libc::clock_getcpuclockid(pid, &mut clock) } != 0 {
-        return None;
-    }
-    let mut used = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: writes one timespec to a live local.
-    if unsafe { libc::clock_gettime(clock, &mut used) } != 0 {
-        return None;
-    }
-    Some(Duration::new(
-        u64::try_from(used.tv_sec).ok()?,
-        u32::try_from(used.tv_nsec).ok()?,
+/// What the scheduler says of a process: the time it has run plus the time it
+/// has waited for a CPU, and whether it wants one at this moment. `None` once it
+/// is gone. Its first thread alone, all an extractor has.
+fn scheduled(pid: libc::pid_t) -> Option<(Duration, bool)> {
+    let stats = std::fs::read_to_string(format!("/proc/{pid}/schedstat")).ok()?;
+    let nanoseconds = stats
+        .split_whitespace()
+        .take(2)
+        .map(|field| field.parse::<u64>().ok())
+        .sum::<Option<u64>>()?;
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The state follows the name, which may itself hold a parenthesis.
+    let (_, after_name) = stat.rsplit_once(") ")?;
+    Some((
+        Duration::from_nanos(nanoseconds),
+        after_name.starts_with('R'),
     ))
 }
 
+/// Whether the process of `pidfd` has exited, asked without waiting.
+fn has_exited(pidfd: libc::c_int) -> bool {
+    let mut fds = libc::pollfd {
+        fd: pidfd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: poll on one valid pidfd; the buffer outlives the call.
+    unsafe { libc::poll(&mut fds, 1, 0) > 0 }
+}
+
 /// The watchdog thread body: SIGKILL the child's process group when a `timeout`
-/// passes in which it used under a hundredth of that in CPU time, then close
-/// the pidfd it owns. Work at that rate or above ends at `RLIMIT_CPU`.
+/// passes in which it neither ran nor waited for a CPU for a hundredth of that,
+/// then close the pidfd it owns. One that runs, however slowly, ends at
+/// `RLIMIT_CPU`.
 fn watch_deadline(pidfd: libc::c_int, child_pid: libc::pid_t, timeout: Duration) {
     let mut deadline = std::time::Instant::now() + timeout;
-    let mut used_before = Duration::ZERO;
+    let mut scheduled_before = Duration::ZERO;
     loop {
         let remaining_ms = deadline
             .saturating_duration_since(std::time::Instant::now())
@@ -356,20 +366,20 @@ fn watch_deadline(pidfd: libc::c_int, child_pid: libc::pid_t, timeout: Duration)
         // SAFETY: poll on one valid pidfd; the buffer outlives the call.
         let rc = unsafe { libc::poll(&mut fds, 1, remaining_ms) };
         if rc == 0 {
-            if let Some(used) = cpu_time_used(child_pid)
-                && used.saturating_sub(used_before) >= timeout / 100
+            if let Some((scheduled, wants_cpu)) = scheduled(child_pid)
+                && (wants_cpu || scheduled.saturating_sub(scheduled_before) >= timeout / 100)
             {
-                used_before = used;
+                scheduled_before = scheduled;
                 deadline = std::time::Instant::now() + timeout;
                 continue;
             }
+            if has_exited(pidfd) {
+                break;
+            }
             log::warn!("stopped a document extractor hung for {timeout:?}");
-            // Deadline reached and the child still runs (the pidfd is not
-            // readable), so it is unreaped and its process group id (the
-            // child's own pid) is still valid: group-kill cannot hit a
-            // recycled pid. Also signal through the pidfd for certainty.
-            // SAFETY: kill(-pgid) on the live child's group; the pidfd
-            // signal targets exactly the process the fd was opened for.
+            // SAFETY: plain integers. The child was alive an instant ago, and
+            // its pid, also its group's, is handed out again only after every
+            // other pid; the pidfd names exactly that process.
             unsafe {
                 libc::kill(-child_pid, libc::SIGKILL);
                 libc::syscall(
@@ -390,8 +400,7 @@ fn watch_deadline(pidfd: libc::c_int, child_pid: libc::pid_t, timeout: Duration)
             log::warn!("PDF deadline watchdog poll failed: {error}");
             // Fail closed: if the deadline mechanism itself becomes
             // unusable, terminate the exact child and its helpers.
-            // SAFETY: same live process-group/pidfd invariants as
-            // the timeout branch above.
+            // SAFETY: as in the timeout branch above.
             unsafe {
                 libc::kill(-child_pid, libc::SIGKILL);
                 libc::syscall(
@@ -650,7 +659,7 @@ mod tests {
     fn slow_extractor_outlives_deadline() {
         let text = with_fake_pdftotext(
             "pdfslow",
-            "#!/bin/sh\nfor pause in 1 2 3 4 5 6 7 8; do\n  i=0; while [ $i -lt 40000 ]; do i=$((i+1)); done\n  sleep 1\ndone\necho 'last page'\n",
+            "#!/bin/bash\nfor pause in 1 2 3 4 5 6 7 8; do\n  i=0; while [ $i -lt 10000 ]; do i=$((i+1)); done\n  sleep 1\ndone\necho 'last page'\n",
             read_pdf,
         );
         assert_eq!(text.as_deref(), Some("last page\n"));

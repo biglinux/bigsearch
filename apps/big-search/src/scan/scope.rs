@@ -5,7 +5,7 @@ use crate::extract::{open_regular, open_regular_with};
 use anyhow::{Context, Result};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::ffi::OsStr;
-use std::io::{BufRead as _, BufReader, Read as _};
+use std::io::Read as _;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -107,7 +107,8 @@ pub fn seed_user_ignore() {
 /// # Errors
 ///
 /// Returns an error when the file or its folder cannot be written, and when
-/// the user's file exists but cannot be read: the rules written before stay.
+/// the user's file exists but cannot be read: the rules written before, if any,
+/// stay.
 pub fn write_effective_ignore() -> Result<String> {
     let path = crate::config::effective_ignore();
     if let Some(parent) = path.parent() {
@@ -419,20 +420,36 @@ fn first_opinion(files: &[Arc<Gitignore>], path: &Path, is_dir: bool) -> Option<
         .map(|matched| matched.is_ignore())
 }
 
+/// Longest ignore file read. Compiled rules take many times the memory of their
+/// text, and any folder scanned may hold such a file.
+const MAX_IGNORE_FILE_BYTES: u64 = 256 * 1024;
+
 /// The rules of an ignore file, opened with `flags` and matched below `dir`;
 /// `None` when there is no such file or it holds no rule.
 fn read_ignore_file(dir: &Path, file: &Path, flags: libc::c_int) -> Option<Arc<Gitignore>> {
-    let opened = open_regular_with(file, flags).ok()?;
+    let mut bytes = Vec::new();
+    let read = open_regular_with(file, flags)
+        .ok()?
+        .take(MAX_IGNORE_FILE_BYTES + 1)
+        .read_to_end(&mut bytes);
+    if let Err(error) = read {
+        log::warn!("{}: {error}", file.display());
+    }
+    if bytes.len() as u64 > MAX_IGNORE_FILE_BYTES {
+        log::warn!(
+            "{}: only the rules in its first {} KiB apply",
+            file.display(),
+            MAX_IGNORE_FILE_BYTES / 1024
+        );
+        // The line the limit cuts would be another rule.
+        bytes.truncate(memchr::memrchr(b'\n', &bytes).unwrap_or(0));
+    }
+    // A byte that is not UTF-8 spoils its own line, not the others.
+    let rules = String::from_utf8_lossy(&bytes);
     let mut builder = GitignoreBuilder::new(dir);
-    for (number, line) in BufReader::new(opened).lines().enumerate() {
-        let Ok(line) = line else { break };
-        let rule = if number == 0 {
-            line.trim_prefix('\u{feff}')
-        } else {
-            &line
-        };
+    for line in rules.trim_prefix('\u{feff}').lines() {
         // A line that does not parse leaves the others in force.
-        let _ = builder.add_line(None, rule);
+        let _ = builder.add_line(None, line);
     }
     builder
         .build()

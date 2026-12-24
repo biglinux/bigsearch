@@ -20,25 +20,27 @@ pub(super) fn read_epub(path: &Path) -> Option<(String, Option<String>)> {
     }
     let mut zip = open_archive(path)?;
     let cap = max_extract_bytes();
-    let mut part = |name: &str, limit: usize| -> Option<String> {
+    // Chapters of markup alone yield no text, so the output cap never stops a
+    // spine of them; this bounds what the whole book may inflate, a part that
+    // turns out damaged included.
+    let mut inflate_budget = cap.saturating_mul(4);
+    let mut part = |name: &str| -> Option<String> {
         let mut entry = zip_entry(&mut zip, name).ok()?;
         let mut bytes = Vec::new();
-        entry
+        let read = entry
             .by_ref()
-            .take(limit as u64)
-            .read_to_end(&mut bytes)
-            .ok()?;
+            .take(cap.min(inflate_budget) as u64)
+            .read_to_end(&mut bytes);
+        inflate_budget -= bytes.len();
+        read.ok()?;
         Some(crate::extract::lossy_utf8(bytes))
     };
-    let container = part("META-INF/container.xml", cap)?;
+    let container = part("META-INF/container.xml")?;
     let opf_path = epub_package(container.as_bytes())?;
-    let opf = part(&opf_path, cap)?;
+    let opf = part(&opf_path)?;
     let base = opf_path.rsplit_once('/').map_or("", |(dir, _)| dir);
     let (title, spine) = epub_spine(opf.as_bytes());
     let mut text = String::new();
-    // Chapters of markup alone yield no text, so the output cap never stops a
-    // spine of them; this bounds what the whole book may inflate.
-    let mut inflate_budget = cap.saturating_mul(2);
     let mut seen = std::collections::HashSet::new();
     for href in &spine {
         if !seen.insert(href.as_str()) {
@@ -49,12 +51,11 @@ pub(super) fn read_epub(path: &Path) -> Option<(String, Option<String>)> {
         } else {
             format!("{base}/{}", percent_decoded(href))
         };
-        if let Some(chapter) = part(&name, cap.min(inflate_budget)) {
-            inflate_budget -= chapter.len().min(inflate_budget);
+        if let Some(chapter) = part(&name) {
             text.push_str(&html_text(&chapter));
             text.push('\n');
         }
-        if text.len() >= cap || inflate_budget == 0 {
+        if text.len() >= cap {
             truncate_to_char_boundary(&mut text, cap);
             break;
         }

@@ -124,6 +124,17 @@ fn html_text_keeps_text_and_drops_comments() {
         ("x<!--->y", "xy"),
         ("x<!-- never closed <p>y</p>", "x"),
         ("don&#146;t &#x80;5 &#129;", "don\u{2019}t \u{20ac}5 \u{81}"),
+        ("a<!-- x --!>b", "ab"),
+        (
+            "<title>Using <!-- in HTML</title><p>body",
+            "\nUsing <!-- in HTML\n\nbody",
+        ),
+        ("<textarea><!--</textarea>c", " <!-- c"),
+        (
+            "&#0;&#xD800;&#x110000;&#99999999999;",
+            "\u{fffd}\u{fffd}\u{fffd}\u{fffd}",
+        ),
+        ("&#+65; &#x; &#;", "&#+65; &#x; &#;"),
         ("&#159;&#160;&#127;", "\u{178}\u{a0}\u{7f}"),
     ] {
         assert_eq!(html_text(html), text, "{html}");
@@ -423,6 +434,24 @@ fn epub_reads_spine_in_order() {
     );
     assert!(
         first < second && text.contains("Uma noite destas…"),
+        "{text:?}"
+    );
+}
+
+/// A web page exported as a Word file, as web applications do.
+#[test]
+fn html_in_doc_file_reads_as_page() {
+    let dir = temporary_extract_dir("htmldoc");
+    let path = dir.join("relatorio.doc");
+    std::fs::write(
+        &path,
+        "\n<HTML xmlns:o=\"x\"><title>Notas</title><p>segredo</p></HTML>",
+    )
+    .unwrap();
+    let (text, title) = read_doc(&path).unwrap();
+    assert_eq!(title.as_deref(), Some("Notas"));
+    assert!(
+        text.contains("segredo") && !text.contains("xmlns"),
         "{text:?}"
     );
 }

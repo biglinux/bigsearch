@@ -582,8 +582,7 @@ fn expand_source_configuration(
 }
 
 fn resolve(source_configuration: SourceConfiguration, defaults: &Defaults) -> Source {
-    let path =
-        std::fs::canonicalize(&source_configuration.path).unwrap_or(source_configuration.path);
+    let path = crate::scan_roots::resolved(&source_configuration.path);
     let (uuid, label) = device_uuid_label(&path);
     let id = uuid.unwrap_or_else(|| path.to_string_lossy().into_owned());
     let name = source_configuration.name.or(label).unwrap_or_else(|| {

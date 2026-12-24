@@ -55,6 +55,24 @@ const BLOCK_TAG_OPENINGS: &[&[u8]] = &[
 /// lowercase.
 const SKIPPED_ELEMENTS: [(&[u8], &[u8]); 2] = [(b"<script", b"</script"), (b"<style", b"</style")];
 
+/// Elements whose content holds no markup, by opening, cut to the bytes
+/// compared, and closing prefix, lowercase.
+const PLAIN_TEXT_ELEMENTS: [(&[u8], &[u8]); 2] =
+    [(b"<title", b"</title"), (b"<textare", b"</textarea")];
+
+/// Where the comment opened at `open` ends: past `-->` or `--!>`, whose dashes
+/// `<!--` may share, or at the end of the page when nothing closes it.
+fn comment_end(bytes: &[u8], open: usize) -> usize {
+    let dashes = open + 2;
+    memchr::memchr_iter(b'>', &bytes[dashes..])
+        .map(|i| dashes + i)
+        .find(|&end| {
+            let inside = &bytes[dashes..end];
+            inside.ends_with(b"--") || (inside.len() > 4 && inside.ends_with(b"--!"))
+        })
+        .map_or(bytes.len(), |end| end + 1)
+}
+
 /// First position of `needle` in `haystack`, ASCII case ignored. The first
 /// byte of `needle` has no case, so a byte search finds every candidate.
 fn find_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -76,23 +94,22 @@ pub fn html_text(html: &str) -> String {
     // What is kept is cut from the page, so its length nearly always fits.
     let mut out = String::with_capacity(html.len());
     let mut at = 0;
+    // Where the title or text area being read ends: no comment opens inside.
+    let mut plain_until = 0;
     while let Some(open) = memchr::memchr(b'<', &bytes[at..]).map(|i| at + i) {
+        let is_comment = bytes[open..].starts_with(b"<!--");
         // Only these open markup; any other `<` is text, as in `a < b`.
-        if !bytes
+        let is_markup = bytes
             .get(open + 1)
-            .is_some_and(|&next| next.is_ascii_alphabetic() || matches!(next, b'/' | b'!' | b'?'))
-        {
+            .is_some_and(|&next| next.is_ascii_alphabetic() || matches!(next, b'/' | b'!' | b'?'));
+        if !is_markup || (is_comment && open < plain_until) {
             out.push_str(&html[at..=open]);
             at = open + 1;
             continue;
         }
         out.push_str(&html[at..open]);
-        if bytes[open..].starts_with(b"<!--") {
-            // The dashes may be shared, as in `<!-->`; an unclosed comment runs
-            // to the end.
-            let dashes = open + 2;
-            at = memchr::memmem::find(&bytes[dashes..], b"-->")
-                .map_or(html.len(), |i| dashes + i + 3);
+        if is_comment {
+            at = comment_end(bytes, open);
             continue;
         }
         let tag_end = memchr::memchr(b'>', &bytes[open..]).map_or(html.len(), |i| open + i + 1);
@@ -111,6 +128,12 @@ pub fn html_text(html: &str) -> String {
                     .map_or(html.len(), |i| tag_end + i)
             })
         });
+        for (opening, closing) in PLAIN_TEXT_ELEMENTS {
+            if open >= plain_until && head.starts_with(opening) {
+                plain_until = find_ignore_ascii_case(&bytes[tag_end..], closing)
+                    .map_or(html.len(), |i| tag_end + i);
+            }
+        }
         let block = BLOCK_TAG_OPENINGS
             .iter()
             .any(|opening| head.starts_with(opening));
@@ -214,13 +237,20 @@ fn push_entity(entity: &str, out: &mut String) -> bool {
         return true;
     }
     if let Some(number) = entity.strip_prefix('#') {
-        let code = match number.strip_prefix(['x', 'X']) {
-            Some(hex) => u32::from_str_radix(hex, 16).ok(),
-            None => number.parse().ok(),
+        let (digits, radix) = match number.strip_prefix(['x', 'X']) {
+            Some(hex) => (hex, 16),
+            None => (number, 10),
         };
-        let Some(c) = code.map(windows_1252_reference).and_then(char::from_u32) else {
+        if digits.is_empty() || !digits.chars().all(|digit| digit.is_digit(radix)) {
             return false;
-        };
+        }
+        // HTML reads NUL, a surrogate and a number past Unicode as U+FFFD.
+        let c = u32::from_str_radix(digits, radix)
+            .ok()
+            .map(windows_1252_reference)
+            .filter(|&code| code != 0)
+            .and_then(char::from_u32)
+            .unwrap_or(char::REPLACEMENT_CHARACTER);
         out.push(c);
         return true;
     }

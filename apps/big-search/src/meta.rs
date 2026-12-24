@@ -221,9 +221,9 @@ pub fn normalize_tag(tag: &str) -> String {
 /// `None` when nothing applies. Indexed into `body`, so `big-search content
 /// <artist|1920x1080|video|…>` finds it.
 ///
-/// `with_content` is the source's content policy: an extension-less document
-/// found by sniffing has its text read only when that policy is on.
-pub fn metadata_text(path: &Path, with_content: bool) -> Option<String> {
+/// `with_text` asks for the text of a document found by sniffing: when the
+/// source's content policy is on and its extension gave none.
+pub fn metadata_text(path: &Path, with_text: bool) -> Option<String> {
     let metadata_config = config();
     if !metadata_config.any {
         return None;
@@ -259,11 +259,12 @@ pub fn metadata_text(path: &Path, with_content: bool) -> Option<String> {
         Kind::Audio if metadata_config.audio => parts.extend(media_text(path)),
         Kind::Video if metadata_config.video => parts.extend(media_text(path)),
         Kind::Image if metadata_config.image => parts.extend(image_text(path)),
-        // Extension-less document found by sniffing → extract its text so it is
-        // searchable like a normally-suffixed file would be. The text of a
-        // content path is already read by its extension.
-        Kind::Document if with_content && !crate::extract::is_content_path(path) => {
+        // Document found by sniffing → extract its text so it is searchable
+        // like a normally-suffixed file would be. A `.pdf` that is one was read
+        // by its extension, and has no text layer.
+        Kind::Document if with_text => {
             if let Some(mime) = sniffed_mime.as_deref()
+                && !(mime == "application/pdf" && ext.as_deref() == Some("pdf"))
                 && let Some(text) = crate::extract::content_for_mime(path, mime)
             {
                 parts.push(text);
@@ -480,27 +481,16 @@ mod tests {
         assert_eq!(text.len(), 1 << 20);
     }
 
-    /// A page found by its extension was read as content: its text here would be
-    /// extracted and indexed twice.
-    #[test]
-    fn content_path_text_not_repeated() {
-        let dir = crate::test_env::scratch_dir("bsmeta-once");
-        let page = "<!DOCTYPE html><html><body>segredo</body></html>";
-        for (name, repeated) in [("page.html", false), ("page", true)] {
-            let path = dir.join(name);
-            std::fs::write(&path, page).unwrap();
-            let text = metadata_text(&path, true).unwrap_or_default();
-            assert_eq!(text.contains("segredo"), repeated, "{name}: {text:?}");
-        }
-    }
-
     #[test]
     fn tag_kept_past_size_cap() {
         let dir = crate::test_env::scratch_dir("bsmeta-large-tagged");
         let path = dir.join("viagem.mp4");
         let file = std::fs::File::create(&path).unwrap();
         file.set_len(config().max_bytes + 1).unwrap();
-        assert!(tag_tests::write_xattr(&path, TAGS_XATTR, b"ferias"));
+        if !tag_tests::write_xattr(&path, TAGS_XATTR, b"ferias") {
+            eprintln!("skipped: no user attributes on this filesystem");
+            return;
+        }
         assert_eq!(metadata_text(&path, true).as_deref(), Some("xdgtagferias"));
     }
 
