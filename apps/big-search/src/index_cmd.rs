@@ -6,14 +6,15 @@ use super::*;
 pub(super) fn cmd_reindex(roots: &[String]) -> Result<()> {
     // A running daemon holds the index writers and the state database, and the
     // recovery below deletes index files from under them.
-    let _index_lock = acquire_index_lock()?.with_context(|| {
-        if daemon_listens() {
-            "the big-search service is running; use `big-search rebuild` instead, \
-             or stop the service first"
-        } else {
-            "another reindex is running, or the service is starting; try again when it is done"
-        }
-    })?;
+    let index_lock = acquire_index_lock()?;
+    anyhow::ensure!(
+        !daemon_listens(),
+        "the big-search service is running; use `big-search rebuild` instead, \
+         or stop the service first"
+    );
+    let _index_lock = index_lock.context(
+        "another reindex is running, or the service is starting; try again when it is done",
+    )?;
     // Resolved before anything is deleted: a mistyped root must not empty the
     // index, and a relative one would store paths only this folder can read.
     let explicit_roots = roots
@@ -244,7 +245,9 @@ fn acquire_index_lock() -> Result<Option<std::fs::File>> {
 }
 
 /// Whether a daemon of this session accepts connections, as the kernel lists
-/// its socket: the unit lets the daemon connect to none.
+/// its socket: the unit lets the daemon connect to none. Asked beside the lock,
+/// which a daemon of an earlier version, still running after an upgrade, holds
+/// elsewhere.
 fn daemon_listens() -> bool {
     /// `__SO_ACCEPTCON`, the flags of a socket that listens.
     const LISTENS: &str = "00010000";
@@ -273,14 +276,14 @@ pub(super) fn cmd_daemon() -> Result<()> {
         .context("this session has no XDG_RUNTIME_DIR; refusing to serve from /tmp")?;
     // A second daemon must refuse, not steal the socket and deadlock the watcher
     // on the Tantivy writer lock. Held for the whole run.
-    let Some(_index_lock) = acquire_index_lock()? else {
-        if daemon_listens() {
-            log::info!("another big-search daemon is already running; exiting");
-            return Ok(());
-        }
-        // An error, so the unit starts again until the reindex is done.
-        anyhow::bail!("a reindex holds the indexes, or another daemon is starting");
-    };
+    let index_lock = acquire_index_lock()?;
+    if daemon_listens() {
+        log::info!("another big-search daemon is already running; exiting");
+        return Ok(());
+    }
+    // An error, so the unit starts again until the reindex is done.
+    let _index_lock =
+        index_lock.context("a reindex holds the indexes, or another daemon is starting")?;
     let mut index = index::open_or_create(&config::index_dir())?;
     let content_index = index::open_content_or_create(&config::content_index_dir())?;
     if !settings::content_index_enabled() {

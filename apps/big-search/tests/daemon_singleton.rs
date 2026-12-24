@@ -157,3 +157,25 @@ fn held_indexes_refuse_daemon_and_reindex() {
     assert!(stderr.contains("another reindex"), "{stderr}");
     assert!(!data.join("big-search/index").exists());
 }
+
+/// Guards: persisted data: a daemon of a version that keeps its lock elsewhere,
+/// still running after an upgrade, is known by its socket.
+#[test]
+fn listening_daemon_refuses_with_a_free_lock() {
+    let base = scratch::scratch_dir("bs-older-daemon");
+    let (home, data, run) = (base.join("home"), base.join("data"), base.join("run"));
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(data.join("big-search")).unwrap();
+    std::fs::create_dir_all(run.join("biglinux")).unwrap();
+    let _older = std::os::unix::net::UnixListener::bind(run.join("biglinux/indexd.sock")).unwrap();
+
+    let mut refused = daemon(&home, &data, &run);
+    assert_eq!(wait_for_refusal(&mut refused).code(), Some(0));
+    let reindex = daemon::env_cmd(&["reindex"], &home, &data, &run)
+        .output()
+        .unwrap();
+    assert_eq!(reindex.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&reindex.stderr);
+    assert!(stderr.contains("service is running"), "{stderr}");
+    assert!(!data.join("big-search/index").exists());
+}
