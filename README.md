@@ -14,6 +14,10 @@ Pre-release: the socket protocol, the configuration file and the on-disk format 
   RTF and Word 97-2003 (through `antiword`). Chinese, Japanese, Korean and
   South-East Asian scripts are indexed as overlapping bigrams, so they are
   searchable without a dictionary.
+- **Media and tags:** the tags of music, the dimensions of pictures and the tags
+  given to a file on the desktop, found by a content search once
+  `big-search config set metadata true`, or any preset but `names-only`, turns
+  them on.
 - **Live index:** inotify on every visible folder, so a saved file is
   searchable within seconds. A restart finds files created, renamed or deleted
   while the service was down without reading every file; `big-search rescan`
@@ -23,7 +27,8 @@ Pre-release: the socket protocol, the configuration file and the on-disk format 
 - **Origin:** where a file came from (a browser download, a copy, a move),
   when that is known.
 - **Light on the machine:** extraction runs at idle priority and paces itself
-  by CPU load, I/O and memory pressure and whether the laptop is on battery.
+  by how busy the processor's shared cores, the disk and the memory are, and by
+  whether the laptop is on battery.
   An idle daemon sleeps until a file changes.
 
 BigSearch runs as a user service. It needs no root, watches the folders you can
