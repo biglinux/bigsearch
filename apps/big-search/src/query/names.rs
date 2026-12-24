@@ -1,5 +1,5 @@
 //! Name search: ngram recall via Tantivy, then exact substring post-filter.
-use super::{EntryKind, Filter, Hit, count_capped, file_name};
+use super::{EntryKind, Filter, Hit, count_capped, file_name, stored_documents};
 use crate::index::fields;
 use anyhow::Result;
 use std::collections::HashSet;
@@ -37,8 +37,14 @@ pub fn search(reader: &IndexReader, q: &str, filter: &Filter, limit: usize) -> R
 
     let mut ranked: Vec<(NameMatch, Hit)> = Vec::with_capacity(limit.min(1024));
     let mut seen_paths = HashSet::with_capacity(limit.min(1024));
-    for ((score, _), addr) in candidates {
-        let doc: TantivyDocument = searcher.doc(addr)?;
+    // A page's worth at a time: the first ones nearly always fill it.
+    let documents = candidates.chunks(limit.max(1)).flat_map(|chunk| {
+        let addresses: Vec<_> = chunk.iter().map(|(_, addr)| *addr).collect();
+        let documents = stored_documents(&searcher, &addresses);
+        chunk.iter().map(|((score, _), _)| *score).zip(documents)
+    });
+    for (score, doc) in documents {
+        let doc = doc?;
         let Some(path) = doc.get_first(f.path).and_then(|v| v.as_str()) else {
             continue;
         };

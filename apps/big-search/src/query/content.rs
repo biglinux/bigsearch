@@ -1,5 +1,5 @@
 //! Content search: words of the query matched against the `body` field.
-use super::{Hit, MatchKind, count_capped, file_name};
+use super::{Hit, MatchKind, count_capped, file_name, stored_documents};
 use crate::index::{BODY_QUERY, content_fields};
 use anyhow::{Context, Result};
 use std::collections::HashSet;
@@ -8,7 +8,7 @@ use tantivy::collector::TopDocs;
 use tantivy::query::{BooleanQuery, BoostQuery, Occur, Query, TermQuery};
 use tantivy::schema::{IndexRecordOption, Value};
 use tantivy::tokenizer::TokenStream;
-use tantivy::{IndexReader, TantivyDocument, Term};
+use tantivy::{IndexReader, Term};
 
 /// Full-text content search over the `body` field (word match, ranked by BM25).
 pub(crate) fn search_content(reader: &IndexReader, q: &str, limit: usize) -> Result<Vec<Hit>> {
@@ -26,8 +26,9 @@ pub(crate) fn search_content(reader: &IndexReader, q: &str, limit: usize) -> Res
 
     let mut hits = Vec::with_capacity(top.len());
     let mut seen_paths = HashSet::with_capacity(top.len());
-    for (score, addr) in top {
-        let doc: TantivyDocument = searcher.doc(addr)?;
+    let addresses: Vec<_> = top.iter().map(|(_, addr)| *addr).collect();
+    for ((score, _), doc) in top.iter().zip(stored_documents(&searcher, &addresses)) {
+        let doc = doc?;
         if let Some(path) = doc.get_first(f.path).and_then(|v| v.as_str()) {
             if !seen_paths.insert(path.to_string()) {
                 continue;
@@ -36,7 +37,7 @@ pub(crate) fn search_content(reader: &IndexReader, q: &str, limit: usize) -> Res
             hits.push(Hit {
                 path: path.to_string(),
                 name,
-                score,
+                score: *score,
                 source: crate::settings::source_name(Path::new(path)),
                 // Found inside the file, not by its name; a plain `content`
                 // query carries it too, so the GUI can explain the result.

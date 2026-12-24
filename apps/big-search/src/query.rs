@@ -240,6 +240,23 @@ fn candidates_to_read(mode: &str, filter: &Filter, page: &Page) -> (bool, usize)
     (paged, fetch)
 }
 
+/// The stored documents at `addresses`, in that order, read in the store's
+/// own: the store is compressed in blocks, and thousands of hits read by rank
+/// would decompress the same block again and again, or seek for it.
+fn stored_documents(
+    searcher: &tantivy::Searcher,
+    addresses: &[tantivy::DocAddress],
+) -> Vec<tantivy::Result<tantivy::TantivyDocument>> {
+    let mut by_address: Vec<usize> = (0..addresses.len()).collect();
+    by_address.sort_unstable_by_key(|&rank| addresses[rank]);
+    let mut read: Vec<_> = by_address
+        .into_iter()
+        .map(|rank| (rank, searcher.doc(addresses[rank])))
+        .collect();
+    read.sort_unstable_by_key(|(rank, _)| *rank);
+    read.into_iter().map(|(_, document)| document).collect()
+}
+
 /// The hits inside `filter.under` with one of `filter.ext`. Cheap, path-only
 /// filters run first: they shrink the set before any `stat`.
 fn keep_path_matches(base: Vec<Hit>, filter: &Filter) -> Vec<Hit> {
