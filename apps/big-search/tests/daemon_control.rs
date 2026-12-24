@@ -561,6 +561,9 @@ fn work_tree_documents_left_to_git() {
     assert!(settles(|| matrix.has_version(&plain)));
     assert!(!matrix.has_version(&repo.join("draft.txt")));
     assert!(!matrix.has_version(&repo.join("code.txt")));
+    // A restore overwrites the document, so its state is kept even there.
+    matrix.reply("save_version", &repo.join("code.txt"));
+    assert!(matrix.has_version(&repo.join("code.txt")));
 
     std::fs::write(
         matrix.data.join("cfg/big-search/config.toml"),
