@@ -42,18 +42,27 @@ impl Heard {
     /// Add one event, and wake the loop when it is the first since the loop
     /// last took the batch.
     pub(super) fn hear(&self, watcher_result: notify::Result<notify::Event>) {
+        self.add(|batch| match watcher_result {
+            Ok(event) => batch.ingest(event, &self.roots),
+            // A failed read of the kernel's queue loses what it held.
+            Err(error) => {
+                log::warn!("inotify read failed: {error}");
+                batch.give_up_paths(Rescan::Overflowed);
+            }
+        });
+    }
+
+    /// Have the versions worker offered the catalogue again: it had no place
+    /// for a file.
+    pub(super) fn offer_history_again(&self) {
+        self.add(|batch| batch.history_overflow = true);
+    }
+
+    fn add(&self, change: impl FnOnce(&mut WatchBatch)) {
         let first = {
             let mut batch = self.batch.lock().unwrap_or_else(PoisonError::into_inner);
             let first = batch.is_none();
-            let batch = batch.get_or_insert_with(WatchBatch::new);
-            match watcher_result {
-                Ok(event) => batch.ingest(event, &self.roots),
-                // A failed read of the kernel's queue loses what it held.
-                Err(error) => {
-                    log::warn!("inotify read failed: {error}");
-                    batch.give_up_paths(Rescan::Overflowed);
-                }
-            }
+            change(batch.get_or_insert_with(WatchBatch::new));
             first
         };
         if first {

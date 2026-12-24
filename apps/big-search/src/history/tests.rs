@@ -472,6 +472,42 @@ fn stale_document_keeps_its_way_back() {
     assert_eq!(kept_objects(&store), ["bb/b", "cc/c"]);
 }
 
+/// The way back kept before a restore must not take the place of the version the
+/// person chose, which is read next.
+#[test]
+fn restore_keeps_the_chosen_version() {
+    let (dir, mut store, real, _) = alias_fixture("bs-history-chosen");
+    store.keep_versions = 10;
+    let now = store::now_secs();
+    let conn = store.conn.as_ref().unwrap();
+    kept_under(conn, &real, 1, &real);
+    conn.execute("UPDATE versions SET saved_at = ?1", params![now - 7200])
+        .unwrap();
+    conn.execute(
+        "INSERT INTO versions(file_id, saved_at, mtime_s, mtime_ns, size, object, reason)
+         VALUES (1, ?1, 0, 0, 1, 'chosen', 'saved')",
+        params![now - 1],
+    )
+    .unwrap();
+    let mut version = copy_in_flight(&mut store, &dir, &real, "ff/undo");
+    version.reason = Reason::BeforeRestore;
+    assert!(store.finish_version(version, Ok(())).unwrap());
+    assert_eq!(kept_objects(&store), ["chosen", "ff/undo", "object-1"]);
+}
+
+/// Guards: privacy action: a copy that could not be deleted is reported and
+/// stays listed, by a forget of one document or of everything.
+#[test]
+fn undeletable_copy_reported() {
+    let (dir, mut store, real, _) = alias_fixture("bs-history-undeletable");
+    kept_under(store.conn.as_ref().unwrap(), &real, 1, &real);
+    // Not even root removes a folder as a file.
+    std::fs::create_dir_all(dir.join("objects/object-1")).unwrap();
+    assert!(store.forget(&[&real], Some(&real)).is_err());
+    assert!(store.forget_everything().is_err());
+    assert_eq!(kept_objects(&store), ["object-1"]);
+}
+
 /// Ids of the rows left, in order.
 fn row_ids(conn: &Connection) -> Vec<i64> {
     conn.prepare("SELECT id FROM files ORDER BY id")

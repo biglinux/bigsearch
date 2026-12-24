@@ -179,7 +179,12 @@ pub fn run(
 
     let check_sources_at = matches!(scope.dirs, StartDirs::Saved(..))
         .then(|| Instant::now() + saved_start_check_delay());
-    let (history_tx, history_worker) = spawn_history_worker(&history);
+    let history_has_room = Arc::new(AtomicBool::new(true));
+    let (history_tx, history_worker) = spawn_history_worker(
+        &history,
+        Arc::clone(&history_has_room),
+        Arc::clone(&inotify.heard),
+    );
     let mut watches = Watches::new(
         inotify.watcher,
         &runtime,
@@ -208,6 +213,7 @@ pub fn run(
         stop_status: None,
         history_pass_done: false,
         history_cursor: None,
+        history_has_room,
         history_tx,
         origin_writer,
         watches,
@@ -288,6 +294,8 @@ fn open_origin_writer() -> origin::OriginWriter {
 /// rest. The worker returns once the sender is dropped and the queue drained.
 fn spawn_history_worker(
     history: &crate::history::SharedHistory,
+    has_room: Arc<AtomicBool>,
+    heard: Arc<Heard>,
 ) -> (
     Sender<crate::history::HistoryEvent>,
     Option<std::thread::JoinHandle<()>>,
@@ -299,7 +307,11 @@ fn spawn_history_worker(
     let history_store = history.clone();
     let spawned = std::thread::Builder::new()
         .name("history".into())
-        .spawn(move || crate::history::run_worker(&history_store, history_rx));
+        .spawn(move || {
+            crate::history::run_worker(&history_store, history_rx, &has_room, || {
+                heard.offer_history_again();
+            });
+        });
     let worker = match spawned {
         Ok(worker) => Some(worker),
         Err(e) => {
@@ -324,6 +336,9 @@ struct WatchLoop<'a> {
     /// while the service was not running that a walk or the start's catch-up
     /// recorded in the catalogue.
     history_cursor: Option<String>,
+    /// Lowered with each page sent to the versions worker, raised by it once it
+    /// can take another.
+    history_has_room: Arc<AtomicBool>,
     history_tx: Sender<crate::history::HistoryEvent>,
     origin_writer: origin::OriginWriter,
     watches: Watches,
@@ -398,8 +413,7 @@ impl WatchLoop<'_> {
                 Err(RecvTimeoutError::Timeout) if self.check_due() => {}
                 Err(RecvTimeoutError::Timeout) if backfill => self.idle_backfill_turn(),
                 Err(RecvTimeoutError::Timeout) if history_page => {
-                    self.history_pass_done =
-                        send_history_page(&self.state, &self.history_tx, &mut self.history_cursor);
+                    self.offer_history_page();
                 }
                 Err(RecvTimeoutError::Timeout) => {}
             }
@@ -418,8 +432,7 @@ impl WatchLoop<'_> {
         // One page of the catalogue per idle turn, and only while
         // the machine has nothing better to do.
         if !self.history_pass_done {
-            self.history_pass_done =
-                send_history_page(&self.state, &self.history_tx, &mut self.history_cursor);
+            self.offer_history_page();
         }
         self.runtime
             .activity
@@ -703,6 +716,14 @@ impl WatchLoop<'_> {
             .activity
             .store(ACTIVITY_IDLE, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Send the versions worker one page of the catalogue, if it can take it.
+    fn offer_history_page(&mut self) {
+        if self.history_has_room.swap(false, Ordering::Relaxed) {
+            self.history_pass_done =
+                send_history_page(&self.state, &self.history_tx, &mut self.history_cursor);
+        }
     }
 
     /// Offer the versions worker the whole catalogue again, for the changes it

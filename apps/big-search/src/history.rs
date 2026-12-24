@@ -143,6 +143,16 @@ struct VersionToCopy {
     reason: Reason,
 }
 
+/// Delete a copy somebody asked to forget: its row stays while it is on disk.
+fn remove_object(object: &Path) -> Result<()> {
+    match std::fs::remove_file(object) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            Err(error).with_context(|| format!("remove {}", object.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
 fn not_kept_error(why: &'static str) -> anyhow::Error {
     anyhow::Error::msg(why).context("the current state was not kept")
 }
@@ -282,7 +292,7 @@ impl History {
             return Ok(());
         };
         for name in &self.all_object_names()? {
-            let _ = std::fs::remove_file(self.objects.join(name));
+            remove_object(&self.objects.join(name))?;
         }
         conn.execute("DELETE FROM versions", [])?;
         conn.execute("DELETE FROM files", [])?;
@@ -344,7 +354,7 @@ impl History {
                 .query_map(params![file_id], |row| row.get::<_, String>(0))?
                 .collect::<rusqlite::Result<_>>()?;
             for name in &objects {
-                let _ = std::fs::remove_file(self.objects.join(name));
+                remove_object(&self.objects.join(name))?;
             }
             conn.execute("DELETE FROM versions WHERE file_id = ?1", params![file_id])?;
             conn.execute("DELETE FROM files WHERE id = ?1", params![file_id])?;
@@ -642,7 +652,11 @@ impl History {
             version.reason,
         )?;
         self.budget_unchecked = true;
-        if let Err(error) = self.prune_file(file_id) {
+        // The person is about to put one of the older versions back: the next
+        // save thins them.
+        if version.reason != Reason::BeforeRestore
+            && let Err(error) = self.prune_file(file_id)
+        {
             log::warn!(
                 "kept a version of {}, but could not thin its older ones: {error:#}",
                 version.path.display()

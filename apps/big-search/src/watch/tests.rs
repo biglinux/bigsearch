@@ -105,6 +105,36 @@ fn dropped_saves_restart_history_pass() {
     }
 }
 
+/// A worker still busy with a page gets no other, and is offered the catalogue
+/// again after a file it had no place for.
+#[test]
+fn full_worker_paces_history_pass() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let base = scratch_dir("bs-watch-history-room");
+    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
+    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let roots = [base.join("docs")];
+    let (mut watch_loop, _tx, history_rx) = stopping_loop(&base, &roots);
+    for page in 0..2 {
+        for file in 0..256 {
+            let path = roots[0].join(format!("{page}-{file:03}.odt"));
+            watch_loop.state.set(&path, 1, 1);
+        }
+    }
+    watch_loop.state.persist().unwrap();
+    watch_loop.heard.offer_history_again();
+    watch_loop.handle(WatchMessage::Heard).unwrap();
+    assert!(!watch_loop.history_pass_done);
+    for (has_room, pages) in [(true, 1), (false, 0), (true, 1)] {
+        watch_loop
+            .history_has_room
+            .store(has_room, Ordering::Relaxed);
+        watch_loop.offer_history_page();
+        assert_eq!(history_rx.try_iter().count(), pages);
+        assert!(!watch_loop.history_has_room.load(Ordering::Relaxed));
+    }
+}
+
 /// A burst past [`MAX_PATHS`] collapses into the folders that hold its
 /// paths, a source standing for itself, and past [`MAX_FOLDERS`] into a walk
 /// of the sources, told apart from a kernel overflow; the loop is woken once
@@ -285,6 +315,7 @@ fn stopping_loop<'a>(
         stop_status: None,
         history_pass_done: true,
         history_cursor: None,
+        history_has_room: Arc::new(AtomicBool::new(true)),
         history_tx,
         origin_writer: origin::OriginWriter::disabled(),
         watches,

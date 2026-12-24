@@ -34,6 +34,20 @@ pub(super) fn recovered_disk_target(store_bytes: u64) -> u64 {
     threshold.saturating_add(threshold / 4)
 }
 
+/// Bytes of versions to drop so that the free space reaches the recovered
+/// target of a store that much smaller: a dropped byte is freed, and also lowers
+/// what the rest needs. Zero at the target.
+pub(super) fn shortfall(available: u64, store_bytes: u64) -> u64 {
+    // available + dropped >= 5/4 * FREE_TO_STORE_RATIO * (store_bytes - dropped)
+    let by_ratio = store_bytes
+        .saturating_mul(5 * FREE_TO_STORE_RATIO)
+        .saturating_sub(available.saturating_mul(4))
+        .div_ceil(4 + 5 * FREE_TO_STORE_RATIO);
+    recovered_disk_target(0)
+        .saturating_sub(available)
+        .max(by_ratio)
+}
+
 /// Why a clone was refused, and what the refusal is about.
 pub(crate) enum Refusal {
     /// Nothing on this device can be cloned.
@@ -279,6 +293,28 @@ mod tests {
         let left = destination.exists();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(refused && !left);
+    }
+
+    /// What is given back reaches the target of the store it leaves, and not
+    /// much more: the whole store goes only when the disk itself needs it.
+    #[test]
+    fn shortfall_spares_the_rest() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MARGIN: u64 = 16;
+        let reaches = |free: u64, store: u64, dropped: u64| {
+            free + dropped >= recovered_disk_target(store - dropped)
+        };
+        for (free, store) in [(29 * GIB, 3 * GIB), (60 * GIB, 6 * GIB), (2 * GIB, GIB)] {
+            let dropped = shortfall(free, store);
+            assert!(dropped < store, "{free} free, {store} kept");
+            assert!(reaches(free, store, dropped), "{free} free, {store} kept");
+            assert!(
+                !reaches(free, store, dropped - MARGIN),
+                "{free} free, {store} kept"
+            );
+        }
+        assert_eq!(shortfall(GIB, 0), GIB + GIB / 2);
+        assert_eq!(shortfall(100 * GIB, 8 * GIB), 0);
     }
 
     #[test]
