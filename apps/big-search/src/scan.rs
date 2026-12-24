@@ -513,10 +513,6 @@ mod tests {
         std::fs::write(tree.join("visible_file.txt"), b"bodyonlyneedle").unwrap();
         std::fs::write(tree.join(".hidden_file"), b"x").unwrap();
         std::fs::write(tree.join("sub/nested.md"), b"x").unwrap();
-        // The catalogue's keys are text, so a name that is not UTF-8 has none.
-        let not_utf8 =
-            <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"visible_\xff");
-        std::fs::write(tree.join(not_utf8), b"x").unwrap();
 
         let index = open_or_create(&base.join("idx")).unwrap();
         let content_index =

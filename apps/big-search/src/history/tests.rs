@@ -296,6 +296,27 @@ fn unreadable_shard_keeps_versions() {
     assert!(swept.is_err());
     assert_eq!(kept_objects(&store), ["bb/one"]);
     assert!(shard.join("one").exists());
+
+    // Nor is a folder of objects that cannot be listed.
+    std::fs::rename(dir.join("objects"), dir.join("elsewhere")).unwrap();
+    std::fs::write(dir.join("objects"), "not a folder").unwrap();
+    assert!(store.sweep_orphans().is_err());
+    assert_eq!(kept_objects(&store), ["bb/one"]);
+}
+
+/// Guards: persisted data: a restore overwrites the document next, so a state
+/// that could not be copied is an error, where an ordinary save goes unkept.
+#[test]
+fn uncopied_state_stops_a_restore() {
+    let (dir, mut store, real, _) = alias_fixture("bs-history-uncopied");
+    std::fs::write(&real, "unsaved work").unwrap();
+    let mut finish = |reason| {
+        let mut version = copy_in_flight(&mut store, &dir, &real, "ff/copy");
+        version.reason = reason;
+        store.finish_version(version, Err(Refusal::File))
+    };
+    assert!(!finish(Reason::Saved).unwrap());
+    assert!(finish(Reason::BeforeRestore).is_err());
 }
 
 /// A store beside `real/a.txt` and `alias`, a link to `real`; returns the

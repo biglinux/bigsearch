@@ -726,6 +726,11 @@ mod tests {
     /// A file past what may wait is asked for again once there is room.
     #[test]
     fn refused_file_offered_again() {
+        let _lock = crate::test_env::ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // An idle-priority test waits for every other process of a busy host.
+        let _priority = crate::test_env::EnvVarGuard::set("BIG_SEARCH_KEEP_PRIORITY", "1");
         let dir = crate::test_env::scratch_dir("bs-history-full-queue");
         let conn = open_store(&dir.join("history.sqlite")).unwrap();
         let history = SharedHistory::new(store_with(conn, &dir));
