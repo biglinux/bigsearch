@@ -526,17 +526,16 @@ mod tests {
     use super::*;
     use crate::catalogue::{self, NAME_NAMESPACE};
     use crate::index::fields;
-    use crate::test_env::{ENV_LOCK, EnvVarGuard};
+    use crate::test_env::{EnvVarGuard, env_lock};
     use std::path::{Path, PathBuf};
 
     /// Isolated settings and data for one backfill test.
-    fn backfill_env(base: &Path, batch: &str, cooldown_secs: &str) -> [EnvVarGuard; 6] {
+    fn backfill_env(base: &Path, batch: &str, cooldown_secs: &str) -> [EnvVarGuard; 5] {
         [
             EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap()),
             EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap()),
             EnvVarGuard::set("BIG_SEARCH_DAEMON_CONTENT_BATCH", batch),
             EnvVarGuard::set("BIG_SEARCH_CONTENT_COOLDOWN_SECS", cooldown_secs),
-            EnvVarGuard::unset("BIG_SEARCH_DEDUP_CONTENT"),
             EnvVarGuard::unset("BIG_SEARCH_NAMES_ONLY"),
         ]
     }
@@ -555,7 +554,7 @@ mod tests {
     /// read nothing wait longer each time.
     #[test]
     fn busy_file_keeps_the_backfill_pending() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = env_lock();
         let base = crate::test_env::scratch_dir("bs-backfill-busy");
         let _env = backfill_env(&base, "250", "0");
         let shared = base.join("shared.md");
@@ -598,7 +597,7 @@ mod tests {
     /// pass pending when the last batch defers nothing.
     #[test]
     fn early_deferral_keeps_pass_pending() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = env_lock();
         let base = crate::test_env::scratch_dir("bs-backfill-deferred");
         let _env = backfill_env(&base, "1", "3600");
         let files = ["a.md", "b.md", "c.md"].map(|name| base.join(name));
@@ -635,7 +634,7 @@ mod tests {
     /// file being edited must not make every change cost the catalogue.
     #[test]
     fn deferred_catalogue_pass_retries_its_files() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = env_lock();
         let base = crate::test_env::scratch_dir("bs-backfill-retry-listed");
         let _env = backfill_env(&base, "250", "3600");
         let edited = base.join("edited.md");
@@ -680,7 +679,7 @@ mod tests {
     /// read, or a file kept inside the cooldown would grow the list forever.
     #[test]
     fn listed_pass_retries_only_unread() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = env_lock();
         let base = crate::test_env::scratch_dir("bs-backfill-listed-unread");
         let _env = backfill_env(&base, "250", "3600");
         let index =
@@ -718,7 +717,7 @@ mod tests {
     /// catalogue, without the orphan prune that only a lost deletion needs.
     #[test]
     fn too_many_unread_retries_whole_catalogue() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = env_lock();
         let base = crate::test_env::scratch_dir("bs-backfill-unread-overflow");
         let _env = backfill_env(&base, "250", "3600");
         let files: Vec<PathBuf> = (0..=MAX_LISTED)
@@ -768,7 +767,7 @@ mod tests {
     /// whole catalogue.
     #[test]
     fn reported_changes_only_are_read() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = env_lock();
         let base = crate::test_env::scratch_dir("bs-backfill-listed");
         let _env = backfill_env(&base, "250", "0");
         let first = base.join("first.md");
@@ -799,7 +798,7 @@ mod tests {
     /// pass is read again.
     #[test]
     fn listed_deletion_drops_the_document() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = env_lock();
         let base = crate::test_env::scratch_dir("bs-backfill-gone");
         let _env = backfill_env(&base, "250", "0");
         let gone = base.join("gone.md");
@@ -837,7 +836,7 @@ mod tests {
     /// cursor had already moved past it.
     #[test]
     fn failed_batch_is_read_again() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = env_lock();
         let base = crate::test_env::scratch_dir("bs-backfill-retry");
         let _env = backfill_env(&base, "1", "0");
         let first = base.join("a.md");

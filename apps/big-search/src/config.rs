@@ -64,11 +64,6 @@ pub fn state_db_path() -> PathBuf {
     data_dir().join("state.sqlite")
 }
 
-/// Cache of content fingerprints already extracted or skipped on purpose.
-pub fn content_signature_path() -> PathBuf {
-    data_dir().join("content-signatures.json")
-}
-
 /// Origin/provenance store, kept apart from Tantivy and the state database so
 /// normal search does not depend on it.
 pub fn origin_db_path() -> PathBuf {
@@ -119,12 +114,12 @@ pub fn lock_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_env::{ENV_LOCK, EnvVarGuard};
+    use crate::test_env::{EnvVarGuard, env_lock};
 
     /// The data dir lists every private file; one left readable is tightened.
     #[test]
     fn readable_data_dir_becomes_private() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = env_lock();
         let base = crate::test_env::scratch_dir("bs-private");
         let _data = EnvVarGuard::set("XDG_DATA_HOME", base.to_str().unwrap());
         std::fs::create_dir_all(data_dir()).unwrap();
@@ -136,7 +131,7 @@ mod tests {
 
     #[test]
     fn relative_data_home_is_ignored() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = env_lock();
         let _home = EnvVarGuard::set("HOME", "/home/someone");
         for value in ["", "relative/share"] {
             let _data = EnvVarGuard::set("XDG_DATA_HOME", value);

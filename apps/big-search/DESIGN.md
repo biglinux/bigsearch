@@ -81,7 +81,7 @@ A query never waits for extraction, and indexing yields the CPU to queries
 | `scan.rs`, `scan_roots.rs` | the walk of visible files; resolving configured roots and top-level symlinks |
 | `watch.rs` | inotify, coalescing, overflow rescans, segment compaction |
 | `mounts.rs` | which mount holds a path, from `/proc/self/mountinfo`; removable and network sources |
-| `content.rs`, `content_dedupe.rs` | the background content pass; reading reflinked copies once, when enabled |
+| `content.rs` | the background content pass |
 | `extract*.rs`, `mime.rs`, `meta.rs`, `prominent.rs` | text, media type and metadata of an untrusted file; the lines it sets as its title |
 | `index.rs`, `nosync_dir.rs`, `cjk_tokenizer.rs` | the two tantivy indexes, their analyzers and directory |
 | `fold.rs`, `simplified_chinese.rs` | case and script folding; Traditional to Simplified Chinese |
@@ -379,9 +379,7 @@ concurrently and a single writer applies the results through a bounded channel,
 so workers block when the writer falls behind. A changed file is left alone for
 `content_cooldown_secs` (900 s by default) before its text is read again, so a
 document being edited is not re-read on every save. Files whose `(mtime, size)`
-match the state store are never read again. With `BIG_SEARCH_DEDUP_CONTENT`
-set (off by default), reflinked copies sharing the same physical extents are
-read once (`content_dedupe.rs`).
+match the state store are never read again.
 
 | Format | Method |
 |---|---|
@@ -629,10 +627,16 @@ with, so it exits with status 75 and the unit starts it again
 That exit and a stop (SIGTERM from the service manager, or SIGINT) wait for the
 watcher: after the events already queued, it gathers what the kernel reports
 for one more debounce window, applies it, and lets the versions worker note
-every save it was sent, so a document saved just before a logout keeps its
-versions where a kill would leave them parked at the next start. A walk or the
-start's sync can hold the watcher longer, so the daemon exits after 5 s
-without it.
+every save it was sent and keep a version of the last ones, so a document saved
+just before a logout keeps its versions where a kill would leave them parked at
+the next start. A walk or the start's sync can hold the watcher longer, so the
+daemon exits after 5 s without it.
+
+After a failure (a full disk, rules that cannot be read) the next start walks
+every source, so the daemon does not exit at once: it answers searches from the
+last commit for 5 more minutes, `status` says `failed`, and saves still reach
+the versions worker. A stop, a mounted source or `systemctl --user restart`
+ends the wait.
 
 The settings are conservative for old machines: `cache_size=-2048` (2 MiB),
 file-backed temporary storage (`SQLITE_TMPDIR` points at the data folder), and
@@ -712,7 +716,7 @@ or `0`, `false`, `no` or `off`, in any case; any other value is ignored.
 | `BIG_SEARCH_ORIGIN`, `BIG_SEARCH_ORIGIN_WATCH`, `BIG_SEARCH_ORIGIN_BROWSER_HISTORY` | `[origin]` `enabled` (and the watch it starts), `browser_history` |
 | `BIG_SEARCH_ORIGIN_XATTR`, `BIG_SEARCH_ORIGIN_QUERY`, `BIG_SEARCH_ORIGIN_MAX_BATCH` | origin from extended attributes, origin in query results, origin paths gathered before a write |
 | `BIG_SEARCH_META_SNIFF`, `_AUDIO`, `_VIDEO`, `_IMAGE`, `BIG_SEARCH_META_MAX_MB` | metadata by content type and its read cap (`meta.rs`) |
-| `BIG_SEARCH_CONTENT_WORKERS`, `BIG_SEARCH_DEDUP_CONTENT` | extraction workers (up to 4), reading reflinked copies once (off by default) |
+| `BIG_SEARCH_CONTENT_WORKERS` | extraction workers (up to 4) |
 | `BIG_SEARCH_BACKGROUND_WRITER_MB`, `BIG_SEARCH_BULK_WRITER_MB`, `BIG_SEARCH_CONTENT_WRITER_MB` | tantivy writer memory |
 | `BIG_SEARCH_BENCH` | prints timings from `reindex` |
 

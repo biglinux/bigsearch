@@ -10,7 +10,6 @@ files:
   - apps/big-search/src/meta.rs
   - apps/big-search/src/mime.rs
   - apps/big-search/src/prominent.rs
-  - apps/big-search/src/content_dedupe.rs
   - apps/big-search/src/history.rs
   - apps/big-search/src/history/**
   - apps/big-search/src/scan/scope.rs

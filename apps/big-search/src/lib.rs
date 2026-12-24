@@ -6,7 +6,7 @@
 //! - `scan`, `scan_roots`, `watch`, `mounts`: walking the sources and following changes.
 //! - `index`, `nosync_dir`, `catalogue`: the tantivy indexes and the state they are
 //!   checked against.
-//! - `content`, `content_dedupe`, `extract`, `extract_pdf`, `extract_mail`,
+//! - `content`, `extract`, `extract_pdf`, `extract_mail`,
 //!   `extract_rtf`, `prominent`, `meta`, `mime`: reading what files say.
 //! - `fold`: the one form names, pages and content words are compared in.
 //! - `cjk_tokenizer`, `simplified_chinese`: indexing scripts written without spaces.
@@ -19,7 +19,6 @@ pub mod catalogue;
 pub mod cjk_tokenizer;
 pub mod config;
 pub mod content;
-mod content_dedupe;
 pub mod extract;
 mod extract_mail;
 mod extract_pdf;

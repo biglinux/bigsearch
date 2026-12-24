@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_env::{ENV_LOCK, EnvVarGuard};
+use crate::test_env::{EnvVarGuard, env_lock};
 
 #[test]
 fn pending_batch_reports_more_work() {
@@ -147,13 +147,12 @@ fn catalog_batch_defers_recent_edits() {
 /// A deleted file must stop answering content searches.
 #[test]
 fn deleted_files_stop_answering_content_searches() {
-    let _lock = ENV_LOCK.lock().unwrap();
+    let _lock = env_lock();
     let base = crate::test_env::scratch_dir("lsearch-ghost");
     std::fs::create_dir_all(base.join("files")).unwrap();
     let _env = [
         EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap()),
         EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap()),
-        EnvVarGuard::unset("BIG_SEARCH_DEDUP_CONTENT"),
         EnvVarGuard::unset("BIG_SEARCH_NAMES_ONLY"),
     ];
 
@@ -222,7 +221,7 @@ fn deleted_files_stop_answering_content_searches() {
 /// must not make the sweep delete every document.
 #[test]
 fn empty_catalogue_sweeps_nothing() {
-    let _lock = ENV_LOCK.lock().unwrap();
+    let _lock = env_lock();
     let base = crate::test_env::scratch_dir("lsearch-empty-catalogue");
     let _env = [
         EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap()),
@@ -242,7 +241,7 @@ fn empty_catalogue_sweeps_nothing() {
 /// what strands documents, so it has to re-arm the sweep that finds them.
 #[test]
 fn clearing_state_rearms_unreferenced_sweep() {
-    let _lock = ENV_LOCK.lock().unwrap();
+    let _lock = env_lock();
     let base = crate::test_env::scratch_dir("lsearch-rearm");
     let _env = [
         EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap()),
@@ -337,7 +336,7 @@ fn symlinks_skip_content_extraction() {
     // `index_content` writes the content state through `config`, so this must
     // own XDG_DATA_HOME: without the lock it would race other tests for the
     // process-wide variable and, with none set, write to the real database.
-    let _lock = ENV_LOCK.lock().unwrap();
+    let _lock = env_lock();
     let base = crate::test_env::scratch_dir("lsearch-content-symlink");
     let target = base.join("target.md");
     let link = base.join("link.md");
@@ -358,7 +357,7 @@ fn symlinks_skip_content_extraction() {
 
 #[test]
 fn extraction_passes_over_fifo() {
-    let _lock = ENV_LOCK.lock().unwrap();
+    let _lock = env_lock();
     let base = crate::test_env::scratch_dir("lsearch-content-fifo");
     let note = base.join("note.md");
     let pipe = base.join("pipe.txt");
@@ -389,7 +388,7 @@ fn extraction_passes_over_fifo() {
 /// unread: the pass after the lease is gone indexes it.
 #[test]
 fn leased_file_waits_for_next_pass() {
-    let _lock = ENV_LOCK.lock().unwrap();
+    let _lock = env_lock();
     let base = crate::test_env::scratch_dir("lsearch-content-lease");
     let shared = base.join("shared.md");
     let _env = [
@@ -414,13 +413,12 @@ fn leased_file_waits_for_next_pass() {
 
 #[test]
 fn content_knobs_resolve_overrides() {
-    let _lock = ENV_LOCK.lock().unwrap();
+    let _lock = env_lock();
     let _clear = [
         EnvVarGuard::unset("BIG_SEARCH_CATALOG_CONTENT_BATCH"),
         EnvVarGuard::unset("BIG_SEARCH_DAEMON_CONTENT_BATCH"),
         EnvVarGuard::unset("BIG_SEARCH_DAEMON_CONTENT_BATCH_MB"),
         EnvVarGuard::unset("BIG_SEARCH_DAEMON_CONTENT_IDLE_MS"),
-        EnvVarGuard::unset("BIG_SEARCH_DEDUP_CONTENT"),
     ];
     let low_memory = crate::settings::low_memory_machine();
     let default_batch_bytes = if low_memory { 8u64 } else { 32u64 } << 20;
@@ -430,7 +428,6 @@ fn content_knobs_resolve_overrides() {
     assert_eq!(daemon_batch_limit(), 250);
     assert_eq!(daemon_batch_byte_limit(), default_batch_bytes);
     assert_eq!(daemon_idle_delay(), Duration::from_secs(5));
-    assert!(!dedupe_content_enabled());
 
     {
         // Zero is not a usable knob value: fall back to the defaults.
@@ -439,13 +436,11 @@ fn content_knobs_resolve_overrides() {
             EnvVarGuard::set("BIG_SEARCH_DAEMON_CONTENT_BATCH", "0"),
             EnvVarGuard::set("BIG_SEARCH_DAEMON_CONTENT_BATCH_MB", "0"),
             EnvVarGuard::set("BIG_SEARCH_DAEMON_CONTENT_IDLE_MS", "0"),
-            EnvVarGuard::set("BIG_SEARCH_DEDUP_CONTENT", "off"),
         ];
         assert_eq!(catalog_content_batch_limit(), DEFAULT_CATALOG_CONTENT_BATCH);
         assert_eq!(daemon_batch_limit(), 250);
         assert_eq!(daemon_batch_byte_limit(), default_batch_bytes);
         assert_eq!(daemon_idle_delay(), Duration::from_secs(5));
-        assert!(!dedupe_content_enabled());
     }
     {
         let _values = [
@@ -453,13 +448,11 @@ fn content_knobs_resolve_overrides() {
             EnvVarGuard::set("BIG_SEARCH_DAEMON_CONTENT_BATCH", "5"),
             EnvVarGuard::set("BIG_SEARCH_DAEMON_CONTENT_BATCH_MB", "2"),
             EnvVarGuard::set("BIG_SEARCH_DAEMON_CONTENT_IDLE_MS", "250"),
-            EnvVarGuard::set("BIG_SEARCH_DEDUP_CONTENT", "1"),
         ];
         assert_eq!(catalog_content_batch_limit(), 7);
         assert_eq!(daemon_batch_limit(), 5);
         assert_eq!(daemon_batch_byte_limit(), 2 << 20);
         assert_eq!(daemon_idle_delay(), Duration::from_millis(250));
-        assert!(dedupe_content_enabled());
     }
 }
 
@@ -541,7 +534,7 @@ fn pending_byte_budget_is_exclusive() {
 
 #[test]
 fn catalog_pass_indexes_every_batch() {
-    let _lock = ENV_LOCK.lock().unwrap();
+    let _lock = env_lock();
     let base = crate::test_env::scratch_dir("lsearch-catalog-pass");
     std::fs::create_dir_all(base.join("files")).unwrap();
     let _env = [
@@ -549,7 +542,6 @@ fn catalog_pass_indexes_every_batch() {
         EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap()),
         // One file per batch: the pass must keep walking, not stop early.
         EnvVarGuard::set("BIG_SEARCH_CATALOG_CONTENT_BATCH", "1"),
-        EnvVarGuard::unset("BIG_SEARCH_DEDUP_CONTENT"),
         EnvVarGuard::unset("BIG_SEARCH_NAMES_ONLY"),
     ];
 
@@ -614,7 +606,7 @@ fn unreadable_file_keeps_its_text() {
         eprintln!("skipped: root reads any file");
         return;
     }
-    let _lock = ENV_LOCK.lock().unwrap();
+    let _lock = env_lock();
     let base = crate::test_env::scratch_dir("lsearch-unreadable");
     let _env = [
         EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap()),
@@ -642,7 +634,7 @@ fn unreadable_file_keeps_its_text() {
 /// extension is wrong.
 #[test]
 fn document_text_indexed_once() {
-    let _lock = ENV_LOCK.lock().unwrap();
+    let _lock = env_lock();
     let dir = crate::test_env::scratch_dir("lsearch-body-once");
     let page = "<!DOCTYPE html><html><body>segredo</body></html>";
     let marked = format!("\u{feff}\n{page}");

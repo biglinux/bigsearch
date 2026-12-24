@@ -1,7 +1,7 @@
 use super::event_batch::{MAX_FOLDERS, MAX_PATHS, Rescan};
 use super::*;
 use crate::history::HistoryEvent;
-use crate::test_env::{ENV_LOCK, EnvVarGuard, scratch_dir};
+use crate::test_env::{EnvVarGuard, env_lock, scratch_dir};
 use notify::event::{CreateKind, EventKind, Flag, ModifyKind, RenameMode};
 use std::collections::BTreeSet;
 
@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 /// stop, behind a request, still reaches the versions worker.
 #[test]
 fn stop_window_keeps_late_rename() {
-    let _lock = ENV_LOCK.lock().unwrap();
+    let _lock = env_lock();
     let base = scratch_dir("bs-watch-stop");
     let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
     let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
@@ -47,7 +47,7 @@ fn stop_window_keeps_late_rename() {
 /// those documents' rows.
 #[test]
 fn paused_loop_keeps_history_events() {
-    let _lock = ENV_LOCK.lock().unwrap();
+    let _lock = env_lock();
     let base = scratch_dir("bs-watch-paused");
     let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
     let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
@@ -87,7 +87,7 @@ fn paused_loop_keeps_history_events() {
 /// worker is offered the catalogue again, once it holds them.
 #[test]
 fn dropped_saves_begin_versions_pass() {
-    let _lock = ENV_LOCK.lock().unwrap();
+    let _lock = env_lock();
     let base = scratch_dir("bs-watch-history-overflow");
     let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
     let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
@@ -109,7 +109,7 @@ fn dropped_saves_begin_versions_pass() {
 /// again after a file it had no place for.
 #[test]
 fn full_worker_paces_history_pass() {
-    let _lock = ENV_LOCK.lock().unwrap();
+    let _lock = env_lock();
     let base = scratch_dir("bs-watch-history-room");
     let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
     let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
@@ -147,7 +147,7 @@ fn full_worker_paces_history_pass() {
 /// do not.
 #[test]
 fn history_pass_runs_during_cooldown() {
-    let _lock = ENV_LOCK.lock().unwrap();
+    let _lock = env_lock();
     let base = scratch_dir("bs-watch-history-cooldown");
     let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
     let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
@@ -230,7 +230,7 @@ fn heard_paths_collapse_then_rescan() {
 /// reaches the catalogue, through the walk of its folder.
 #[test]
 fn collapsed_folder_reads_changes() {
-    let _lock = ENV_LOCK.lock().unwrap();
+    let _lock = env_lock();
     let base = scratch_dir("bs-watch-collapse");
     let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
     let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
@@ -262,7 +262,7 @@ fn collapsed_folder_reads_changes() {
 /// vouches for the changes dropped while paused.
 #[test]
 fn overtaken_pause_forgets_the_run() {
-    let _lock = ENV_LOCK.lock().unwrap();
+    let _lock = env_lock();
     let base = scratch_dir("bs-watch-overtaken-pause");
     let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
     let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
@@ -298,7 +298,7 @@ fn overtaken_pause_forgets_the_run() {
 /// Nothing heard while paused is indexed.
 #[test]
 fn pause_stops_indexing() {
-    let _lock = ENV_LOCK.lock().unwrap();
+    let _lock = env_lock();
     let base = scratch_dir("bs-watch-pause-indexing");
     let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
     let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
@@ -318,7 +318,7 @@ fn pause_stops_indexing() {
 /// A rebuild answered `ok` survives a pause that overtakes it.
 #[test]
 fn overtaken_rebuild_runs_on_resume() {
-    let _lock = ENV_LOCK.lock().unwrap();
+    let _lock = env_lock();
     let base = scratch_dir("bs-watch-rebuild-resume");
     let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
     let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
@@ -349,7 +349,7 @@ fn overtaken_rebuild_runs_on_resume() {
 /// failure, reach the versions worker, or the next start parks their rows.
 #[test]
 fn failed_index_passes_saves_on() {
-    let _lock = ENV_LOCK.lock().unwrap();
+    let _lock = env_lock();
     let base = scratch_dir("bs-watch-failed");
     let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
     let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
@@ -452,7 +452,7 @@ fn stopping_loop<'a>(
 /// file's content checked.
 #[test]
 fn rescan_begins_both_passes() {
-    let _lock = ENV_LOCK.lock().unwrap();
+    let _lock = env_lock();
     let base = scratch_dir("bs-history-pass");
     let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
     let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
@@ -485,7 +485,7 @@ fn rescan_begins_both_passes() {
 /// frees the mount watch to ask again, and leaves the versions pass alone.
 #[test]
 fn mount_walk_clears_its_request() {
-    let _lock = ENV_LOCK.lock().unwrap();
+    let _lock = env_lock();
     let base = scratch_dir("bs-mount-walk");
     let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
     let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
@@ -530,7 +530,7 @@ fn mount_walk_clears_its_request() {
 /// versions pass the rescan begins.
 #[test]
 fn overflow_begins_versions_pass() {
-    let _lock = ENV_LOCK.lock().unwrap();
+    let _lock = env_lock();
     let base = scratch_dir("bs-overflow-pass");
     let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
     let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
@@ -549,7 +549,7 @@ fn overflow_begins_versions_pass() {
 /// worker and opens no channel to one.
 #[test]
 fn no_versions_means_no_worker() {
-    let _lock = ENV_LOCK.lock().unwrap();
+    let _lock = env_lock();
     let base = scratch_dir("bs-history-off");
     let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
     let history = crate::history::SharedHistory::new(crate::history::History::open(
@@ -571,7 +571,7 @@ fn no_versions_means_no_worker() {
 /// sources, and `pkg/` appearing beside the `PKGBUILD` takes them out.
 #[test]
 fn makepkg_pkg_evicts_its_sources() {
-    let _lock = ENV_LOCK.lock().unwrap();
+    let _lock = env_lock();
     let base = scratch_dir("bs-makepkg-live");
     let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
     let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());

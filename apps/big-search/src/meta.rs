@@ -466,8 +466,8 @@ mod tests {
     /// whole text within the extraction cap.
     #[test]
     fn metadata_text_within_cap() {
-        use crate::test_env::{ENV_LOCK, EnvVarGuard};
-        let _lock = ENV_LOCK.lock().unwrap();
+        use crate::test_env::{EnvVarGuard, env_lock};
+        let _lock = env_lock();
         let _cap = EnvVarGuard::set("BIG_SEARCH_EXTRACT_MAX_MB", "1");
         let dir = crate::test_env::scratch_dir("bsmeta-cap");
         let path = dir.join("script");

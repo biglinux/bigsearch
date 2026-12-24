@@ -492,7 +492,7 @@ fn persist_state_if_needed(state: &mut State) -> Result<()> {
 mod tests {
     use super::*;
     use crate::index::{fields, open_or_create};
-    use crate::test_env::{ENV_LOCK, EnvVarGuard, scratch_dir};
+    use crate::test_env::{EnvVarGuard, env_lock, scratch_dir};
 
     fn name_hits(index: &tantivy::Index, query: &str) -> usize {
         let filter = big_indexd_client::Filter::default();
@@ -896,7 +896,7 @@ mod tests {
 
     #[test]
     fn user_ignore_seed_keeps_edits() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = env_lock();
         let base = crate::test_env::scratch_dir("lsearch-ignore");
         let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.to_str().unwrap());
 
@@ -919,7 +919,7 @@ mod tests {
 
     #[test]
     fn default_ignore_prunes_build_dirs() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = env_lock();
         let base = scratch_dir("lsearch-default-ignore");
         let home = base.join("home");
         let config = base.join("config");
@@ -982,7 +982,7 @@ mod tests {
     /// and `!src/` in the personal rules brings one back.
     #[test]
     fn makepkg_build_dirs_left_out() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = env_lock();
         let base = scratch_dir("lsearch-makepkg");
         let home = base.join("home");
         let config = base.join("config");

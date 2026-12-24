@@ -808,7 +808,7 @@ mod tests {
         // A name nothing else reads, so a content test running alongside never
         // sees extraction turned off.
         const NAME: &str = "BIG_SEARCH_TEST_BOOL";
-        let _lock = crate::test_env::ENV_LOCK.lock().unwrap();
+        let _lock = crate::test_env::env_lock();
         for (value, expected) in [
             ("0", Some(false)),
             ("yes", Some(true)),

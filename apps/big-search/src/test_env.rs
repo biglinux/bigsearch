@@ -6,16 +6,22 @@
 //! the loser reads a config path that has been removed. That failure is
 //! intermittent and looks like a defect in whatever code was under test.
 //!
-//! Every test that mutates the environment must therefore take [`ENV_LOCK`]:
+//! Every test that mutates the environment must therefore take [`env_lock`]:
 //! one lock for the whole crate, because a per-module lock only serializes that
 //! module and the modules collide with each other.
 use std::ffi::OsString;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
-pub static ENV_LOCK: Mutex<()> = Mutex::new(());
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+/// Takes [`ENV_LOCK`], also after a test panicked holding it: its guards have
+/// restored the environment by then.
+pub fn env_lock() -> MutexGuard<'static, ()> {
+    ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Sets an environment variable for as long as it is alive, then restores what
-/// was there before. Hold [`ENV_LOCK`] for the guard's whole lifetime.
+/// was there before. Hold [`env_lock`] for the guard's whole lifetime.
 pub struct EnvVarGuard {
     name: &'static str,
     previous: Option<OsString>,
@@ -24,14 +30,14 @@ pub struct EnvVarGuard {
 impl EnvVarGuard {
     pub fn set(name: &'static str, value: &str) -> Self {
         let previous = std::env::var_os(name);
-        // SAFETY: callers hold ENV_LOCK; nextest isolates test processes.
+        // SAFETY: callers hold env_lock; nextest isolates test processes.
         unsafe { std::env::set_var(name, value) };
         Self { name, previous }
     }
 
     pub fn unset(name: &'static str) -> Self {
         let previous = std::env::var_os(name);
-        // SAFETY: callers hold ENV_LOCK; nextest isolates test processes.
+        // SAFETY: callers hold env_lock; nextest isolates test processes.
         unsafe { std::env::remove_var(name) };
         Self { name, previous }
     }

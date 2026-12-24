@@ -264,7 +264,7 @@ fn unescape_udev(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_env::{ENV_LOCK, EnvVarGuard, scratch_dir};
+    use crate::test_env::{EnvVarGuard, env_lock, scratch_dir};
     use std::os::unix::ffi::OsStrExt;
 
     /// The walk's scope with `build/` in the effective rules, and the guards
@@ -274,7 +274,7 @@ mod tests {
         [EnvVarGuard; 2],
         crate::scan::Scope,
     ) {
-        let lock = ENV_LOCK.lock().unwrap();
+        let lock = env_lock();
         let base = scratch_dir("bs-mount-scope");
         let env = [
             EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap()),

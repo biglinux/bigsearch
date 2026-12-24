@@ -205,9 +205,7 @@ fn catalogue_pass_skips_kept_documents() {
 
 #[test]
 fn disabled_store_erases_its_files() {
-    let _env = crate::test_env::ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _env = crate::test_env::env_lock();
     let xdg_data = crate::test_env::scratch_dir("bs-history-erase");
     let _data_home = crate::test_env::EnvVarGuard::set("XDG_DATA_HOME", xdg_data.to_str().unwrap());
     let objects = crate::config::history_dir().join("objects/ab");

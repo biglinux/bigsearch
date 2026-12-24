@@ -1,7 +1,6 @@
 //! Background content pass: extract text from eligible files with a small throttled
 //! worker pool, then enrich the (already name-indexed) docs with a `body` field.
 //! Workers run extraction concurrently; a single writer applies the results.
-use crate::content_dedupe::{ContentClaim, ContentSignatures};
 use crate::index::{ContentFields, content_fields};
 use crate::{catalogue, extract, throttle};
 use anyhow::{Context, Result};
@@ -356,21 +355,15 @@ pub(crate) fn index_content_limited_with_writer(
     }
 
     let queue = Arc::new(Mutex::new(files.into_iter()));
-    let signatures = dedupe_content_enabled().then(|| {
-        Arc::new(Mutex::new(ContentSignatures::load(
-            crate::config::content_signature_path(),
-        )))
-    });
     // Bounded channel: workers block when the writer falls behind, so extracted
     // bodies never pile up unboundedly in memory (backpressure).
     let (tx, rx) = mpsc::sync_channel::<ContentResult>(content_channel_capacity());
     let mut workers = Vec::new();
     for _ in 0..default_workers() {
         let queue = queue.clone();
-        let signatures = signatures.clone();
         let tx = tx.clone();
         workers.push(std::thread::spawn(move || {
-            run_extraction_worker(&queue, signatures.as_deref(), &tx)
+            run_extraction_worker(&queue, &tx)
         }));
     }
     drop(tx); // close channel once all workers finish
@@ -382,15 +375,6 @@ pub(crate) fn index_content_limited_with_writer(
         // its list with it, as it already took the file it was reading.
         busy.extend(w.join().unwrap_or_default());
     }
-    if let Some(signatures) = signatures {
-        let mut signatures = signatures.lock().expect("signature lock");
-        // Copies of text their representative has lost: forgotten, so
-        // the next pass reads them.
-        for path in signatures.take_released() {
-            content_state.remove(&path);
-        }
-        signatures.persist()?;
-    }
     content_state.persist()?;
     Ok(BatchRead { indexed, busy })
 }
@@ -400,7 +384,6 @@ pub(crate) fn index_content_limited_with_writer(
 /// busy; returns the files it found busy.
 fn run_extraction_worker(
     queue: &Mutex<std::vec::IntoIter<PathBuf>>,
-    signatures: Option<&Mutex<ContentSignatures>>,
     tx: &mpsc::SyncSender<ContentResult>,
 ) -> Vec<PathBuf> {
     throttle::lower_priority();
@@ -422,18 +405,7 @@ fn run_extraction_worker(
         // other process can take a write lease, so no reader below skips the file.
         let body = match extract::open_regular_with(&path, libc::O_NOFOLLOW, extract::OnLease::Fail)
         {
-            Ok(_lease_bar) => {
-                let duplicate = signatures.is_some_and(|signatures| {
-                    matches!(
-                        signatures
-                            .lock()
-                            .expect("signature lock")
-                            .claim(&path, size),
-                        ContentClaim::Duplicate
-                    )
-                });
-                if duplicate { None } else { extract_body(&path) }
-            }
+            Ok(_lease_bar) => extract_body(&path),
             // No result: the file stays pending and a later pass reads it.
             Err(extract::Unopened::Busy) => {
                 busy.push(path);
@@ -524,10 +496,6 @@ fn write_content_results(
         writer.commit().context("commit content")?;
     }
     Ok(indexed)
-}
-
-fn dedupe_content_enabled() -> bool {
-    crate::settings::env_bool("BIG_SEARCH_DEDUP_CONTENT").unwrap_or(false)
 }
 
 /// One pending backfill batch selected from the complete name catalogue without
@@ -699,10 +667,7 @@ pub fn clear_content_state(kept: &[PathBuf]) -> Result<()> {
         crate::catalogue::CONTENT_NAMESPACE,
     );
     content_state.clear_except(kept);
-    content_state.persist()?;
-    let mut signatures = ContentSignatures::load(crate::config::content_signature_path());
-    signatures.clear();
-    signatures.persist()
+    content_state.persist()
 }
 
 pub fn daemon_batch_limit() -> usize {

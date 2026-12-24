@@ -521,9 +521,7 @@ mod tests {
     /// Tests below change PATH and timeout variables, which every test in the
     /// crate shares: they hold the crate-wide lock.
     fn subprocess_env_guard() -> std::sync::MutexGuard<'static, ()> {
-        crate::test_env::ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        crate::test_env::env_lock()
     }
 
     /// `PATH` with `bin` first, so its fake extractor wins.

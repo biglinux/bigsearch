@@ -198,9 +198,7 @@ mod tests {
 
     #[test]
     fn composed_text_stops_at_extraction_cap() {
-        let _lock = crate::test_env::ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _lock = crate::test_env::env_lock();
         let _cap = crate::test_env::EnvVarGuard::set("BIG_SEARCH_EXTRACT_MAX_MB", "1");
         let cap = max_extract_bytes();
         // U+FDFA is 3 bytes and 33 under NFKC.

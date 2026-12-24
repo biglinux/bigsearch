@@ -188,9 +188,7 @@ fn text_file_and_binary_reject() {
 
 #[test]
 fn office_skips_oversized_input() {
-    let _lock = crate::test_env::ENV_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _lock = crate::test_env::env_lock();
     let dir = temporary_extract_dir("cap");
     let path = dir.join("huge.docx");
     let _cap = crate::test_env::EnvVarGuard::set("BIG_SEARCH_CONTENT_MAX_MB", "1");
@@ -202,9 +200,7 @@ fn office_skips_oversized_input() {
 
 #[test]
 fn text_skips_oversized_input() {
-    let _lock = crate::test_env::ENV_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _lock = crate::test_env::env_lock();
     let dir = temporary_extract_dir("textcap");
     let path = dir.join("huge.txt");
     let _cap = crate::test_env::EnvVarGuard::set("BIG_SEARCH_TEXT_MAX_MB", "1");
@@ -366,9 +362,7 @@ fn zip_entry_cap_refuses_one_more() {
 /// spent: a part past it is not read.
 #[test]
 fn archive_markup_budget_stops_reading() {
-    let _lock = crate::test_env::ENV_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _lock = crate::test_env::env_lock();
     let _cap = crate::test_env::EnvVarGuard::set("BIG_SEARCH_EXTRACT_MAX_MB", "1");
     let empty_rows = format!("<worksheet>{}</worksheet>", "<row/>".repeat(1 << 18));
     let last = r#"<worksheet><row><c t="inlineStr"><is><t>fim</t></is></c></row></worksheet>"#;
