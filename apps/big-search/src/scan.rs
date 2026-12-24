@@ -475,7 +475,7 @@ fn apply_scan_change(
     Ok(())
 }
 
-fn retained_offline_roots() -> Vec<PathBuf> {
+pub(crate) fn retained_offline_roots() -> Vec<PathBuf> {
     crate::settings::sources()
         .all()
         .iter()
@@ -871,5 +871,25 @@ mod tests {
             !paths.iter().any(|path| path.contains("/build/")),
             "build directories should be pruned: {paths:?}"
         );
+
+        // One `!` line of the user's brings a folder back with what it holds,
+        // and a byte that is not UTF-8 spoils only its own line.
+        std::fs::create_dir_all(home.join("Private/diary")).unwrap();
+        let user = crate::config::user_ignore();
+        std::fs::create_dir_all(user.parent().unwrap()).unwrap();
+        std::fs::write(&user, b"# n\xe3o indexar\nPrivate/\n!node_modules/\n").unwrap();
+        write_effective_ignore().unwrap();
+        let paths = visible_dirs(&home);
+        assert!(paths.contains(&home.join("project/node_modules/pkg")));
+        assert!(!paths.contains(&home.join("Private")), "{paths:?}");
+        assert!(
+            !paths.contains(&home.join("project/app/build")),
+            "{paths:?}"
+        );
+
+        // Rules that cannot be read are an error, never an empty list.
+        std::fs::remove_file(&user).unwrap();
+        std::fs::create_dir(&user).unwrap();
+        assert!(write_effective_ignore().is_err());
     }
 }

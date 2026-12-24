@@ -11,20 +11,17 @@ use std::sync::{Arc, OnceLock};
 /// Built-in excludes (build artifacts, vendored deps, generated/lock files) applied
 /// regardless of whether a dir is a git repo. Users extend/override these in
 /// `~/.config/big-search/ignore` (gitignore syntax; `!pattern` re-includes).
+/// A folder is named once, without a `**/name/**` line: nothing inside a folder
+/// left out is ever asked about, and a `!name/` line of the user's then brings
+/// back what it holds too.
 pub(super) const DEFAULT_IGNORE: &str = "\
 # big-search default ignores: edit ~/.config/big-search/ignore to customize.
 target/
-**/target/**
 node_modules/
-**/node_modules/**
 dist/
-**/dist/**
 build/
-**/build/**
 out/
-**/out/**
 vendor/
-**/vendor/**
 AppData/
 ProgramData/
 Program Files/
@@ -35,25 +32,15 @@ System Volume Information/
 Recovery/
 EFI/
 __pycache__/
-**/__pycache__/**
 .venv/
-**/.venv/**
 venv/
-**/venv/**
 bower_components/
-**/bower_components/**
 .next/
-**/.next/**
 .nuxt/
-**/.nuxt/**
 .svelte-kit/
-**/.svelte-kit/**
 .gradle/
-**/.gradle/**
 .tox/
-**/.tox/**
 coverage/
-**/coverage/**
 *.lock
 package-lock.json
 yarn.lock
@@ -117,16 +104,23 @@ pub fn seed_user_ignore() {
 ///
 /// # Errors
 ///
-/// Returns an error when the file or its folder cannot be written.
+/// Returns an error when the file or its folder cannot be written, and when
+/// the user's file exists but cannot be read: the rules written before stay.
 pub fn write_effective_ignore() -> Result<String> {
     let path = crate::config::effective_ignore();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
     let mut content = String::from(DEFAULT_IGNORE);
-    if let Ok(user) = std::fs::read_to_string(crate::config::user_ignore()) {
-        content.push_str("\n# --- user overrides ---\n");
-        content.push_str(&user);
+    let user = crate::config::user_ignore();
+    match std::fs::read(&user) {
+        Ok(rules) => {
+            content.push_str("\n# --- user overrides ---\n");
+            // A byte that is not UTF-8 spoils its own line, not the others.
+            content.push_str(&String::from_utf8_lossy(&rules));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).with_context(|| format!("read {}", user.display())),
     }
     std::fs::write(&path, &content).context("write effective ignore")?;
     Ok(content)
