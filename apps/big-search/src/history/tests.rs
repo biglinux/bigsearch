@@ -1,4 +1,5 @@
 use super::disk::filesystem_id;
+use super::shared_history::identity_at;
 use super::*;
 
 pub(super) fn store_with(conn: Connection, dir: &Path) -> History {
@@ -52,7 +53,12 @@ fn rename_over_a_kept_document() {
         .unwrap();
     }
     let transaction = conn.unchecked_transaction().unwrap();
-    follow_renames(&transaction, [(Path::new("/d/a.md"), Path::new("/d/b.md"))]).unwrap();
+    follow_renames(
+        &transaction,
+        [(Path::new("/d/a.md"), Path::new("/d/b.md"))],
+        &[],
+    )
+    .unwrap();
     transaction.commit().unwrap();
     assert_eq!(
         version_owners(&conn),
@@ -88,6 +94,7 @@ fn rename_with_a_missing_document() {
             (Path::new("/d/a.md"), Path::new("/d/b.md")),
             (Path::new("/d/c.md"), Path::new("/d/e.md")),
         ],
+        &[],
     )
     .unwrap();
     transaction.commit().unwrap();
@@ -119,7 +126,8 @@ fn path_row_kept_or_parked() {
     let notes = dir.join("notes.odt");
     std::fs::write(&notes, b"new").unwrap();
     let metadata = std::fs::metadata(&notes).unwrap();
-    let (fs, ino, born) = identity(&notes, &metadata).unwrap();
+    let file = identity(&notes, &metadata).unwrap();
+    let (fs, ino, born) = file;
     let born = born.expect("this filesystem records birth times");
     // (recorded inode, missing since, run started at, the row stays the path's)
     for (row_ino, missing_since, started_at, kept) in [
@@ -138,7 +146,9 @@ fn path_row_kept_or_parked() {
         )
         .unwrap();
         store.started_at = started_at;
-        let id = store.upsert_file(&notes, &metadata).unwrap();
+        let id = store
+            .upsert_file(&notes, store.row_at(&notes).unwrap(), &metadata, file)
+            .unwrap();
         let conn = store.conn.as_ref().unwrap();
         let parked_from: Option<String> = conn
             .query_row("SELECT parked_from FROM files WHERE id = 7", [], |row| {
@@ -353,21 +363,21 @@ fn kept_under(conn: &Connection, path: &Path, id: i64, file: &Path) {
 #[test]
 fn restore_through_kept_spelling() {
     let (dir, store, real, alias) = alias_fixture("bs-history-restore-spelling");
-    let conn = store.conn.as_ref().unwrap();
-    kept_under(conn, &alias, 1, &real);
-    let refusal = store
+    kept_under(store.conn.as_ref().unwrap(), &alias, 1, &real);
+    let history = SharedHistory::new(store);
+    let refusal = history
         .check_restore_through(&alias, &real)
         .unwrap_err()
         .to_string();
     let named = format!("{} leads to {} now", alias.display(), real.display());
     assert!(refusal.contains(&named), "{refusal}");
-    store
+    history
         .check_restore_through(&alias, &dir.join("real/missing.txt"))
         .unwrap();
-    store
+    history
         .check_restore_through(&dir.join("alias/other.txt"), &real)
         .unwrap();
-    assert_eq!(file_id_for_path(conn, &alias).unwrap(), Some(1));
+    assert_eq!(row_ids(history.lock().conn.as_ref().unwrap()), [1]);
 }
 
 /// A copy of `real` into the object `name`, taken without the lock, as the
@@ -405,7 +415,7 @@ fn copy_follows_rows_changed_meanwhile() {
         .unwrap()
         .unchecked_transaction()
         .unwrap();
-    follow_renames(&transaction, [(renamed.as_path(), real.as_path())]).unwrap();
+    follow_renames(&transaction, [(renamed.as_path(), real.as_path())], &[]).unwrap();
     transaction.commit().unwrap();
     assert!(store.finish_version(version, Ok(())).unwrap());
     let owner: i64 = store
@@ -422,7 +432,7 @@ fn copy_follows_rows_changed_meanwhile() {
 
     let version = copy_in_flight(&mut store, &dir, &real, "ff/forgotten");
     let object = version.object.clone();
-    store.forget(&[&real], None).unwrap();
+    store.forget(&[&real], None, None).unwrap();
     assert!(!store.finish_version(version, Ok(())).unwrap());
     assert!(!object.exists());
     assert_eq!(kept_objects(&store), Vec::<String>::new());
@@ -635,7 +645,9 @@ fn forget_erases_the_name() {
         })
     };
     assert!(holds_name());
-    store.forget(&[&file], Some(&file)).unwrap();
+    store
+        .forget(&[&file], Some(&file), identity_at(&file).unwrap())
+        .unwrap();
     assert!(!holds_name());
 
     // One that could not erase is finished by the next, which finds no row.
@@ -644,10 +656,16 @@ fn forget_erases_the_name() {
     other
         .execute_batch("BEGIN; SELECT count(*) FROM files;")
         .unwrap();
-    assert!(store.forget(&[&file], Some(&file)).is_err());
+    assert!(
+        store
+            .forget(&[&file], Some(&file), identity_at(&file).unwrap())
+            .is_err()
+    );
     drop(other);
     assert!(holds_name());
-    store.forget(&[&file], Some(&file)).unwrap();
+    store
+        .forget(&[&file], Some(&file), identity_at(&file).unwrap())
+        .unwrap();
     assert!(!holds_name());
 }
 
@@ -664,7 +682,11 @@ fn undeletable_copy_reported() {
     let conn = store.conn.as_ref().unwrap();
     kept_under(conn, &real, 1, &real);
     kept_under(conn, &other, 2, &other);
-    assert!(store.forget(&[&real], Some(&real)).is_err());
+    assert!(
+        store
+            .forget(&[&real], Some(&real), identity_at(&real).unwrap())
+            .is_err()
+    );
     assert_eq!(kept_objects(&store), ["object-1", "object-2"]);
     assert!(store.forget_everything().is_err());
     assert_eq!(kept_objects(&store), ["object-1"]);
@@ -697,7 +719,9 @@ fn forget_reaches_the_file_rows() {
         for (key, id, file) in rows {
             kept_under(conn, key, *id, file);
         }
-        store.forget(spellings, Some(&real)).unwrap();
+        store
+            .forget(spellings, Some(&real), identity_at(&real).unwrap())
+            .unwrap();
         row_ids(store.conn.as_ref().unwrap())
     };
     let other_at_alias = [
@@ -719,7 +743,9 @@ fn forget_reaches_the_file_rows() {
         .unwrap();
     kept_under(conn, &real, 1, &other);
     park(conn, 1).unwrap();
-    store.forget(&[&alias, &real], Some(&real)).unwrap();
+    store
+        .forget(&[&alias, &real], Some(&real), identity_at(&real).unwrap())
+        .unwrap();
     assert_eq!(row_ids(store.conn.as_ref().unwrap()), Vec::<i64>::new());
 }
 
@@ -736,7 +762,7 @@ fn rename_into_non_utf8_refused() {
     .unwrap();
     let latin1 = Path::new(std::ffi::OsStr::from_bytes(b"/d/Relat\xf3rios.md"));
     let transaction = conn.unchecked_transaction().unwrap();
-    assert!(follow_renames(&transaction, [(Path::new("/d/a.md"), latin1)]).is_err());
+    assert!(follow_renames(&transaction, [(Path::new("/d/a.md"), latin1)], &[]).is_err());
     drop(transaction);
     assert_eq!(
         file_id_for_path(&conn, Path::new("/d/a.md")).unwrap(),

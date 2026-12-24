@@ -390,12 +390,10 @@ impl World {
     /// the path settled at once, the version kept once the file is quiet.
     fn saved(&mut self, path: &Path) {
         if let Some(history) = &self.history {
-            let mut store = history.lock();
-            store.note_change(path).expect("note the change");
-            store
+            history.note_change(path).expect("note the change");
+            history
                 .save_version(path, Reason::Saved)
                 .expect("save a version");
-            drop(store);
             self.attribute(path);
         }
     }
@@ -528,10 +526,7 @@ impl World {
         std::fs::rename(&from, &to).expect("move a folder");
         self.carry(&from, &to);
         if let Some(history) = &self.history {
-            history
-                .lock()
-                .note_rename(&from, &to)
-                .expect("follow the rename");
+            history.note_rename(&from, &to).expect("follow the rename");
             for (id, key) in &left {
                 if !parked_from(&self.store, key).contains(id) {
                     self.fail(&format!(
@@ -620,10 +615,7 @@ impl World {
         let lineage = self.lineage.remove(from).expect("a living document");
         self.lineage.insert(to.to_path_buf(), lineage);
         match &self.history {
-            Some(history) => history
-                .lock()
-                .note_rename(from, to)
-                .expect("follow the rename"),
+            Some(history) => history.note_rename(from, to).expect("follow the rename"),
             None => {
                 self.scattered.insert(lineage);
             }
@@ -670,7 +662,6 @@ impl World {
         self.history
             .as_ref()
             .expect("running")
-            .lock()
             .forget(&spellings, resolved.as_deref())
             .expect("forget");
         let forgotten: Vec<u32> = lineages_before
@@ -737,15 +728,13 @@ impl World {
         let Some(history) = &self.history else {
             return;
         };
-        let mut store = history.lock();
         let outcome = if spelled == path {
             Ok(())
         } else {
-            store.check_restore_through(&spelled, &path)
+            history.check_restore_through(&spelled, &path)
         }
-        .and_then(|()| store.save_version(&path, Reason::BeforeRestore));
-        let oldest = store.versions(&[&path]).expect("versions").pop();
-        drop(store);
+        .and_then(|()| history.save_version(&path, Reason::BeforeRestore));
+        let oldest = history.versions(&[&path]).expect("versions").pop();
         self.note(&format!("restore {}: {outcome:?}", spelled.display()));
         if outcome.is_ok() {
             self.attribute(&path);
@@ -790,13 +779,14 @@ impl World {
                 continue;
             }
             let metadata = std::fs::metadata(&document).expect("stat");
-            let mut store = history.lock();
-            let unkept = store.unkept(vec![(document.clone(), metadata.mtime(), metadata.len())]);
+            let unkept =
+                history
+                    .lock()
+                    .unkept(vec![(document.clone(), metadata.mtime(), metadata.len())]);
             if !unkept.is_empty() {
-                store
+                history
                     .save_version(&document, Reason::Saved)
                     .expect("save a version");
-                drop(store);
                 self.attribute(&document);
             }
         }
@@ -887,7 +877,7 @@ impl World {
         let folder = big_search::config::history_dir().join("objects");
         for document in documents {
             let lineage = self.lineage[document];
-            let listed = history.lock().versions(&[document]).expect("versions");
+            let listed = history.versions(&[document]).expect("versions");
             for version in listed {
                 let name = version
                     .object

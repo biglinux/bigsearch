@@ -81,10 +81,10 @@ pub(super) fn disk_capacity(path: &Path) -> io::Result<DiskCapacity> {
 /// What tells one file from another: its filesystem ([`filesystem_id`]),
 /// its inode number, and the birth time where the filesystem records one,
 /// since XFS hands a deleted document's inode number to the next new file.
-pub(crate) fn identity(
-    path: &Path,
-    metadata: &std::fs::Metadata,
-) -> io::Result<(i64, i64, Option<i64>)> {
+pub(crate) type FileIdentity = (i64, i64, Option<i64>);
+
+/// The [`FileIdentity`] of the file at `path`.
+pub(crate) fn identity(path: &Path, metadata: &std::fs::Metadata) -> io::Result<FileIdentity> {
     Ok((
         filesystem_id(path, metadata)?,
         metadata.ino().cast_signed(),

@@ -13,6 +13,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 
+use super::disk::FileIdentity;
+
 /// Whether this is a live session, where nothing survives the reboot: the root
 /// is an overlay.
 pub(super) fn is_live_session() -> bool {
@@ -189,7 +191,8 @@ pub(super) fn parked_from(conn: &Connection, keys: &[&Path]) -> Result<Vec<i64>>
 /// Left alone, the unique path would refuse the move, and `from`'s row would
 /// expire with every version in it. A row whose document was found gone is
 /// parked instead: at `to` it held nothing the rename overwrote, and at
-/// `from` it moves only with its own file, not another one that arrived there.
+/// `from` it moves only with its own file, when `arrived` names the row, not
+/// with another one that arrived there.
 ///
 /// # Errors
 ///
@@ -199,14 +202,13 @@ pub(super) fn parked_from(conn: &Connection, keys: &[&Path]) -> Result<Vec<i64>>
 pub(super) fn follow_renames<'a>(
     conn: &rusqlite::Transaction<'_>,
     moves: impl IntoIterator<Item = (&'a Path, &'a Path)>,
+    arrived: &[i64],
 ) -> Result<()> {
     for (from, to) in moves {
         let Some(moved) = kept_at(conn, from)? else {
             continue;
         };
-        if moved.missing_since.is_some()
-            && !std::fs::symlink_metadata(to).is_ok_and(|metadata| moved.records(&metadata))
-        {
+        if moved.missing_since.is_some() && !arrived.contains(&moved.id) {
             park(conn, moved.id)?;
             continue;
         }
@@ -261,12 +263,30 @@ pub(super) fn rows_under(conn: &Connection, folder: &Path) -> Result<Vec<(i64, P
     .map_err(Into::into)
 }
 
+/// The rows at `path` or below it whose documents were found gone, with their keys.
+pub(super) fn missing_under(conn: &Connection, path: &Path) -> Result<Vec<(PathBuf, Kept)>> {
+    let Some(key) = path.to_str() else {
+        return Ok(Vec::new());
+    };
+    // The key range is the one of `rows_under`.
+    conn.prepare(
+        "SELECT id, current_path, ino, born, missing_since FROM files
+          WHERE (current_path = ?1 OR (current_path > ?2 AND current_path < ?3))
+            AND missing_since IS NOT NULL",
+    )?
+    .query_map(params![key, format!("{key}/"), format!("{key}0")], |row| {
+        Ok((
+            PathBuf::from(row.get::<_, String>("current_path")?),
+            Kept::read(row)?,
+        ))
+    })?
+    .collect::<rusqlite::Result<_>>()
+    .map_err(Into::into)
+}
+
 /// The rows recorded for the file with this `(fs, ino, born)`, parked ones
 /// included. A row or a file without a birth time matches on `(fs, ino)` alone.
-pub(super) fn rows_of_file(
-    conn: &Connection,
-    (fs, ino, born): (i64, i64, Option<i64>),
-) -> Result<Vec<i64>> {
+pub(super) fn rows_of_file(conn: &Connection, (fs, ino, born): FileIdentity) -> Result<Vec<i64>> {
     conn.prepare(
         "SELECT id FROM files
           WHERE fs = ?1 AND ino = ?2 AND (born IS NULL OR ?3 IS NULL OR born = ?3)",

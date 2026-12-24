@@ -12,9 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
 
-use super::disk::{
-    clone_file, disk_capacity, low_disk_threshold, recovered_disk_target, shortfall,
-};
+use super::disk::{disk_capacity, low_disk_threshold, recovered_disk_target, shortfall};
 use super::store::{Kept, all_rows, kept_at, now_secs, park};
 use super::{Reason, SharedHistory};
 
@@ -467,7 +465,7 @@ fn queue_event(history: &SharedHistory, pending: &mut Pending, event: HistoryEve
             pending.note(path, QUIET_PERIOD);
         }
         HistoryEvent::Renamed(from, to) => {
-            let noted = history.lock().note_rename(&from, &to);
+            let noted = history.note_rename(&from, &to);
             if let Err(error) = noted {
                 log::debug!("could not follow a rename: {error:#}");
             }
@@ -488,11 +486,11 @@ fn queue_event(history: &SharedHistory, pending: &mut Pending, event: HistoryEve
     }
 }
 
-/// [`super::History::note_change`] at once, not when the version is due: a
+/// [`SharedHistory::note_change`] at once, not when the version is due: a
 /// stop before then would leave the row recording a file the next start
 /// takes for one that arrived while nothing watched.
 fn note_change(history: &SharedHistory, path: &Path) {
-    let noted = history.lock().note_change(path);
+    let noted = history.note_change(path);
     if let Err(error) = noted {
         log::warn!("could not note a change of {}: {error:#}", path.display());
     }
@@ -505,7 +503,7 @@ fn save_versions(history: &SharedHistory, mut documents: impl Iterator<Item = Pa
     let until = std::time::Instant::now() + WORK_BUDGET;
     while std::time::Instant::now() < until {
         let Some(path) = documents.next() else { break };
-        match save_version_unlocked(history, &path) {
+        match history.save_version(&path, Reason::Saved) {
             Ok(true) => {
                 log::debug!("kept a version of {}", path.display());
                 kept_any = true;
@@ -515,25 +513,6 @@ fn save_versions(history: &SharedHistory, mut documents: impl Iterator<Item = Pa
         }
     }
     kept_any
-}
-
-/// [`super::History::save_version`] with the copy taken, and git's files read,
-/// outside the lock: at idle priority either can wait a long time, and the file
-/// manager's request before a restore must not wait with it.
-fn save_version_unlocked(history: &SharedHistory, path: &Path) -> Result<bool> {
-    let git = history.lock().git;
-    if git.keeps_history_of(path) {
-        return Ok(false);
-    }
-    let prepared = history.lock().prepare_version(path, Reason::Saved);
-    match prepared {
-        Ok(Some(version)) => {
-            let copied = clone_file(path, &version.metadata, &version.object);
-            history.lock().finish_version(version, copied)
-        }
-        Ok(None) => Ok(false),
-        Err(error) => Err(error),
-    }
 }
 
 /// One housekeeping turn: free space, the budget, and, once per
@@ -732,13 +711,7 @@ mod tests {
         .join();
         assert!(panicked.is_err());
         check_kept_paths(&history).unwrap();
-        assert!(
-            history
-                .lock()
-                .versions(&[dir.join("a.odt")])
-                .unwrap()
-                .is_empty()
-        );
+        assert!(history.versions(&[dir.join("a.odt")]).unwrap().is_empty());
     }
 
     /// Guards: recovery: a step that panics holding the store costs that step
@@ -804,7 +777,7 @@ mod tests {
         let history = SharedHistory::new(store);
         let mut holder = crate::test_env::hold_write_lease(&rules);
         std::thread::scope(|scope| {
-            let saving = scope.spawn(|| save_version_unlocked(&history, &note));
+            let saving = scope.spawn(|| history.save_version(&note, Reason::Saved));
             std::thread::sleep(std::time::Duration::from_millis(500));
             let store_free = history.0.try_lock().is_ok();
             let waiting = !saving.is_finished();

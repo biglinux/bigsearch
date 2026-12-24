@@ -76,9 +76,8 @@ fn restarted() -> SharedHistory {
 /// What the versions worker does with a save the watcher heard: the row at
 /// the path settled at once, the version kept once the file is quiet.
 fn heard_save(history: &SharedHistory, path: &Path) -> bool {
-    let mut store = history.lock();
-    store.note_change(path).expect("note the change");
-    store.save_version(path, Reason::Saved).expect("save")
+    history.note_change(path).expect("note the change");
+    history.save_version(path, Reason::Saved).expect("save")
 }
 
 /// Open the store in the scratch home and keep a first version of a document.
@@ -132,10 +131,7 @@ fn replacing_save_keeps_the_earlier_state(history: &SharedHistory, document: &Pa
 
     // One, not two: the state the document is in right now is not an *earlier*
     // version of it, so it is left out of the list.
-    let versions = history
-        .lock()
-        .versions(&[document])
-        .expect("read the versions");
+    let versions = history.versions(&[document]).expect("read the versions");
     assert_eq!(versions.len(), 1, "{versions:?}");
     let oldest = versions.last().expect("one earlier version");
     assert_eq!(
@@ -169,12 +165,11 @@ fn rename_carries_the_history(history: &SharedHistory, home: &Path, document: &P
     // What the watcher does with a rename pair; the next save replaces the
     // inode, so this is the only link to the document's past.
     history
-        .lock()
         .note_rename(document, &renamed)
         .expect("note the rename");
     write_by_replacing(&renamed, "versão C");
     heard_save(history, &renamed);
-    let after_rename = history.lock().versions(&[&renamed]).expect("versions");
+    let after_rename = history.versions(&[&renamed]).expect("versions");
     assert!(
         !after_rename.is_empty(),
         "the history did not follow the renamed document: {after_rename:?}"
@@ -200,13 +195,11 @@ fn state_before_a_restore_survives(history: &SharedHistory, renamed: &Path) {
     // The file manager asks for the same state again, right before writing an
     // older version over it. Nothing new to clone, and that row is the undo.
     history
-        .lock()
         .save_version(renamed, Reason::BeforeRestore)
         .expect("keep the state before going back");
     write_by_replacing(renamed, "versão A");
     heard_save(history, renamed);
     let undo = history
-        .lock()
         .versions(&[renamed])
         .expect("versions")
         .into_iter()
@@ -223,34 +216,22 @@ fn hidden_rename_and_forget(history: &SharedHistory, home: &Path, renamed: &Path
     // history must not follow, or a later "forget" could never find it.
     let on_its_way_out = home.join("Documentos/.bigfiles-delete-copy-9f2c.odt");
     history
-        .lock()
         .note_rename(renamed, &on_its_way_out)
         .expect("note the rename");
     assert!(
-        !history
-            .lock()
-            .versions(&[renamed])
-            .expect("versions")
-            .is_empty(),
+        !history.versions(&[renamed]).expect("versions").is_empty(),
         "the history followed the document out of reach"
     );
 
     // And forgetting takes the objects with it, not just the rows.
     let objects: Vec<PathBuf> = history
-        .lock()
         .versions(&[renamed])
         .expect("versions")
         .into_iter()
         .map(|version| version.object)
         .collect();
-    history.lock().forget(&[renamed], None).expect("forget");
-    assert!(
-        history
-            .lock()
-            .versions(&[renamed])
-            .expect("versions")
-            .is_empty()
-    );
+    history.forget(&[renamed], None).expect("forget");
+    assert!(history.versions(&[renamed]).expect("versions").is_empty());
     for object in objects {
         assert!(!object.exists(), "{} was left behind", object.display());
     }
@@ -263,7 +244,7 @@ fn kept_twice(history: &SharedHistory, path: &Path) {
     heard_save(history, path);
     write_by_replacing(path, "segunda");
     heard_save(history, path);
-    assert_eq!(history.lock().versions(&[path]).expect("versions").len(), 1);
+    assert_eq!(history.versions(&[path]).expect("versions").len(), 1);
 }
 
 /// Guards: privacy action: a folder renamed while the service runs takes the
@@ -279,44 +260,18 @@ fn folder_rename_carries_the_history(history: &SharedHistory, home: &Path) {
     std::fs::create_dir(docs.join("arquivo")).expect("create the archive");
     std::fs::rename(docs.join("proj"), docs.join("arquivo/proj")).expect("move the folder");
     history
-        .lock()
         .note_rename(&docs.join("proj"), &docs.join("arquivo/proj"))
         .expect("note the rename");
     std::os::unix::fs::symlink(docs.join("arquivo/proj"), docs.join("proj")).expect("link");
 
     let moved = docs.join("arquivo/proj/a.odt");
-    assert_eq!(
-        history.lock().versions(&[&moved]).expect("versions").len(),
-        1
-    );
-    assert!(
-        history
-            .lock()
-            .versions(&[&inside])
-            .expect("versions")
-            .is_empty()
-    );
+    assert_eq!(history.versions(&[&moved]).expect("versions").len(), 1);
+    assert!(history.versions(&[&inside]).expect("versions").is_empty());
     for document in &beside {
-        assert_eq!(
-            history
-                .lock()
-                .versions(&[document])
-                .expect("versions")
-                .len(),
-            1
-        );
+        assert_eq!(history.versions(&[document]).expect("versions").len(), 1);
     }
-    history
-        .lock()
-        .forget(&[&moved], Some(&moved))
-        .expect("forget");
-    assert!(
-        history
-            .lock()
-            .versions(&[&moved])
-            .expect("versions")
-            .is_empty()
-    );
+    history.forget(&[&moved], Some(&moved)).expect("forget");
+    assert!(history.versions(&[&moved]).expect("versions").is_empty());
 }
 
 /// Guards: privacy action: forgetting a document through its path erases the
@@ -328,17 +283,8 @@ fn forget_after_a_move_while_stopped(history: &SharedHistory, home: &Path) {
     kept_twice(history, &before);
     std::fs::rename(docs.join("pasta"), docs.join("arquivo/pasta")).expect("move the folder");
     let now_at = docs.join("arquivo/pasta/c.odt");
-    history
-        .lock()
-        .forget(&[&now_at], Some(&now_at))
-        .expect("forget");
-    assert!(
-        history
-            .lock()
-            .versions(&[&before])
-            .expect("versions")
-            .is_empty()
-    );
+    history.forget(&[&now_at], Some(&now_at)).expect("forget");
+    assert!(history.versions(&[&before]).expect("versions").is_empty());
 }
 
 /// Guards: persisted data: `rm -r velha; mv nova velha` offers the deleted
@@ -358,7 +304,6 @@ fn folder_moved_onto_a_vanished_one(history: &SharedHistory, home: &Path) {
     let arriving = listed_objects(history, &docs.join("nova/e.odt"));
     std::fs::rename(docs.join("nova"), docs.join("velha")).expect("move the folder");
     history
-        .lock()
         .note_rename(&docs.join("nova"), &docs.join("velha"))
         .expect("note the rename");
     assert_eq!(arriving.len(), 1);
@@ -367,16 +312,12 @@ fn folder_moved_onto_a_vanished_one(history: &SharedHistory, home: &Path) {
     heard_save(history, &unmatched);
     assert!(
         history
-            .lock()
             .versions(&[&unmatched])
             .expect("versions")
             .is_empty()
     );
     for document in [&vanished, &unmatched] {
-        history
-            .lock()
-            .forget(&[document], Some(document))
-            .expect("forget");
+        history.forget(&[document], Some(document)).expect("forget");
     }
     for object in objects {
         assert!(!object.exists(), "{} was left behind", object.display());
@@ -398,16 +339,12 @@ fn folder_moved_while_stopped(history: &mut SharedHistory, home: &Path) {
     std::fs::write(docs.join("origem/x.odt"), "outra").expect("write");
     std::fs::rename(docs.join("origem"), docs.join("destino")).expect("move onto the namesake");
     history
-        .lock()
         .note_rename(&docs.join("origem"), &docs.join("destino"))
         .expect("note the rename");
     heard_save(history, &document);
     assert!(listed_objects(history, &document).is_empty());
     let moved = docs.join("guardada/x.odt");
-    history
-        .lock()
-        .forget(&[&moved], Some(&moved))
-        .expect("forget");
+    history.forget(&[&moved], Some(&moved)).expect("forget");
     for object in kept {
         assert!(!object.exists(), "{} was left behind", object.display());
     }
@@ -416,7 +353,6 @@ fn folder_moved_while_stopped(history: &mut SharedHistory, home: &Path) {
 /// The objects of the versions listed for `path`.
 fn listed_objects(history: &SharedHistory, path: &Path) -> Vec<PathBuf> {
     history
-        .lock()
         .versions(&[path])
         .expect("versions")
         .into_iter()
@@ -428,10 +364,7 @@ fn listed_objects(history: &SharedHistory, path: &Path) -> Vec<PathBuf> {
 /// saved, as the watcher never heard it change.
 fn caught_up(history: &SharedHistory, documents: &[&Path]) {
     for document in documents {
-        history
-            .lock()
-            .save_version(document, Reason::Saved)
-            .expect("save");
+        history.save_version(document, Reason::Saved).expect("save");
     }
 }
 
@@ -500,7 +433,7 @@ fn parked_versions_forgotten(history: &mut SharedHistory, home: &Path) {
         assert!(object.exists(), "{} is already gone", object.display());
         assert!(!at_r.contains(object), "{} is listed", object.display());
     }
-    history.lock().forget(&[&r], Some(&r)).expect("forget");
+    history.forget(&[&r], Some(&r)).expect("forget");
     for object in of_r {
         assert!(!object.exists(), "{} was left behind", object.display());
     }
@@ -519,7 +452,6 @@ fn linked_folder_never_kept(history: &SharedHistory, home: &Path) {
     assert!(!heard_save(history, &through_link));
     assert!(
         history
-            .lock()
             .versions(&[&through_link])
             .expect("versions")
             .is_empty()
