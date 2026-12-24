@@ -315,6 +315,33 @@ fn pause_stops_indexing() {
     }
 }
 
+/// A rebuild answered `ok` survives a pause that overtakes it.
+#[test]
+fn overtaken_rebuild_runs_on_resume() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let base = scratch_dir("bs-watch-rebuild-resume");
+    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
+    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let roots = [base.join("docs")];
+    std::fs::create_dir_all(&roots[0]).unwrap();
+    let (mut watch_loop, _tx, _history_rx) = stopping_loop(&base, &roots);
+    // A document the catalogue does not know, which only a rebuild clears.
+    let writer = watch_loop.writer.as_mut().unwrap();
+    writer
+        .add_document(tantivy::doc!(watch_loop.f.path => "/elsewhere/a.txt"))
+        .unwrap();
+    writer.commit().unwrap();
+    let mut documents_after = |paused, command| {
+        watch_loop.runtime.paused.store(paused, Ordering::Relaxed);
+        watch_loop
+            .handle(WatchMessage::ControlCommand(command))
+            .unwrap();
+        watch_loop.index.reader().unwrap().searcher().num_docs()
+    };
+    assert_eq!(documents_after(true, WatchControlCommand::Rebuild), 1);
+    assert_eq!(documents_after(false, WatchControlCommand::Resume), 0);
+}
+
 fn created(path: PathBuf) -> notify::Event {
     notify::Event::new(EventKind::Create(CreateKind::File)).add_path(path)
 }
@@ -348,6 +375,7 @@ fn stopping_loop<'a>(
         check_sources_at: None,
         content_backfill: ContentBackfill::new(Arc::default()),
         stop_status: None,
+        rebuild_on_resume: false,
         history_pass_done: true,
         history_cursor: None,
         history_has_room: Arc::new(AtomicBool::new(true)),

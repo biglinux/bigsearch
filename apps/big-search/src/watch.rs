@@ -212,6 +212,7 @@ pub fn run(
         check_sources_at,
         content_backfill,
         stop_status: None,
+        rebuild_on_resume: false,
         history_pass_done: false,
         history_cursor: None,
         history_has_room,
@@ -331,6 +332,8 @@ struct WatchLoop<'a> {
     content_backfill: ContentBackfill,
     /// The exit status of the [`WatchMessage::Stop`] taken, which ends the loop.
     stop_status: Option<i32>,
+    /// A rebuild was accepted, then a pause came before it ran.
+    rebuild_on_resume: bool,
     history_pass_done: bool,
     /// Where the pass over the catalogue has got to. It covers what no event
     /// could: the bursts that overflowed the kernel's queue, and saves made
@@ -482,17 +485,21 @@ impl WatchLoop<'_> {
                 if self.runtime.paused.load(Ordering::Relaxed) {
                     return Ok(());
                 }
+                if std::mem::take(&mut self.rebuild_on_resume) {
+                    return self.apply_control(WatchControlCommand::Rebuild);
+                }
                 log::info!("indexing resumed: reconciling the sources with the catalogue");
                 return self.walk_sources();
             }
             // The socket refuses both while paused; this guards the queue. A
             // paused watcher drops events, so no walk may record its run as
             // covered, and reads no text, so nothing would fill the content index
-            // a rebuild clears: `resume` walks.
+            // a rebuild clears: `resume` runs either.
             WatchMessage::ControlCommand(
-                WatchControlCommand::Rescan | WatchControlCommand::Rebuild,
+                command @ (WatchControlCommand::Rescan | WatchControlCommand::Rebuild),
             ) if self.runtime.paused.load(Ordering::Relaxed) => {
-                log::warn!("walk of the sources refused: indexing is paused");
+                self.rebuild_on_resume |= matches!(command, WatchControlCommand::Rebuild);
+                log::info!("walk of the sources put off: indexing is paused");
                 return Ok(());
             }
             WatchMessage::ControlCommand(WatchControlCommand::Rescan) => {
