@@ -217,6 +217,11 @@ impl State {
         self.dirty = true;
     }
 
+    /// Whether [`Self::persist`] has something to write.
+    pub(crate) const fn has_unsaved(&self) -> bool {
+        self.dirty
+    }
+
     /// Number of not-yet-flushed row changes. The scanner uses this to keep the
     /// pending map bounded on machines with little memory.
     pub fn pending_len(&self) -> usize {

@@ -314,8 +314,9 @@ pub(crate) fn reconcile_folder(
 /// `within`, only the catalogue rows below that folder are compared.
 /// `on_dir` gets every directory walked.
 ///
-/// The index is committed inside the pass, before the catalogue: a catalogue
-/// that ran ahead of the index would never report the difference again.
+/// The index is committed inside the pass, before the catalogue, also for what
+/// the caller had not saved yet: a catalogue that ran ahead of the index would
+/// never report the difference again.
 fn reconcile_roots(
     writer: &mut IndexWriter,
     f: &Fields,
@@ -327,6 +328,7 @@ fn reconcile_roots(
     let mut outcome = ReconcileOutcome::default();
     let scope = Scope::compile();
     state.scan_pass(|state| {
+        let caller_unsaved = state.has_unsaved();
         // The comparison reads the catalogue as persisted.
         state.persist()?;
         state.begin_scan()?;
@@ -355,7 +357,7 @@ fn reconcile_roots(
                 persist_state_if_needed(state)?;
             }
         }
-        if outcome.index_changed {
+        if caller_unsaved || outcome.index_changed {
             writer.commit().context("commit reconcile")?;
         }
         Ok(())
@@ -547,6 +549,29 @@ mod tests {
         delete_path(&writer, &f, &tree.join("sub/nested.md"));
         writer.commit().unwrap();
         assert_eq!(name_hits(&index, "nested"), 0);
+    }
+
+    /// Guards: persisted data: a pass that finds nothing of its own still
+    /// commits the name document behind a catalogue row it saves.
+    #[test]
+    fn pass_commits_callers_names() {
+        let base = scratch_dir("lsearch-scan-caller");
+        let tree = base.join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        let elsewhere = base.join("elsewhere.md");
+        std::fs::write(&elsewhere, b"x").unwrap();
+        let index = open_or_create(&base.join("idx")).unwrap();
+        let f = fields(&index).unwrap();
+        let mut writer = index.writer(15_000_000).unwrap();
+        let mut state =
+            State::empty(&base.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
+        upsert_path(&writer, &f, &elsewhere, None).unwrap();
+        state.set(&elsewhere, 1, 1);
+
+        let outcome = reconcile_folder(&mut writer, &f, &mut state, &tree, &mut |_| {}).unwrap();
+        assert!(!outcome.any());
+        drop(writer); // what a stop before the caller's own commit leaves
+        assert_eq!(name_hits(&index, "elsewhere"), 1);
     }
 
     #[test]
