@@ -1,3 +1,4 @@
+use super::epub::{MAX_EPUB_PARTS, epub_spine};
 use super::*;
 use std::io::Write;
 
@@ -108,6 +109,25 @@ fn html_page_indexed_as_text() {
     assert_eq!(page.declared_title.as_deref(), Some("Ata"));
     assert_eq!(page.prominent, ["Reunião"]);
     assert!(page.text.contains("Relatório"));
+}
+
+/// Expected values from the HTML standard: tag open state, comments and the
+/// numeric character reference table.
+#[test]
+fn html_text_keeps_text_and_drops_comments() {
+    for (html, text) in [
+        ("if a < b then <b>c</b>", "if a < b then c"),
+        ("1<2", "1<2"),
+        ("end <", "end <"),
+        ("x<!-- old <p>secret</p> text -->y", "xy"),
+        ("x<!-->y", "xy"),
+        ("x<!--->y", "xy"),
+        ("x<!-- never closed <p>y</p>", "x"),
+        ("don&#146;t &#x80;5 &#129;", "don\u{2019}t \u{20ac}5 \u{81}"),
+        ("&#159;&#160;&#127;", "\u{178}\u{a0}\u{7f}"),
+    ] {
+        assert_eq!(html_text(html), text, "{html}");
+    }
 }
 
 #[test]
@@ -405,6 +425,25 @@ fn epub_reads_spine_in_order() {
         first < second && text.contains("Uma noite destas…"),
         "{text:?}"
     );
+}
+
+/// Guards: bound: a spine naming one long file over and over costs that file
+/// once, and an endless one stops at the limit.
+#[test]
+fn epub_spine_is_bounded() {
+    let long = "a".repeat(10_000);
+    let repeated = "<itemref idref=\"c\"/>".repeat(5_000);
+    let package =
+        format!(r#"<package><item id="c" href="{long}"/><spine>{repeated}</spine></package>"#);
+    assert_eq!(epub_spine(package.as_bytes()).1, [long]);
+
+    let (mut items, mut refs) = (String::new(), String::new());
+    for i in 0..=MAX_EPUB_PARTS {
+        items.push_str(&format!(r#"<item id="c{i}" href="{i}.xhtml"/>"#));
+        refs.push_str(&format!(r#"<itemref idref="c{i}"/>"#));
+    }
+    let package = format!("<package>{items}<spine>{refs}</spine></package>");
+    assert_eq!(epub_spine(package.as_bytes()).1.len(), MAX_EPUB_PARTS);
 }
 
 #[test]

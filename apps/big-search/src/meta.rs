@@ -228,13 +228,12 @@ pub fn metadata_text(path: &Path, with_content: bool) -> Option<String> {
     if !metadata_config.any {
         return None;
     }
-    if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) > metadata_config.max_bytes {
-        return None;
-    }
-
     // The tags come first and are kept whatever the file turns out to be: a
     // tagged file with no readable metadata is still findable by its tag.
     let tags = tag_text(path);
+    if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) > metadata_config.max_bytes {
+        return tags;
+    }
     let ext = ext_of(path);
     let mut kind = ext.as_deref().and_then(kind_from_ext);
     let mut sniffed_mime: Option<String> = None;
@@ -261,8 +260,9 @@ pub fn metadata_text(path: &Path, with_content: bool) -> Option<String> {
         Kind::Video if metadata_config.video => parts.extend(media_text(path)),
         Kind::Image if metadata_config.image => parts.extend(image_text(path)),
         // Extension-less document found by sniffing → extract its text so it is
-        // searchable like a normally-suffixed file would be.
-        Kind::Document if with_content => {
+        // searchable like a normally-suffixed file would be. The text of a
+        // content path is already read by its extension.
+        Kind::Document if with_content && !crate::extract::is_content_path(path) => {
             if let Some(mime) = sniffed_mime.as_deref()
                 && let Some(text) = crate::extract::content_for_mime(path, mime)
             {
@@ -478,6 +478,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(text.starts_with("document #!/bin/sh"), "{}", &text[..40]);
         assert_eq!(text.len(), 1 << 20);
+    }
+
+    /// A page found by its extension was read as content: its text here would be
+    /// extracted and indexed twice.
+    #[test]
+    fn content_path_text_not_repeated() {
+        let dir = crate::test_env::scratch_dir("bsmeta-once");
+        let page = "<!DOCTYPE html><html><body>segredo</body></html>";
+        for (name, repeated) in [("page.html", false), ("page", true)] {
+            let path = dir.join(name);
+            std::fs::write(&path, page).unwrap();
+            let text = metadata_text(&path, true).unwrap_or_default();
+            assert_eq!(text.contains("segredo"), repeated, "{name}: {text:?}");
+        }
+    }
+
+    #[test]
+    fn tag_kept_past_size_cap() {
+        let dir = crate::test_env::scratch_dir("bsmeta-large-tagged");
+        let path = dir.join("viagem.mp4");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(config().max_bytes + 1).unwrap();
+        assert!(tag_tests::write_xattr(&path, TAGS_XATTR, b"ferias"));
+        assert_eq!(metadata_text(&path, true).as_deref(), Some("xdgtagferias"));
     }
 
     #[test]

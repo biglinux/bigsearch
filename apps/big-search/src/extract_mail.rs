@@ -129,7 +129,12 @@ fn multipart_text(kind: &str, content_type: &str, body: &str, depth: usize) -> O
         .split(delimiter.as_str())
         .skip(1)
         .take_while(|part| !part.starts_with("--"))
-        .map(|part| split_message(part.trim_prefix('\n')))
+        .map(|part| {
+            let part = part.trim_prefix('\n');
+            // A part without headers opens with the empty line that ends them.
+            part.strip_prefix('\n')
+                .map_or_else(|| split_message(part), |body| ("", body))
+        })
         .collect();
     // An alternative's plain text and its HTML say the same: keep one.
     let plain = parts
@@ -318,6 +323,14 @@ Content-Transfer-Encoding: base64\r\n\r\nJVBERi0=\r\n--b1--\r\n";
         assert!(text.contains("Reunião"), "{text}");
         let latin = b"Subject: Ola\nContent-Type: text/plain; charset=ISO-8859-1\n\nRelat\xf3rio\n";
         assert!(read_eml(latin).expect("text").0.contains("Relatório"));
+    }
+
+    /// RFC 2046, section 5.1: a part may have no headers, and is then plain text.
+    #[test]
+    fn headerless_part_keeps_first_paragraph() {
+        let eml = "Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\r\nPrimeiro\r\n\r\nSegundo\r\n--b--\r\n";
+        let (text, _) = read_eml(eml.as_bytes()).expect("text");
+        assert_eq!(text.trim(), "Primeiro\n\nSegundo");
     }
 
     #[test]
