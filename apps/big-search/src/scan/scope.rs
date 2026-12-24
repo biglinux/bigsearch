@@ -1,7 +1,7 @@
 //! What lies outside the index: hidden paths, the built-in and personal ignore
 //! rules every source shares, and the ignore files of each folder.
 
-use crate::extract::{open_regular, open_regular_with};
+use crate::extract::{OnLease, open_regular, open_regular_with};
 use anyhow::{Context, Result};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::ffi::OsStr;
@@ -120,7 +120,7 @@ pub fn write_effective_ignore() -> Result<String> {
         Ok(rules) => {
             content.push_str("\n# --- user overrides ---\n");
             // A byte that is not UTF-8 spoils its own line, not the others.
-            content.push_str(&String::from_utf8_lossy(&rules));
+            content.push_str(String::from_utf8_lossy(&rules).trim_prefix('\u{feff}'));
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error).with_context(|| format!("read {}", user.display())),
@@ -455,7 +455,8 @@ fn read_ignore_file(
     limit: usize,
 ) -> Option<Arc<IgnoreFile>> {
     let mut bytes = Vec::new();
-    let read = open_regular_with(file, flags)
+    // Taken as absent, a file another process holds would let in what it leaves out.
+    let read = open_regular_with(file, flags, OnLease::Wait)
         .ok()?
         .take(limit as u64 + 1)
         .read_to_end(&mut bytes);

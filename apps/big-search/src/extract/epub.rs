@@ -2,9 +2,8 @@
 //! each spine chapter in reading order, read as HTML by [`super::html_text`].
 use super::{
     decode_entities, exceeds_input_cap, html_text, max_extract_bytes, open_archive, push_xml_text,
-    truncate_to_char_boundary, zip_entry,
+    read_part, truncate_to_char_boundary, zip_entry,
 };
-use std::io::Read;
 use std::path::Path;
 
 /// Spine documents read from one EPUB, against a book built to be endless.
@@ -25,15 +24,8 @@ pub(super) fn read_epub(path: &Path) -> Option<(String, Option<String>)> {
     // turns out damaged included.
     let mut inflate_budget = cap.saturating_mul(4);
     let mut part = |name: &str| -> Option<String> {
-        let mut entry = zip_entry(&mut zip, name).ok()?;
-        let mut bytes = Vec::new();
-        let read = entry
-            .by_ref()
-            .take(cap.min(inflate_budget) as u64)
-            .read_to_end(&mut bytes);
-        inflate_budget -= bytes.len();
-        read.ok()?;
-        Some(crate::extract::lossy_utf8(bytes))
+        let entry = zip_entry(&mut zip, name).ok()?;
+        read_part(entry, cap, &mut inflate_budget).map(crate::extract::lossy_utf8)
     };
     let container = part("META-INF/container.xml")?;
     let opf_path = epub_package(container.as_bytes())?;

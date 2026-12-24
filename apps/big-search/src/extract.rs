@@ -17,7 +17,7 @@ use std::path::Path;
 /// readers' one way to a file's bytes. A `stat` taken before cannot see a FIFO
 /// renamed into place since, and a plain open of one waits for a writer.
 pub(crate) fn open_regular(path: &Path) -> Option<std::fs::File> {
-    open_regular_with(path, 0).ok()
+    open_regular_with(path, 0, OnLease::Fail).ok()
 }
 
 /// Why [`open_regular_with`] gave no file.
@@ -44,16 +44,25 @@ impl From<std::io::Error> for Unopened {
 static PROC_FD_MISSING_REPORTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// What to do about another process's write lease on the file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OnLease {
+    /// Give [`Unopened::Busy`] at once.
+    Fail,
+    /// Wait for the holder to give it up, which the kernel enforces within
+    /// `/proc/sys/fs/lease-break-time` seconds.
+    Wait,
+}
+
 /// [`open_regular`] with `flags` added to the first open, such as `O_NOFOLLOW`.
 pub(crate) fn open_regular_with(
     path: &Path,
     flags: libc::c_int,
+    on_lease: OnLease,
 ) -> Result<std::fs::File, Unopened> {
     use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::OpenOptionsExt as _;
-    // `O_PATH` runs no FIFO or device open. The non-blocking reopen fails at once
-    // under a write lease and, while open, bars one, so the blocking reopen beside
-    // it cannot wait.
+    // `O_PATH` runs no FIFO or device open.
     let handle = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(flags | libc::O_PATH)
@@ -62,19 +71,25 @@ pub(crate) fn open_regular_with(
         return Err(Unopened::NotAFile);
     }
     let reopen_path = format!("/proc/self/fd/{}", handle.as_raw_fd());
-    std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(&reopen_path)
-        .and_then(|_lease_guard| std::fs::File::open(&reopen_path))
-        .map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound
-                && !PROC_FD_MISSING_REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed)
-            {
-                log::warn!("documents are skipped unread: /proc/self/fd is unavailable ({error})");
-            }
-            error.into()
-        })
+    let reopened = if on_lease == OnLease::Wait {
+        std::fs::File::open(&reopen_path)
+    } else {
+        // The non-blocking reopen fails at once under a write lease and, while
+        // open, bars one, so the blocking reopen beside it cannot wait.
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&reopen_path)
+            .and_then(|_lease_guard| std::fs::File::open(&reopen_path))
+    };
+    reopened.map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound
+            && !PROC_FD_MISSING_REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            log::warn!("documents are skipped unread: /proc/self/fd is unavailable ({error})");
+        }
+        error.into()
+    })
 }
 
 /// Adaptive cap on extracted text per file, sized by the machine's memory to
@@ -529,18 +544,12 @@ pub fn office_text_from_reader<R: std::io::Read + std::io::Seek>(
         if budget == 0 {
             break;
         }
-        let Ok(mut entry) = zip_entry(&mut zip, &part) else {
+        let Ok(entry) = zip_entry(&mut zip, &part) else {
             continue;
         };
-        let mut xml = Vec::new();
-        let read = entry
-            .by_ref()
-            .take(cap.min(budget) as u64)
-            .read_to_end(&mut xml);
-        budget = budget.saturating_sub(xml.len());
-        if read.is_err() {
+        let Some(xml) = read_part(entry, cap, &mut budget) else {
             continue;
-        }
+        };
         if part.starts_with(XLSX_SHEET_PREFIX) {
             xlsx_sheet_text(&xml, &mut out);
         } else {
@@ -634,23 +643,17 @@ fn for_each_pptx_slide(path: &Path, on_page: &mut dyn FnMut(&str)) {
         return;
     };
     let names = slide_names(&zip);
-    let mut xml = Vec::new();
+    let mut budget = cap.saturating_mul(ARCHIVE_MARKUP_CAPS);
     let mut text = String::new();
     for name in names {
         // Every slide is announced, readable or not: the caller counts these
         // calls to number the pages, and skipping one would move every slide
         // after it up by one.
         text.clear();
-        if let Ok(mut entry) = zip_entry(&mut zip, &name) {
-            xml.clear();
-            if entry
-                .by_ref()
-                .take(cap as u64)
-                .read_to_end(&mut xml)
-                .is_ok()
-            {
-                xml_text_lines(&xml, &mut text);
-            }
+        if let Ok(entry) = zip_entry(&mut zip, &name)
+            && let Some(xml) = read_part(entry, cap, &mut budget)
+        {
+            xml_text_lines(&xml, &mut text);
         }
         on_page(&text);
     }
@@ -724,6 +727,29 @@ fn zip_entry<'a, R: std::io::Read + std::io::Seek>(
         .index_for_name_raw(name.as_bytes())
         .ok_or(zip::result::ZipError::FileNotFound)?;
     zip.by_index(index)
+}
+
+/// The first `cap` bytes of `entry`, fewer when `budget` holds less, or `None`
+/// when it is damaged. `budget` pays for what the part yields, and for its
+/// compressed size when that is more: blocks that inflate to nothing take as
+/// long to read.
+fn read_part<R: std::io::Read>(
+    mut entry: zip::read::ZipFile<'_, R>,
+    cap: usize,
+    budget: &mut usize,
+) -> Option<Vec<u8>> {
+    let limit = cap.min(*budget);
+    let mut bytes = Vec::new();
+    let read = entry.by_ref().take(limit as u64).read_to_end(&mut bytes);
+    let cost = if bytes.len() < limit {
+        let compressed = usize::try_from(entry.compressed_size()).unwrap_or(usize::MAX);
+        bytes.len().max(compressed)
+    } else {
+        limit
+    };
+    *budget = budget.saturating_sub(cost);
+    read.ok()?;
+    Some(bytes)
 }
 
 /// Bytes of a zip entry (capped), or `None`.

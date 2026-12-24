@@ -513,6 +513,10 @@ mod tests {
         std::fs::write(tree.join("visible_file.txt"), b"bodyonlyneedle").unwrap();
         std::fs::write(tree.join(".hidden_file"), b"x").unwrap();
         std::fs::write(tree.join("sub/nested.md"), b"x").unwrap();
+        // The catalogue's keys are text, so a name that is not UTF-8 has none.
+        let not_utf8 =
+            <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"visible_\xff");
+        std::fs::write(tree.join(not_utf8), b"x").unwrap();
 
         let index = open_or_create(&base.join("idx")).unwrap();
         let content_index =
@@ -697,6 +701,24 @@ mod tests {
         assert!(repo_ignored(&base.join("clone/a.txt"), false));
         std::fs::write(base.join(".gitignore"), "*.key\n").unwrap();
         assert!(repo_ignored(&base.join("sub/a.txt"), false));
+    }
+
+    /// Guards: privacy: what an ignore file leaves out stays out while another
+    /// process holds a write lease on it.
+    #[test]
+    fn leased_gitignore_waited_for() {
+        let base = scratch_dir("lsearch-scan-leased-gitignore");
+        std::fs::create_dir(base.join(".git")).unwrap();
+        let rules = base.join(".gitignore");
+        std::fs::write(&rules, "*.key\n").unwrap();
+        let mut holder = crate::test_env::hold_write_lease(&rules);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            holder.kill().unwrap();
+            holder.wait().unwrap();
+        });
+        assert!(repo_ignored(&base.join("a.key"), false));
+        release.join().unwrap();
     }
 
     /// gitignore(5): git does not follow a link when it reads a `.gitignore`.
@@ -937,12 +959,17 @@ mod tests {
             "build directories should be pruned: {paths:?}"
         );
 
-        // One `!` line of the user's brings a folder back with what it holds,
-        // and a byte that is not UTF-8 spoils only its own line.
+        // One `!` line of the user's brings a folder back with what it holds, a
+        // byte that is not UTF-8 spoils only its own line, and a byte order mark
+        // is no part of the first one.
         std::fs::create_dir_all(home.join("Private/diary")).unwrap();
         let user = crate::config::user_ignore();
         std::fs::create_dir_all(user.parent().unwrap()).unwrap();
-        std::fs::write(&user, b"# n\xe3o indexar\nPrivate/\n!node_modules/\n").unwrap();
+        std::fs::write(
+            &user,
+            b"\xEF\xBB\xBFPrivate/\n# n\xe3o indexar\n!node_modules/\n",
+        )
+        .unwrap();
         write_effective_ignore().unwrap();
         let paths = visible_dirs(&home);
         assert!(paths.contains(&home.join("project/node_modules/pkg")));

@@ -696,13 +696,14 @@ mod tests {
         assert_eq!(text, Some(format!("{memory_kib}\n2\n")));
     }
 
-    /// Slower than the wall-clock deadline (6 s) but at work: a busy machine
+    /// Slower than two wall-clock deadlines (6 s each) but at work: a busy machine
     /// gives an idle-priority extractor little CPU, and its text is still whole.
+    /// It pauses without a child, whose reads would count as its own.
     #[test]
     fn slow_extractor_outlives_deadline() {
         let text = with_fake_pdftotext(
             "pdfslow",
-            "#!/bin/bash\nfor pause in 1 2 3 4 5 6 7 8; do\n  i=0; while [ $i -lt 10000 ]; do i=$((i+1)); done\n  sleep 1\ndone\necho 'last page'\n",
+            "#!/bin/bash\nmkfifo \"$0.pause\"\nexec 3<>\"$0.pause\"\nfor pause in {1..14}; do\n  i=0; while [ $i -lt 10000 ]; do i=$((i+1)); done\n  read -r -t 1 -u 3\ndone\necho 'last page'\n",
             read_pdf,
         );
         assert_eq!(text.as_deref(), Some("last page\n"));

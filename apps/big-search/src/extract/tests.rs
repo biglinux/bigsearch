@@ -33,7 +33,7 @@ fn readers_pass_over_fifo() {
             .unwrap();
         assert_eq!(text, "beta", "{}", opened.display());
     }
-    assert!(open_regular_with(&link, libc::O_NOFOLLOW).is_err());
+    assert!(open_regular_with(&link, libc::O_NOFOLLOW, OnLease::Fail).is_err());
     assert!(open_regular(&dir).is_none());
 }
 
@@ -130,6 +130,11 @@ fn html_comments_dropped_text_kept() {
             "\nUsing <!-- in HTML\n\nbody",
         ),
         ("<textarea><!--</textarea>c", " <!-- c"),
+        (
+            "<title>The <style> element</title><p>body",
+            "\nThe <style> element\n\nbody",
+        ),
+        ("<title>Open<p>body<script>x</script>", "\nOpen\nbody "),
         ("<title/>a<!-- note -->b", "\nab"),
         (
             "&#0;&#xD800;&#x110000;&#99999999999;",
@@ -216,15 +221,34 @@ fn text_skips_oversized_input() {
 }
 
 /// An office archive in memory holding `parts`.
-fn office_zip(parts: &[(&str, &str)]) -> std::io::Cursor<Vec<u8>> {
+fn office_zip(parts: &[(&str, impl AsRef<[u8]>)]) -> std::io::Cursor<Vec<u8>> {
     let mut zw = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     for (name, body) in parts {
         zw.start_file(*name, stored_zip_options()).unwrap();
-        zw.write_all(body.as_bytes()).unwrap();
+        zw.write_all(body.as_ref()).unwrap();
     }
     let mut zip = zw.finish().unwrap();
     zip.set_position(0);
     zip
+}
+
+/// `zip` with every entry of `size` bytes declared as a deflate stream of them
+/// that inflates to nothing (the header fields of APPNOTE 4.3.7 and 4.3.12).
+fn declared_deflate(zip: std::io::Cursor<Vec<u8>>, size: u32) -> std::io::Cursor<Vec<u8>> {
+    let mut bytes = zip.into_inner();
+    for (signature, method_at) in [(b"PK\x03\x04", 8), (b"PK\x01\x02", 10)] {
+        let headers: Vec<usize> = memchr::memmem::find_iter(&bytes, signature).collect();
+        for header in headers {
+            let method = header + method_at;
+            let sizes = method + 10;
+            if bytes[sizes..sizes + 4] == size.to_le_bytes() {
+                bytes[method] = 8;
+                bytes[method + 6..method + 10].fill(0);
+                bytes[sizes + 4..sizes + 8].fill(0);
+            }
+        }
+    }
+    std::io::Cursor::new(bytes)
 }
 
 /// What the index reads from an office file, per ECMA-376: the runs of a
@@ -366,6 +390,20 @@ fn archive_markup_budget_stops_reading() {
         Some("fim\n")
     );
     assert_eq!(office_text_from_reader(office_zip(&parts), "xlsx"), None);
+
+    // Empty stored blocks, then an empty final one (RFC 1951): a part that
+    // yields nothing costs the budget its compressed size.
+    let mut nothing = [0, 0, 0, 0xff, 0xff].repeat((1 << 20) / 5);
+    nothing.extend_from_slice(&[3, 0]);
+    let size = u32::try_from(nothing.len()).unwrap();
+    let mut parts: Vec<(&str, &[u8])> = names[..5]
+        .iter()
+        .map(|n| (n.as_str(), nothing.as_slice()))
+        .collect();
+    parts.push((names[5].as_str(), last.as_bytes()));
+    let read = |parts| office_text_from_reader(declared_deflate(office_zip(parts), size), "xlsx");
+    assert_eq!(read(&parts[4..]).as_deref(), Some("fim\n"));
+    assert_eq!(read(&parts), None);
 }
 
 #[test]

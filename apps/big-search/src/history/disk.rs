@@ -2,8 +2,7 @@
 //! how much free space must stay for that to remain harmless; and what tells
 //! one file from another.
 //!
-//! [`clone_file`] is also how `content_dedupe` merges identical files, and
-//! [`identity`] how `origin` finds a renamed file's record.
+//! [`identity`] is also how `origin` finds a renamed file's record.
 
 use std::io;
 use std::os::fd::AsRawFd;
@@ -150,8 +149,9 @@ pub(crate) fn clone_file(
 ) -> std::result::Result<(), Refusal> {
     // `O_NOFOLLOW`: a link is not a document, and following one would keep a
     // version of whatever it points at, filters and all.
-    let file = crate::extract::open_regular_with(source, libc::O_NOFOLLOW)
-        .map_err(|_unopened| Refusal::File)?;
+    let file =
+        crate::extract::open_regular_with(source, libc::O_NOFOLLOW, crate::extract::OnLease::Fail)
+            .map_err(|_unopened| Refusal::File)?;
     if let Some(parent) = destination.parent() {
         std::fs::create_dir_all(parent).map_err(|error| classify(&error))?;
     }

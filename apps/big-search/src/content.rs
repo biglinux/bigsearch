@@ -75,8 +75,8 @@ pub type CatalogCursor = Option<String>;
 ///
 /// [`prune_orphaned_content`] cannot find these: it is driven by content state
 /// rows, and [`clear_content_state`] (called among others by the daemon's own
-/// startup when the name index is empty) wipes every row while leaving the
-/// documents in place. From then on nothing references them, no bookkeeping can
+/// startup when the name index is empty) drops the rows outside the folders it
+/// keeps while leaving the documents in place. From then on nothing references them, no bookkeeping can
 /// see them, and they answer content searches with files that are gone.
 ///
 /// Walks every live document, so this is a startup repair, not a per-pass step.
@@ -418,7 +418,8 @@ fn run_extraction_worker(
         // Only a regular file is read: a link would duplicate its target's body.
         // The descriptor is held through the extraction: while it is open no
         // other process can take a write lease, so no reader below skips the file.
-        let body = match extract::open_regular_with(&path, libc::O_NOFOLLOW) {
+        let body = match extract::open_regular_with(&path, libc::O_NOFOLLOW, extract::OnLease::Fail)
+        {
             Ok(_lease_bar) => {
                 let duplicate = signatures.is_some_and(|signatures| {
                     matches!(
