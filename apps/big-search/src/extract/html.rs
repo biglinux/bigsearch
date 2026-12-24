@@ -55,11 +55,6 @@ const BLOCK_TAG_OPENINGS: &[&[u8]] = &[
 /// lowercase.
 const SKIPPED_ELEMENTS: [(&[u8], &[u8]); 2] = [(b"<script", b"</script"), (b"<style", b"</style")];
 
-/// Elements whose content holds no markup, by opening, cut to the bytes
-/// compared, and closing prefix, lowercase.
-const PLAIN_TEXT_ELEMENTS: [(&[u8], &[u8]); 2] =
-    [(b"<title", b"</title"), (b"<textare", b"</textarea")];
-
 /// Where the comment opened at `open` ends: past `-->` or `--!>`, whose dashes
 /// `<!--` may share, or at the end of the page when nothing closes it.
 fn comment_end(bytes: &[u8], open: usize) -> usize {
@@ -94,21 +89,18 @@ pub fn html_text(html: &str) -> String {
     // What is kept is cut from the page, so its length nearly always fits.
     let mut out = String::with_capacity(html.len());
     let mut at = 0;
-    // Where the title or text area being read ends: no comment opens inside.
-    let mut plain_until = 0;
     while let Some(open) = memchr::memchr(b'<', &bytes[at..]).map(|i| at + i) {
-        let is_comment = bytes[open..].starts_with(b"<!--");
         // Only these open markup; any other `<` is text, as in `a < b`.
-        let is_markup = bytes
+        if !bytes
             .get(open + 1)
-            .is_some_and(|&next| next.is_ascii_alphabetic() || matches!(next, b'/' | b'!' | b'?'));
-        if !is_markup || (is_comment && open < plain_until) {
+            .is_some_and(|&next| next.is_ascii_alphabetic() || matches!(next, b'/' | b'!' | b'?'))
+        {
             out.push_str(&html[at..=open]);
             at = open + 1;
             continue;
         }
         out.push_str(&html[at..open]);
-        if is_comment {
+        if bytes[open..].starts_with(b"<!--") {
             at = comment_end(bytes, open);
             continue;
         }
@@ -128,12 +120,6 @@ pub fn html_text(html: &str) -> String {
                     .map_or(html.len(), |i| tag_end + i)
             })
         });
-        for (opening, closing) in PLAIN_TEXT_ELEMENTS {
-            if open >= plain_until && head.starts_with(opening) {
-                plain_until = find_ignore_ascii_case(&bytes[tag_end..], closing)
-                    .map_or(html.len(), |i| tag_end + i);
-            }
-        }
         let block = BLOCK_TAG_OPENINGS
             .iter()
             .any(|opening| head.starts_with(opening));

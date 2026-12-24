@@ -610,7 +610,8 @@ mod tests {
     }
 
     /// A `.doc` is read by what it holds: OLE2 through `antiword` (argv checked by
-    /// a fake one on PATH), RTF saved as `.doc` by the RTF reader, text as text.
+    /// a fake one on PATH), RTF and PDF saved as `.doc` by their readers, text as
+    /// text.
     #[test]
     fn doc_files_route_by_content() {
         let _env_guard = subprocess_env_guard();
@@ -633,6 +634,20 @@ mod tests {
         .unwrap();
         let other = dir.join("other.doc");
         std::fs::write(&other, b"PK\x03\x04\0\0 binary").unwrap();
+        let pdf = dir.join("contract.doc");
+        std::fs::write(&pdf, b"%PDF-1.4 source").unwrap();
+        let named_text = dir.join("contract.txt");
+        std::fs::write(&named_text, b"%PDF-1.4 source").unwrap();
+        // What only looks like a PDF is still a text.
+        let about_pdf = dir.join("header.txt");
+        std::fs::write(&about_pdf, b"%PDF- opens every PDF").unwrap();
+        let fake_pdftotext = bin.join("pdftotext");
+        std::fs::write(
+            &fake_pdftotext,
+            "#!/bin/sh\ncase \"$*\" in *header.txt*) exit 1;; esac\necho 'Contrato'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_pdftotext, PermissionsExt::from_mode(0o755)).unwrap();
         let text = dir.join("README.DOC");
         std::fs::write(&text, b"Keymap notes\n").unwrap();
 
@@ -641,6 +656,8 @@ mod tests {
         let rtf_described = crate::extract::described(&rtf);
         let other_text = crate::extract::content(&other);
         let plain_text = crate::extract::content(&text);
+        let pdf_texts = [&pdf, &named_text].map(|path| crate::extract::content(path));
+        let about_text = crate::extract::content(&about_pdf);
 
         assert_eq!(
             word_text.as_deref().map(str::trim_end),
@@ -650,6 +667,13 @@ mod tests {
         assert!(rtf_described.text.contains("Ata da reunião"));
         assert_eq!(rtf_described.declared_title.as_deref(), Some("Ata"));
         assert!(other_text.is_none());
+        assert_eq!(
+            pdf_texts
+                .each_ref()
+                .map(|text| text.as_deref().map(str::trim)),
+            [Some("Contrato"); 2]
+        );
+        assert_eq!(about_text.as_deref(), Some("%PDF- opens every PDF"));
         assert_eq!(plain_text.as_deref(), Some("Keymap notes\n"));
         let _ = std::fs::remove_dir_all(&bin);
     }

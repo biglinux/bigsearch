@@ -125,11 +125,7 @@ fn html_text_keeps_text_and_drops_comments() {
         ("x<!-- never closed <p>y</p>", "x"),
         ("don&#146;t &#x80;5 &#129;", "don\u{2019}t \u{20ac}5 \u{81}"),
         ("a<!-- x --!>b", "ab"),
-        (
-            "<title>Using <!-- in HTML</title><p>body",
-            "\nUsing <!-- in HTML\n\nbody",
-        ),
-        ("<textarea><!--</textarea>c", " <!-- c"),
+        ("<title/>a<!-- note -->b", "\nab"),
         (
             "&#0;&#xD800;&#x110000;&#99999999999;",
             "\u{fffd}\u{fffd}\u{fffd}\u{fffd}",
@@ -448,8 +444,12 @@ fn html_in_doc_file_reads_as_page() {
         "\n<HTML xmlns:o=\"x\"><title>Notas</title><p>segredo</p></HTML>",
     )
     .unwrap();
-    let (text, title) = read_doc(&path).unwrap();
-    assert_eq!(title.as_deref(), Some("Notas"));
+    let Described {
+        text,
+        declared_title,
+        ..
+    } = described(&path).unwrap();
+    assert_eq!(declared_title.as_deref(), Some("Notas"));
     assert!(
         text.contains("segredo") && !text.contains("xmlns"),
         "{text:?}"

@@ -459,9 +459,7 @@ fn extract_body(path: &Path) -> Option<String> {
         // joined: joining copies the whole body a second time, and a
         // body here can be tens of megabytes.
         let mut body = do_content.then(|| extract::content(path)).flatten();
-        // A document that gave no text by its extension may have another type.
-        let sniff_text = do_content && body.is_none();
-        if do_metadata && let Some(meta) = crate::meta::metadata_text(path, sniff_text) {
+        if do_metadata && let Some(meta) = crate::meta::metadata_text(path, do_content) {
             match &mut body {
                 Some(text) => {
                     text.push('\n');

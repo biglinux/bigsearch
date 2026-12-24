@@ -380,7 +380,12 @@ read once (`content_dedupe.rs`).
 | EPUB | container, package and spine chapters, read as HTML |
 | `eml` | headers and the plain or HTML body: MIME parts, base64, quoted-printable, RFC 2047 (`extract_mail.rs`) |
 | RTF | control words, `\'hh` and `\u` escapes, skipped destinations (`extract_rtf.rs`) |
-| `doc` | refused past `office_max_mb`; OLE2 through the `antiword` subprocess, an RTF file saved as `.doc` through the RTF reader, plain text as text |
+| `doc` | refused past `office_max_mb`; OLE2 through the `antiword` subprocess |
+
+A document that opens as a PDF, an RTF file, a web page or OLE2 goes to that
+reader whatever its extension says, except a page under a text extension, which
+is indexed as its source. One that declares no type is read as plain text when
+the reader of its extension finds nothing (`extract::read_document`).
 
 Every indexed file is untrusted input. Subprocesses get argv arrays, never a
 shell, a null stdin and a capped stdout, with `RLIMIT_AS`, a CPU-time limit and
@@ -437,9 +442,7 @@ against 1.5 ms in-process.
 ### Word 97-2003 through `antiword`
 
 OLE2 is a compound binary format, not zip and XML. `antiword -m UTF-8.txt -w 0`
-runs through the same runner as `pdftotext`. The file is told by its first
-bytes: OLE2 goes to `antiword`, RTF (which Word also saves as `.doc`) to the RTF
-reader. Against `catdoc`, on 19 Word files and 31 saved by LibreOffice, with
+runs through the same runner as `pdftotext`. Against `catdoc`, on 19 Word files and 31 saved by LibreOffice, with
 LibreOffice's text as reference: `antiword` recall 0.99 and 1.00, accented words
 243 of 246 and 10,842 of 10,858; `catdoc` 0.88 and 0.00 (empty on every
 LibreOffice file), 188 of 246, and it reads the text as Cyrillic without

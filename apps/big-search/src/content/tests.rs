@@ -605,7 +605,15 @@ fn document_text_indexed_once() {
     let _lock = ENV_LOCK.lock().unwrap();
     let dir = crate::test_env::scratch_dir("lsearch-body-once");
     let page = "<!DOCTYPE html><html><body>segredo</body></html>";
-    for name in ["page.html", "page", "page.docx", "page.doc"] {
+    let marked = format!("\u{feff}\n{page}");
+    for (name, page) in [
+        ("page.html", page),
+        ("page", page),
+        ("page.docx", page),
+        ("page.pdf", page),
+        ("page.doc", page),
+        ("marked.doc", &marked),
+    ] {
         let path = dir.join(name);
         std::fs::write(&path, page).unwrap();
         let body = extract_body(&path).unwrap_or_default();
