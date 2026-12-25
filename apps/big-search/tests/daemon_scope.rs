@@ -542,12 +542,32 @@ fn effective_rules_precede_gitignore() {
     );
 }
 
+fn kernel_has_landlock() -> bool {
+    const LANDLOCK_CREATE_RULESET_VERSION: libc::c_uint = 1;
+    // SAFETY: with this flag the call takes no attributes and only returns the
+    // version the kernel has.
+    let version = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            std::ptr::null::<libc::c_void>(),
+            0_usize,
+            LANDLOCK_CREATE_RULESET_VERSION,
+        )
+    };
+    version > 0
+}
+
 /// Guards: security refusal: a PDF reader taken over by the file it reads
 /// cannot write in the folders the daemon indexes, a disk mounted later
-/// included. Needs a kernel with Landlock.
+/// included. Passes without running on a kernel that has no Landlock, unless
+/// `LANDLOCK_TESTS_REQUIRED` is set.
 #[test]
 fn extractor_cannot_write_sources() {
     use std::os::unix::fs::PermissionsExt;
+    if !kernel_has_landlock() {
+        assert!(std::env::var_os("LANDLOCK_TESTS_REQUIRED").is_none());
+        return;
+    }
     let sandbox = Sandbox::new("bs-landlock");
     let build_folder = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
     let bin = scratch::scratch_dir_in(build_folder, "landlock-bin");
