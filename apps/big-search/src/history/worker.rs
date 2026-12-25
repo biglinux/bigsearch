@@ -474,8 +474,10 @@ fn queue_event(history: &SharedHistory, pending: &mut Pending, event: HistoryEve
             if let Err(error) = noted {
                 log::debug!("could not follow a rename: {error:#}");
             }
-            note_change(history, &to);
-            pending.note(to, QUIET_PERIOD);
+            if super::may_be_a_document(&to) {
+                note_change(history, &to);
+                pending.note(to, QUIET_PERIOD);
+            }
         }
         HistoryEvent::Gone(path, heard) => {
             let noted = history.lock().note_gone(&path, heard);
