@@ -278,8 +278,7 @@ fn restrict_writes(socket: &Path) -> Result<()> {
     };
     let socket_dir = socket.parent().context("the socket has no folder")?;
     // A rule names an open folder: one missing now could not be written later.
-    std::fs::create_dir_all(socket_dir)
-        .with_context(|| format!("create {}", socket_dir.display()))?;
+    ipc::ensure_private_socket_dir(socket_dir)?;
     let writable = [
         config::data_dir(),
         socket_dir.to_path_buf(),
