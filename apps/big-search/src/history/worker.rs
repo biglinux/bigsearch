@@ -24,8 +24,9 @@ const MISSING_GRACE_SECONDS: i64 = 7 * 24 * 60 * 60;
 enum AtKey {
     /// Its document, or a file the watcher heard arrive.
     Document,
-    /// A file that arrived while nothing watched.
-    Unwatched,
+    /// Another file, which arrived while nothing watched or took the place of a
+    /// link.
+    Other,
     Nothing,
     /// A link on the way: the person moved the document, and the disk it is on
     /// may be unplugged.
@@ -33,12 +34,13 @@ enum AtKey {
 }
 
 /// Check every row against the file at its key: park one whose key holds a
-/// file born before this run began that the row does not record (it arrived
-/// while nothing watched), count one whose file is gone missing, and forget
-/// those gone long enough, parked ones included. One whose key now leads
-/// through a link counts as missing and is never forgotten for it. The watcher
-/// runs it before its first watch, so what changed while the service was
-/// stopped is settled before any change is heard; the worker, once an hour.
+/// file the row does not record, born before this run began (it arrived while
+/// nothing watched) or found where a link was, count one whose file is gone
+/// missing, and forget those gone long enough, parked ones included. One whose
+/// key now leads through a link counts as missing and is never forgotten for
+/// it. The watcher runs it before its first watch, so what changed while the
+/// service was stopped is settled before any change is heard; the worker, once
+/// an hour.
 ///
 /// The store is locked to read the rows and to write the outcome, not while
 /// the filesystem is asked about every document: both callers run at low
@@ -69,14 +71,20 @@ pub fn check_kept_paths(history: &SharedHistory) -> Result<()> {
         .collect();
 
     let now = now_secs();
-    let store = history.lock();
+    let mut store = history.lock();
+    // Where a link took the place of what left, its rows follow the link.
+    for (_, kept, found) in &checked {
+        if matches!(found, AtKey::Link) {
+            store.gone.remove(&kept.id);
+        }
+    }
     let Some(conn) = &store.conn else {
         return Ok(());
     };
     let mut expired = Vec::new();
     for (path, kept, found) in checked {
         match found {
-            AtKey::Unwatched => park_if_unchanged(conn, &kept, path.as_deref())?,
+            AtKey::Other => park_if_unchanged(conn, &kept, path.as_deref())?,
             AtKey::Link => set_missing(conn, &kept, path.as_deref(), BEHIND_LINK)?,
             AtKey::Document | AtKey::Nothing => {
                 let exists = matches!(found, AtKey::Document);
@@ -101,11 +109,12 @@ fn at_key(
     {
         return AtKey::Link;
     }
-    let unwatched = metadata.is_ok_and(|metadata| {
-        super::born(&metadata).is_some_and(|born| born < started_at) && !kept.records(&metadata)
+    let other = metadata.is_ok_and(|metadata| {
+        let unheard = super::born(&metadata).is_some_and(|born| born < started_at);
+        (unheard || kept.missing_since == Some(BEHIND_LINK)) && !kept.records(&metadata)
     });
-    if unwatched {
-        AtKey::Unwatched
+    if other {
+        AtKey::Other
     } else if is_gone(path) {
         AtKey::Nothing
     } else {
@@ -792,7 +801,9 @@ mod tests {
         std::fs::remove_file(dir.join("alias")).unwrap();
         assert!((started..=now_secs()).contains(&missing_since()));
 
-        execute("UPDATE files SET missing_since = 9223372036854775807 WHERE id = 3");
+        execute(&format!(
+            "UPDATE files SET missing_since = {BEHIND_LINK} WHERE id = 3"
+        ));
         park(history.lock().conn.as_ref().unwrap(), 3).unwrap();
         assert!((started..=now_secs()).contains(&missing_since()));
     }

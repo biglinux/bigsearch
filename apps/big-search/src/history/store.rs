@@ -192,7 +192,8 @@ pub(super) fn parked_from(conn: &Connection, keys: &[&Path]) -> Result<Vec<i64>>
 /// expire with every version in it. A row whose document was found gone, or
 /// heard leaving (`gone`), is parked instead: at `to` it held nothing the
 /// rename overwrote. One found gone at `from` moves only with its own file,
-/// when `arrived` names the row, not with another one that arrived there.
+/// when `arrived` names the row, not with another one that arrived there. One
+/// behind a link moves with the link and stays behind it.
 ///
 /// # Errors
 ///
@@ -209,7 +210,8 @@ pub(super) fn follow_renames<'a>(
         let Some(moved) = kept_at(conn, from)? else {
             continue;
         };
-        if moved.missing_since.is_some() && !arrived.contains(&moved.id) {
+        let missing_since = moved.missing_since.filter(|_| !arrived.contains(&moved.id));
+        if missing_since.is_some_and(|since| since != BEHIND_LINK) {
             park(conn, moved.id)?;
             continue;
         }
@@ -230,8 +232,8 @@ pub(super) fn follow_renames<'a>(
             None => {}
         }
         conn.execute(
-            "UPDATE files SET current_path = ?2, missing_since = NULL WHERE id = ?1",
-            params![from_id, key],
+            "UPDATE files SET current_path = ?2, missing_since = ?3 WHERE id = ?1",
+            params![from_id, key, missing_since],
         )?;
     }
     Ok(())

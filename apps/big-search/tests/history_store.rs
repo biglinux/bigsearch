@@ -66,6 +66,7 @@ fn versions_survive_replacing_saves() {
     rename_chain_while_stopped(&mut history, &home);
     created_where_a_document_left(&mut history, &home);
     parked_versions_forgotten(&mut history, &home);
+    renamed_link_keeps_versions(&history, &home);
     linked_folder_never_kept(&history, &home);
     non_documents_never_kept(&history, &home);
 }
@@ -406,6 +407,37 @@ fn folder_renamed_after_a_deletion_inside(history: &SharedHistory, home: &Path) 
         .expect("note the rename");
     heard_save(history, &arrived);
     assert_eq!(listed(&arrived), brought);
+}
+
+/// Guards: persisted data: renaming the folder of a link, left where a folder
+/// moved to another disk was, keeps the versions behind it; a file that takes
+/// the link's place gets none of them.
+fn renamed_link_keeps_versions(history: &SharedHistory, home: &Path) {
+    let docs = home.join("Documentos");
+    let (before, after) = (docs.join("com-link"), docs.join("com-link-novo"));
+    let folder = before.join("pasta");
+    kept_twice(history, &folder.join("a.odt"));
+    std::fs::remove_dir_all(&folder).expect("move the folder away");
+    heard_deletion(history, &folder);
+    std::os::unix::fs::symlink(home.join("unplugged"), &folder).expect("link");
+    check_kept_paths(history).expect("check the kept paths");
+    let kept = listed_objects(history, &folder.join("a.odt"));
+    assert_eq!(kept.len(), 2);
+
+    std::fs::rename(&before, &after).expect("rename the link's folder");
+    history
+        .note_rename(&before, &after)
+        .expect("note the rename");
+    let (link, document) = (after.join("pasta"), after.join("pasta/a.odt"));
+    assert_eq!(listed_objects(history, &document), kept);
+    check_kept_paths(history).expect("check the kept paths");
+    assert_eq!(listed_objects(history, &document), kept);
+
+    std::fs::remove_file(&link).expect("remove the link");
+    std::fs::create_dir(&link).expect("create a folder");
+    std::fs::write(&document, "outra").expect("write");
+    check_kept_paths(history).expect("check the kept paths");
+    assert!(listed_objects(history, &document).is_empty());
 }
 
 /// Guards: persisted data: a document restored right after `rm -r velho; mv
