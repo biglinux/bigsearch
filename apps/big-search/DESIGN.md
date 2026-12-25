@@ -755,7 +755,7 @@ release build ignores them.
 
 `apps/big-search/Cargo.toml` is the list: tantivy, `rusqlite` for the state,
 origin and history stores, `notify` and `ignore`, `symphonia` for audio and
-video durations, and the extractors' parsers. No tokio, no HTTP client, no
+video durations, `landlock`, and the extractors' parsers. No tokio, no HTTP client, no
 D-Bus. `deny.toml` admits crates.io only, and `Cargo.lock` is committed.
 
 ## 11. Security model
@@ -840,7 +840,12 @@ D-Bus. `deny.toml` admits crates.io only, and `Cargo.lock` is committed.
   `%t/gvfs` (`TemporaryFileSystem=`), so no other program's socket, a datagram
   one included. A share or a disk mounted after the start keeps the access it
   was mounted with: systemd makes read-only what is there when the unit starts.
-  The unit also
+  So the daemon also restricts itself, and the extractors it starts, with
+  Landlock before its first thread: it creates, changes, renames and deletes files
+  only in those two folders, the temporary folder and its cgroup, on whatever
+  disk. Modes, times and extended attributes on a disk mounted later stay open,
+  which Landlock does not cover, and a kernel without it leaves a warning in the
+  log. The unit also
   sets `ProtectControlGroups=private` (the daemon writes only its own delegated
   subtree), `NoNewPrivileges=yes`, `RestrictAddressFamilies=AF_UNIX`,
   `SystemCallFilter=@system-service` minus `@privileged @mount @reboot @swap

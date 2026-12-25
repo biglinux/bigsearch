@@ -197,13 +197,12 @@ fn main() -> Result<()> {
     // somewhere writable. Under the hardened systemd unit (`ProtectSystem=strict`
     // + `ProtectHome=read-only`) every default candidate (/tmp, /var/tmp, cwd)
     // is read-only and SQLite fails with SQLITE_IOERR_GETTEMPPATH, aborting the
-    // reconcile scan. Point it at our own (always writable) data dir.
-    if std::env::var_os("SQLITE_TMPDIR").is_none() {
-        // SAFETY: set_var before any threads are spawned (top of main; the
-        // logger starts none).
-        unsafe {
-            std::env::set_var("SQLITE_TMPDIR", config::data_dir());
-        }
+    // reconcile scan. Point it at our own data dir, whatever the session set:
+    // the daemon may write in few others.
+    // SAFETY: set_var before any threads are spawned (top of main; the logger
+    // starts none).
+    unsafe {
+        std::env::set_var("SQLITE_TMPDIR", config::data_dir());
     }
 
     let args = split_global_flags(std::env::args().skip(1).collect())?;

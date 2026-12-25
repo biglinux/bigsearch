@@ -268,6 +268,39 @@ fn daemon_listens() -> bool {
     })
 }
 
+/// Have the kernel refuse this process, and every extractor it starts, writes
+/// outside the folders the daemon keeps its own files in: a disk mounted after
+/// the start is writable in the unit's sandbox. Called before any thread
+/// starts, since only the calling one is restricted.
+fn restrict_writes(socket: &Path) -> Result<()> {
+    use landlock::{
+        ABI, AccessFs, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus, path_beneath_rules,
+    };
+    let socket_dir = socket.parent().context("the socket has no folder")?;
+    // A rule names an open folder: one missing now could not be written later.
+    std::fs::create_dir_all(socket_dir)
+        .with_context(|| format!("create {}", socket_dir.display()))?;
+    let writable = [
+        config::data_dir(),
+        socket_dir.to_path_buf(),
+        std::env::temp_dir(),
+        // Where the extractors' error output goes.
+        PathBuf::from("/dev/null"),
+        PathBuf::from(throttle::CGROUP_ROOT),
+    ];
+    let write = AccessFs::from_write(ABI::V3);
+    let restricted = Ruleset::default()
+        .handle_access(write)?
+        .create()?
+        .add_rules(path_beneath_rules(writable, write))?
+        .restrict_self()
+        .context("restrict writes with Landlock")?;
+    if restricted.ruleset != RulesetStatus::FullyEnforced {
+        log::warn!("this kernel does not enforce every Landlock write restriction");
+    }
+    Ok(())
+}
+
 pub(super) fn cmd_daemon() -> Result<()> {
     // Before anything is written: the data directory must not be readable by
     // other local accounts (it maps the user's whole home).
@@ -277,6 +310,7 @@ pub(super) fn cmd_daemon() -> Result<()> {
     // account can replace, so the service refuses to start at all.
     let socket_path = config::socket_path()
         .context("this session has no XDG_RUNTIME_DIR; refusing to serve from /tmp")?;
+    restrict_writes(&socket_path)?;
     // A second daemon must refuse, not steal the socket and deadlock the watcher
     // on the Tantivy writer lock. Held for the whole run.
     let index_lock = acquire_index_lock()?;
