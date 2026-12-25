@@ -13,16 +13,11 @@ use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
 
 use super::disk::{disk_capacity, low_disk_threshold, recovered_disk_target, shortfall};
-use super::store::{Kept, all_rows, kept_at, now_secs, park};
+use super::store::{BEHIND_LINK, Kept, all_rows, kept_at, now_secs, park};
 use super::{Reason, SharedHistory};
 
 /// How long a file is kept in the catalogue after its path disappears.
 const MISSING_GRACE_SECONDS: i64 = 7 * 24 * 60 * 60;
-
-/// The `missing_since` of a row whose key leads through a link. No grace period
-/// runs from it: the sweep that finds the link removed, or the row parked,
-/// starts one.
-const BEHIND_LINK: i64 = i64::MAX;
 
 /// What a sweep found at a row's key.
 #[derive(Clone, Copy)]

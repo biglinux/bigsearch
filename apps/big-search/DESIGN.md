@@ -769,12 +769,11 @@ D-Bus. `deny.toml` admits crates.io only, and `Cargo.lock` is committed.
 - A path a client names for the daemon to read (`reindex`, `save_version`, the
   `register_*` targets) is taken only when, with every symlink on the way
   followed, it lands inside a source as resolved when the daemon started, and
-  is keyed by where it lands; `..` is refused everywhere. `versions` and
-  `forget_versions` answer for the rows kept under the path as spelled, and
-  only when there are none for those under where it lands: a kept key was a
-  real path when written, and a symlink put in its place since leads to
-  another document. `versions` answers for where it lands also when the rows
-  as spelled count as missing and that document has its own. For that reason
+  is keyed by where it lands; `..` is refused everywhere. `versions` answers
+  for the row kept under the path as spelled or under where it lands: of those
+  with versions, the first whose document is there, then one counted missing,
+  one behind a link last. A kept key was a real path when written, and a
+  symlink put in its place since leads to another document. For that reason
   `save_version` through a path whose own rows `versions` lists, and that
   lands on a file elsewhere, is refused, since the restore that follows could
   write one document's version over another's; with nothing there it proceeds.

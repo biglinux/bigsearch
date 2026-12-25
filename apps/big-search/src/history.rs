@@ -510,8 +510,9 @@ impl History {
         Ok(())
     }
 
-    /// Every version of the document at the first of `spellings` that has a
-    /// row, newest first, each with the state it holds; and that spelling.
+    /// Every version of the document that answers for `spellings`
+    /// ([`first_stored`]), newest first, each with the state it holds; and its
+    /// spelling.
     fn kept_versions<'a>(
         &self,
         spellings: &'a [impl AsRef<Path>],

@@ -392,9 +392,14 @@ fn moved_document_answers_through_link() {
     let (_dir, store, real, alias) = alias_fixture("bs-history-moved-through-link");
     let conn = store.conn.as_ref().unwrap();
     insert_kept(conn, &alias, 1, &real);
-    conn.execute("UPDATE files SET missing_since = 1", [])
+    let behind_link = params![store::BEHIND_LINK];
+    conn.execute("UPDATE files SET missing_since = ?1", behind_link)
         .unwrap();
     let history = SharedHistory::new(store);
+    let execute = |sql: &str| {
+        let store = history.lock();
+        store.conn.as_ref().unwrap().execute(sql, []).unwrap();
+    };
     let spellings = [alias.clone(), real.clone()];
     let listed = || -> Vec<i64> {
         let versions = history.versions(&spellings).unwrap();
@@ -404,10 +409,18 @@ fn moved_document_answers_through_link() {
     assert_eq!(old.len(), 1);
     history.check_restore_through(&alias, &real).unwrap_err();
     insert_kept(history.lock().conn.as_ref().unwrap(), &real, 2, &real);
+    // As a first copy that failed leaves the row.
+    execute("DELETE FROM versions WHERE file_id = 2");
+    assert_eq!(listed(), old);
+    execute("DELETE FROM files WHERE id = 2");
+    insert_kept(history.lock().conn.as_ref().unwrap(), &real, 2, &real);
     let new = listed();
     assert_eq!(new.len(), 1);
     assert_ne!(new, old);
     history.check_restore_through(&alias, &real).unwrap();
+    // Deleted at the new place.
+    execute("UPDATE files SET missing_since = 1 WHERE id = 2");
+    assert_eq!(listed(), new);
 }
 
 /// A copy of `real` into the object `name`, taken without the lock, as the

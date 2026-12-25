@@ -362,22 +362,42 @@ pub(super) fn file_id_for_path(conn: &Connection, path: &Path) -> Result<Option<
         .optional()?)
 }
 
-/// The row of the first of `spellings` whose document is not counted missing,
-/// else of the first that has one, with that spelling.
+/// The `missing_since` of a row whose key leads through a link. No grace period
+/// runs from it: the sweep that finds the link removed, or the row parked,
+/// starts one.
+pub(super) const BEHIND_LINK: i64 = i64::MAX;
+
+/// The row that answers for a document named by `spellings`, with its spelling:
+/// of those with versions, the first whose document is there, else the first
+/// counted missing, one behind a link last.
 pub(super) fn first_stored<'a>(
     conn: &Connection,
     spellings: &'a [impl AsRef<Path>],
 ) -> Result<Option<(i64, &'a Path)>> {
     let mut missing = None;
+    let mut behind_link = None;
     for path in spellings {
         let path = path.as_ref();
-        match kept_at(conn, path)? {
-            Some(kept) if kept.missing_since.is_none() => return Ok(Some((kept.id, path))),
-            Some(kept) => missing = missing.or(Some((kept.id, path))),
+        let Some(key) = path.to_str() else {
+            continue;
+        };
+        let stored: Option<(i64, Option<i64>)> = conn
+            .query_row(
+                "SELECT id, missing_since FROM files
+                  WHERE current_path = ?1
+                    AND EXISTS (SELECT 1 FROM versions WHERE file_id = files.id)",
+                params![key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        match stored {
+            Some((id, None)) => return Ok(Some((id, path))),
+            Some((id, Some(BEHIND_LINK))) => behind_link = behind_link.or(Some((id, path))),
+            Some((id, Some(_))) => missing = missing.or(Some((id, path))),
             None => {}
         }
     }
-    Ok(missing)
+    Ok(missing.or(behind_link))
 }
 
 /// A name for one object: two hex characters of directory, then the rest.

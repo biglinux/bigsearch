@@ -41,8 +41,8 @@ impl SharedHistory {
     ///
     /// The state the document is in right now is left out: the newest version
     /// is normally a clone of it, and "go back" to it would do nothing. The
-    /// document is the first of `spellings` that has a stored row, one counted
-    /// missing only when the others have none.
+    /// document is the first of `spellings` that has versions; one counted
+    /// missing answers only when the others have none, one behind a link last.
     ///
     /// # Errors
     ///
