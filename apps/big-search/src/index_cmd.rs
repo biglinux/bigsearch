@@ -278,8 +278,7 @@ fn restrict_writes(socket: &Path) -> Result<()> {
     };
     let socket_dir = socket.parent().context("the socket has no folder")?;
     // A rule names an open folder: one missing now could not be written later.
-    std::fs::create_dir_all(socket_dir)
-        .with_context(|| format!("create {}", socket_dir.display()))?;
+    ipc::ensure_private_socket_dir(socket_dir)?;
     let writable = [
         config::data_dir(),
         socket_dir.to_path_buf(),
@@ -782,8 +781,8 @@ fn startup_name_state(empty: bool, content_index: &tantivy::Index) -> Result<cat
 }
 
 /// The name catalogue, or an empty one that saves nothing when the file is no
-/// database or its schema is damaged. Any other failure to open it, as on a full disk, is an error: an
-/// empty catalogue would have the name index erased.
+/// database or its schema is damaged. Any other failure to open it, as on a
+/// full disk, is an error: an empty catalogue would have the name index erased.
 fn open_name_state() -> Result<catalogue::State> {
     use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
     let (db_path, namespace) = (config::state_db_path(), catalogue::NAME_NAMESPACE);

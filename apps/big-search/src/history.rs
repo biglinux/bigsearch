@@ -53,9 +53,9 @@ pub use worker::{HistoryEvent, Pending, check_kept_paths, run_worker};
 use disk::{FileIdentity, born, disk_capacity};
 use eligibility::{eligible_name, work_tree};
 use store::{
-    Kept, file_id_for_path, first_stored, follow_renames, is_live_session, kept_at, kept_under,
-    now_secs, object_name, open_store, park, parked_from, path_after_rename, prepare_store,
-    rows_of_file,
+    BEHIND_LINK, Kept, file_id_for_path, first_stored, follow_renames, is_live_session, kept_at,
+    kept_under, now_secs, object_name, open_store, park, parked_from, path_after_rename,
+    prepare_store, rows_of_file,
 };
 
 /// Why a version was written.
@@ -399,16 +399,18 @@ impl History {
             .is_some_and(|left| left != folder && left.starts_with(folder))
     }
 
-    /// The rows whose documents were found gone or heard leaving before the
-    /// move, among those a rename moves, each with the path its file would be at.
-    fn vacant_rows_moved(&self, from: &Path, to: &Path) -> Result<Vec<(Kept, PathBuf)>> {
+    /// The rows a rename moves, each with the path its file would be at, and
+    /// those already at its destination or below it.
+    fn rows_met_by_rename(&self, from: &Path, to: &Path) -> Result<Vec<(Kept, PathBuf)>> {
         let Some(conn) = &self.conn else {
             return Ok(Vec::new());
         };
-        Ok(kept_under(conn, from)?
+        let moved = kept_under(conn, from)?
             .into_iter()
-            .filter(|(_, kept)| kept.missing_since.is_some() || self.left_before(kept.id, from))
-            .filter_map(|(path, kept)| Some((kept, path_after_rename(&path, from, to)?)))
+            .filter_map(|(path, kept)| Some((kept, path_after_rename(&path, from, to)?)));
+        let at_destination = kept_under(conn, to)?;
+        Ok(moved
+            .chain(at_destination.into_iter().map(|(path, kept)| (kept, path)))
             .collect())
     }
 
@@ -435,9 +437,15 @@ impl History {
         Ok(())
     }
 
-    /// [`SharedHistory::note_rename`], given the ids of the
-    /// [`Self::vacant_rows_moved`] whose own files arrived.
-    fn note_rename(&mut self, from: &Path, to: &Path, arrived: &[i64]) -> Result<()> {
+    /// [`SharedHistory::note_rename`], given the `missing_since` that the disk
+    /// says of the [`Self::rows_met_by_rename`]: none for one whose own file
+    /// arrived, [`BEHIND_LINK`] for one whose path leads through a link.
+    fn note_rename(
+        &mut self,
+        from: &Path,
+        to: &Path,
+        settled: &HashMap<i64, Option<i64>>,
+    ) -> Result<()> {
         let Some(conn) = &self.conn else {
             return Ok(());
         };
@@ -449,7 +457,7 @@ impl History {
             })
             .collect();
         // One deleted before its folder moved is not in the folder that arrived.
-        moves.retain(|(id, _, _)| arrived.contains(id) || !self.left_before(*id, from));
+        moves.retain(|(id, _, _)| settled.contains_key(id) || !self.left_before(*id, from));
         // Only to a place the versions could be asked for again. A document
         // renamed into a hidden name is on its way out: a file manager deletes
         // for good with one rename to `.something-delete-...` and then an
@@ -466,9 +474,22 @@ impl History {
         // rename(2) moves a folder only onto an empty one, so a row below the
         // destination is a document's that left it, parked and never handed to
         // one arriving there, or that of a document that arrived with the
-        // folder and was restored before the rename was heard here.
+        // folder and was restored before the rename was heard here. Below a
+        // link it is a moved document's, which the link leads to.
         let transaction = conn.unchecked_transaction()?;
         for (path, kept) in kept_under(&transaction, to)? {
+            // A document's row, its versions join those of what arrived over it.
+            if path == to && moves.iter().any(|(_, _, moved)| moved == to) {
+                continue;
+            }
+            if settled.get(&kept.id) == Some(&Some(BEHIND_LINK)) {
+                transaction.execute(
+                    "UPDATE files SET missing_since = ?2 WHERE id = ?1",
+                    params![kept.id, BEHIND_LINK],
+                )?;
+                self.gone.remove(&kept.id);
+                continue;
+            }
             let vacant = kept.missing_since.is_some() || self.gone.contains_key(&kept.id);
             if vacant && path != to {
                 park(&transaction, kept.id)?;
@@ -479,7 +500,7 @@ impl History {
             moves
                 .iter()
                 .map(|(_, kept, moved)| (kept.as_path(), moved.as_path())),
-            arrived,
+            settled,
             &self.gone,
         )?;
         transaction.commit()?;

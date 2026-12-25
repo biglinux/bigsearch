@@ -800,7 +800,10 @@ D-Bus. `deny.toml` admits crates.io only, and `Cargo.lock` is committed.
   row whose key leads through a link put there since (a folder moved to
   another disk) counts as missing, so a file that takes the link's place is
   another document, but never expires while the link is there, whether or not
-  that disk is plugged in. All its versions but the newest stay inside the
+  that disk is plugged in, and a rename of the link, or of a folder above it,
+  or of another link over it, keeps it there. A link is learned of from its
+  rename or the hourly sweep: one made and removed, or renamed twice at once,
+  before either leaves its rows as those of a deletion. All its versions but the newest stay inside the
   space budget. Once the link is removed, the grace period runs. A parked row
   has no path, is never listed or given one again, is erased by
   `forget_versions` through the path it was parked from, and expires as a
