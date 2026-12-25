@@ -399,9 +399,9 @@ impl WatchLoop<'_> {
     }
 
     /// Wait out [`failure_wait`] without indexing, or less when a stop or a
-    /// rescan asks for the new start. Saves still reach the
-    /// versions worker: the next start parks the rows of documents replaced
-    /// while nothing listened.
+    /// rescan asks for the new start. Saves still reach the versions worker:
+    /// the next start parks the rows of documents replaced while nothing
+    /// listened. Origins still follow their files.
     fn outlast_failure(mut self) -> i32 {
         self.forget_failed_run();
         self.writer = None;
@@ -413,7 +413,12 @@ impl WatchLoop<'_> {
         let mut status = 1;
         while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
             self.pass_on_saves();
-            match self.rx.recv_timeout(remaining) {
+            self.settle_origins();
+            let wait = self
+                .origin_departures
+                .wait()
+                .map_or(remaining, |settles| settles.min(remaining));
+            match self.rx.recv_timeout(wait) {
                 Ok(WatchMessage::Stop(asked)) => {
                     status = asked;
                     let last_burst = Instant::now() + DEBOUNCE;
@@ -427,8 +432,9 @@ impl WatchLoop<'_> {
                         log::error!("mark a file to read again: {error:#}");
                     }
                 }
-                Ok(WatchMessage::ControlCommand(WatchControlCommand::Rescan)) | Err(_) => break,
-                Ok(_) => {}
+                Ok(WatchMessage::ControlCommand(WatchControlCommand::Rescan))
+                | Err(RecvTimeoutError::Disconnected) => break,
+                Ok(_) | Err(RecvTimeoutError::Timeout) => {}
             }
         }
         self.pass_on_saves();
@@ -456,6 +462,12 @@ impl WatchLoop<'_> {
         }
     }
 
+    fn settle_origins(&mut self) {
+        if let Err(error) = self.origin_departures.settle(&self.origin_writer) {
+            log::warn!("could not update the origin of a file that left: {error:#}");
+        }
+    }
+
     fn pass_on_origins(&mut self, batch: &mut WatchBatch) {
         for departure in batch.origin_departures.drain(..) {
             if let Err(error) = self.origin_departures.note(&self.origin_writer, departure) {
@@ -469,9 +481,7 @@ impl WatchLoop<'_> {
     /// a page of the versions pass) each time the wait runs out.
     fn next_message(&mut self) -> Result<WatchMessage> {
         loop {
-            if let Err(error) = self.origin_departures.settle(&self.origin_writer) {
-                log::warn!("could not update the origin of a file that left: {error:#}");
-            }
+            self.settle_origins();
             // The pass over the catalogue also runs when there is no indexing
             // left to do, which is most of the time, or none before a cooldown
             // ends: a document must not wait for that to get its first version.

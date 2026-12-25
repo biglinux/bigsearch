@@ -445,6 +445,42 @@ fn failed_index_passes_saves_on() {
     assert_eq!(kept, [during, after]);
 }
 
+/// Guards: privacy: a file deleted while the daemon waits after a failure
+/// takes its recorded origin along.
+#[test]
+fn failed_index_settles_origins() {
+    let _lock = env_lock();
+    let base = scratch_dir("bs-watch-failed-origin");
+    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
+    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let _wait = EnvVarGuard::set("BIG_SEARCH_FAILURE_WAIT_MS", "6000");
+    let (mut watch_loop, _tx, _history_rx) = stopping_loop(&base, &[]);
+    let origin_db = base.join("origin.sqlite");
+    watch_loop.origin_writer = origin::OriginWriter::open(origin_db.clone()).unwrap();
+    let records = rusqlite::Connection::open(&origin_db).unwrap();
+    let deleted = base.join("deleted.pdf");
+    records
+        .execute(
+            "INSERT INTO file_origin(path, kind, confidence, label, first_seen_at, updated_at)
+             VALUES (?1, 'downloaded', 1, 'x', 0, 0)",
+            [deleted.to_str()],
+        )
+        .unwrap();
+    let departure = origin::Departure {
+        from: deleted,
+        to: None,
+    };
+    watch_loop
+        .origin_departures
+        .note(&watch_loop.origin_writer, departure)
+        .unwrap();
+    assert_eq!(watch_loop.outlast_failure(), 1);
+    let left: i64 = records
+        .query_row("SELECT count(*) FROM file_origin", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
 /// Guards: recovery: a stop already taken ends the daemon with its own status,
 /// also when the batch before it fails, and the next start walks.
 #[test]
