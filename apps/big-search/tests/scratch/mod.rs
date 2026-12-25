@@ -2,10 +2,10 @@
 
 use std::path::{Path, PathBuf};
 
-/// An empty directory in `/tmp`, private to the test and removed with what it
-/// holds when dropped. The scan refuses a path under a dot-directory, a git
-/// work tree's ignored files or a build directory, and `TMPDIR` can be any of
-/// those (`~/.cache/…`, a repository's `target/`).
+/// An empty directory, in `/tmp` unless told otherwise, private to the test and
+/// removed with what it holds when dropped. The scan refuses a path under a
+/// dot-directory, a git work tree's ignored files or a build directory, and
+/// `TMPDIR` can be any of those (`~/.cache/…`, a repository's `target/`).
 pub struct ScratchDir(PathBuf);
 
 impl std::ops::Deref for ScratchDir {
@@ -31,13 +31,18 @@ impl Drop for ScratchDir {
 }
 
 pub fn scratch_dir(name: &str) -> ScratchDir {
+    scratch_dir_in(Path::new("/tmp"), name)
+}
+
+/// [`scratch_dir`] in `parent`, for programs to run, which `/tmp` may refuse.
+pub fn scratch_dir_in(parent: &Path, name: &str) -> ScratchDir {
     use std::os::unix::fs::DirBuilderExt;
     use std::sync::atomic::{AtomicU32, Ordering};
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.subsec_nanos());
-    let dir = Path::new("/tmp").join(format!(
+    let dir = parent.join(format!(
         "{name}-{}-{nanos}-{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)

@@ -549,11 +549,10 @@ fn effective_rules_precede_gitignore() {
 fn extractor_cannot_write_sources() {
     use std::os::unix::fs::PermissionsExt;
     let sandbox = Sandbox::new("bs-landlock");
-    // Not in /tmp, which may refuse to run programs.
-    let bin = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("landlock-bin");
+    let build_folder = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let bin = scratch::scratch_dir_in(build_folder, "landlock-bin");
     // The daemon may write in its temporary folder, which holds this sandbox.
     let temporary = sandbox.base.join("tmp");
-    std::fs::create_dir_all(&bin).unwrap();
     std::fs::create_dir(&temporary).unwrap();
     let planted = sandbox.docs.join("planted");
     let reader = bin.join("pdftotext");
