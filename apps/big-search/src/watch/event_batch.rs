@@ -195,7 +195,16 @@ impl WatchBatch {
             self.history_events
                 .pop_if(|last| matches!(last, HistoryEvent::Gone(path, _) if path == from));
             self.history_saves.clear();
+            let exchanged = matches!(
+                self.history_events.last(),
+                Some(HistoryEvent::Renamed(earlier_from, earlier_to))
+                    if earlier_from == to && earlier_to == from
+            );
             self.remember_move(HistoryEvent::Renamed(from.clone(), to.clone()));
+            // An atomic exchange is heard as two renames, and leaves a file at both names.
+            if exchanged {
+                self.remember_save(from);
+            }
             return;
         }
         match kind {

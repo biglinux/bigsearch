@@ -185,6 +185,14 @@ impl Pending {
             .insert(path, std::time::Instant::now() + wait);
     }
 
+    /// Drop what waits at `left`, a document, or below it, a folder: a file there
+    /// by the deadline would be another one that arrived since.
+    fn forget(&mut self, left: &Path) {
+        if self.deadlines.remove(left).is_none() && !super::may_be_a_document(left) {
+            self.deadlines.retain(|path, _| !path.starts_with(left));
+        }
+    }
+
     /// Whether a page of the catalogue fits beside the saves heard meanwhile.
     fn has_room(&self) -> bool {
         self.deadlines.len() < self.limit / 2
@@ -470,6 +478,7 @@ fn queue_event(history: &SharedHistory, pending: &mut Pending, event: HistoryEve
             pending.note(path, QUIET_PERIOD);
         }
         HistoryEvent::Renamed(from, to) => {
+            pending.forget(&from);
             let noted = history.note_rename(&from, &to);
             if let Err(error) = noted {
                 log::debug!("could not follow a rename: {error:#}");
@@ -480,6 +489,7 @@ fn queue_event(history: &SharedHistory, pending: &mut Pending, event: HistoryEve
             }
         }
         HistoryEvent::Gone(path, heard) => {
+            pending.forget(&path);
             let noted = history.lock().note_gone(&path, heard);
             if let Err(error) = noted {
                 log::warn!(
@@ -565,6 +575,30 @@ mod tests {
     use super::*;
     use crate::history::store::open_store;
     use crate::history::tests::store_with;
+
+    /// Guards: persisted data: a save still due when its document left is not
+    /// made of the file that took the name since, whose own rename is heard next.
+    #[test]
+    fn departure_drops_due_saves() {
+        let history = SharedHistory::new(crate::history::History::open(
+            &big_search_config::FileHistory {
+                enabled: false,
+                ..Default::default()
+            },
+        ));
+        let mut pending = Pending::new();
+        for path in ["/d/a.odt", "/d/folder/b.odt", "/d/c.odt", "/d/kept.odt"] {
+            pending.note(PathBuf::from(path), std::time::Duration::ZERO);
+        }
+        for left in ["/d/a.odt", "/d/folder"] {
+            let event = HistoryEvent::Gone(PathBuf::from(left), std::time::Instant::now());
+            queue_event(&history, &mut pending, event);
+        }
+        let renamed = HistoryEvent::Renamed("/d/c.odt".into(), "/d/.c.odt-delete-1".into());
+        queue_event(&history, &mut pending, renamed);
+        let due: Vec<_> = pending.due().collect();
+        assert_eq!(due, [PathBuf::from("/d/kept.odt")]);
+    }
 
     /// A document gone past the grace period is forgotten; one that came back
     /// stops counting as missing; one just gone starts its grace period. A

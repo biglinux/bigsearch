@@ -84,7 +84,8 @@ fn paused_loop_keeps_history_events() {
 }
 
 /// What names a document had reaches the versions worker in the order heard: a
-/// rename once, not also as its two halves; and a lost event last.
+/// rename once, not also as its two halves; an atomic exchange with the save it
+/// is; and a lost event last.
 #[test]
 fn history_events_keep_order() {
     let (wake, _woken) = std::sync::mpsc::channel();
@@ -100,6 +101,12 @@ fn history_events_keep_order() {
         (name(RenameMode::To), vec!["/d/a.odt"]),
         (name(RenameMode::Both), vec!["/d/b.odt", "/d/a.odt"]),
         (EventKind::Create(CreateKind::File), vec!["/d/a.odt"]),
+        (name(RenameMode::From), vec!["/d/.new"]),
+        (name(RenameMode::To), vec!["/d/c.odt"]),
+        (name(RenameMode::Both), vec!["/d/.new", "/d/c.odt"]),
+        (name(RenameMode::From), vec!["/d/c.odt"]),
+        (name(RenameMode::To), vec!["/d/.new"]),
+        (name(RenameMode::Both), vec!["/d/c.odt", "/d/.new"]),
         (name(RenameMode::From), vec!["/d/folder"]),
     ] {
         let event = paths.iter().fold(notify::Event::new(kind), |event, path| {
@@ -127,6 +134,9 @@ fn history_events_keep_order() {
             "gone /d/a.odt",
             "renamed /d/b.odt /d/a.odt",
             "changed /d/a.odt",
+            "renamed /d/.new /d/c.odt",
+            "renamed /d/c.odt /d/.new",
+            "changed /d/c.odt",
             "gone /d/folder",
         ]
     );
