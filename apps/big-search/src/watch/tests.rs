@@ -476,10 +476,7 @@ fn failed_index_settles_origins() {
             [deleted.to_str()],
         )
         .unwrap();
-    let departure = origin::Departure {
-        from: deleted,
-        to: None,
-    };
+    let departure = origin::Departure::new(deleted, None);
     watch_loop
         .origin_departures
         .note(&watch_loop.origin_writer, departure)

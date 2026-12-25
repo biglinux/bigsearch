@@ -169,10 +169,8 @@ impl WatchBatch {
         };
         for from in left {
             if self.origin_departures.len() < MAX_DEPARTURES {
-                self.origin_departures.push(origin::Departure {
-                    from: from.clone(),
-                    to: to.cloned(),
-                });
+                self.origin_departures
+                    .push(origin::Departure::new(from.clone(), to.cloned()));
             }
         }
     }
