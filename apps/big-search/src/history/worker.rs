@@ -139,14 +139,17 @@ pub(super) fn is_below_link(path: &Path, linked_folders: &mut HashMap<PathBuf, b
 
 /// Park the row checked as `kept` under `path`, if it is still that row.
 fn park_if_unchanged(conn: &rusqlite::Connection, kept: &Kept, path: Option<&str>) -> Result<()> {
-    let now_kept = match path {
-        Some(path) => kept_at(conn, Path::new(path))?,
-        None => None,
-    };
-    if now_kept.is_some_and(|now_kept| now_kept == *kept) {
+    if let Some(path) = path
+        && is_unchanged(conn, kept, path)?
+    {
         park(conn, kept.id)?;
     }
     Ok(())
+}
+
+/// Whether `path` still has the row checked as `kept`, not saved since.
+fn is_unchanged(conn: &rusqlite::Connection, kept: &Kept, path: &str) -> Result<bool> {
+    Ok(kept_at(conn, Path::new(path))?.is_some_and(|now_kept| now_kept == *kept))
 }
 
 /// Count the row checked as `kept` missing since `since`, if it is unchanged.
@@ -156,6 +159,11 @@ fn set_missing(
     path: Option<&str>,
     since: i64,
 ) -> Result<()> {
+    if let Some(path) = path
+        && !is_unchanged(conn, kept, path)?
+    {
+        return Ok(());
+    }
     if kept.missing_since != Some(since) {
         conn.execute(
             "UPDATE files SET missing_since = ?3
