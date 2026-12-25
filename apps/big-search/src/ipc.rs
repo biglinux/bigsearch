@@ -131,34 +131,44 @@ pub fn serve(
     Ok(())
 }
 
+/// Create the folder of the socket, or refuse one that others could change.
+///
+/// # Errors
+///
+/// `dir` cannot be created or made private, is a link, or is another user's.
+pub fn ensure_private_socket_dir(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    // Must be ours, a real directory, and private: clients do not
+    // authenticate the server, so whoever owns the directory could replace
+    // the socket. The runtime directory comes from the environment, which
+    // the daemon does not control.
+    //
+    // Checked before the chmod, and with `symlink_metadata`: the other order
+    // followed a planted symlink and changed the mode of someone else's
+    // directory on the way to refusing.
+    let entry =
+        std::fs::symlink_metadata(dir).with_context(|| format!("stat {}", dir.display()))?;
+    if entry.file_type().is_symlink() {
+        anyhow::bail!("{} is a symlink; refusing to bind inside it", dir.display());
+    }
+    // SAFETY: getuid is always safe; it reads the calling process's own uid.
+    let us = unsafe { libc::getuid() };
+    if entry.uid() != us {
+        anyhow::bail!(
+            "{} is owned by uid {}, not us ({us})",
+            dir.display(),
+            entry.uid()
+        );
+    }
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("restrict {}", dir.display()))?;
+    Ok(())
+}
+
 /// Bind the socket in a runtime directory that only this user can reach.
 fn bind_private_socket(sock: &Path) -> Result<UnixListener> {
     if let Some(dir) = sock.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-        // Must be ours, a real directory, and private: clients do not
-        // authenticate the server, so whoever owns the directory could replace
-        // the socket. The runtime directory comes from the environment, which
-        // the daemon does not control.
-        //
-        // Checked before the chmod, and with `symlink_metadata`: the other order
-        // followed a planted symlink and changed the mode of someone else's
-        // directory on the way to refusing.
-        let entry =
-            std::fs::symlink_metadata(dir).with_context(|| format!("stat {}", dir.display()))?;
-        if entry.file_type().is_symlink() {
-            anyhow::bail!("{} is a symlink; refusing to bind inside it", dir.display());
-        }
-        // SAFETY: getuid is always safe; it reads the calling process's own uid.
-        let us = unsafe { libc::getuid() };
-        if entry.uid() != us {
-            anyhow::bail!(
-                "{} is owned by uid {}, not us ({us})",
-                dir.display(),
-                entry.uid()
-            );
-        }
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("restrict {}", dir.display()))?;
+        ensure_private_socket_dir(dir)?;
     }
     // A socket left by a stopped daemon; the bind below reports what stays.
     let _ = std::fs::remove_file(sock);

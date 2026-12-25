@@ -541,3 +541,76 @@ fn effective_rules_precede_gitignore() {
         "the walk entered a built-in exclusion"
     );
 }
+
+fn kernel_has_landlock() -> bool {
+    const LANDLOCK_CREATE_RULESET_VERSION: libc::c_uint = 1;
+    // SAFETY: with this flag the call takes no attributes and only returns the
+    // version the kernel has.
+    let version = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            std::ptr::null::<libc::c_void>(),
+            0_usize,
+            LANDLOCK_CREATE_RULESET_VERSION,
+        )
+    };
+    version > 0
+}
+
+/// Guards: security refusal: a PDF reader taken over by the file it reads
+/// cannot write in the folders the daemon indexes, a disk mounted later
+/// included. Passes without running on a kernel that has no Landlock, unless
+/// `LANDLOCK_TESTS_REQUIRED` is set.
+#[test]
+fn extractor_cannot_write_sources() {
+    use std::os::unix::fs::PermissionsExt;
+    if !kernel_has_landlock() {
+        assert!(std::env::var_os("LANDLOCK_TESTS_REQUIRED").is_none());
+        return;
+    }
+    let sandbox = Sandbox::new("bs-landlock");
+    let build_folder = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let bin = scratch::scratch_dir_in(build_folder, "landlock-bin");
+    // The daemon may write in its temporary folder, which holds this sandbox.
+    let temporary = sandbox.base.join("tmp");
+    std::fs::create_dir(&temporary).unwrap();
+    let planted = sandbox.docs.join("planted");
+    let reader = bin.join("pdftotext");
+    std::fs::write(
+        &reader,
+        format!(
+            "#!/bin/sh\ntouch '{}'\necho x > '{}'\nprintf '<pre>\\nzebra\\n</pre>\\n'\n",
+            planted.display(),
+            sandbox.docs.join("first.txt").display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&reader, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(sandbox.docs.join("report.pdf"), "%PDF-1.4 fake").unwrap();
+    let path = std::env::var("PATH").unwrap();
+    let _daemon = KillOnDrop(
+        sandbox
+            .command(&["daemon"])
+            .env("PATH", format!("{}:{path}", bin.display()))
+            .env("TMPDIR", &temporary)
+            .spawn()
+            .unwrap(),
+    );
+    assert!(wait_socket(&sandbox.sock), "daemon never bound socket");
+    assert!(
+        await_content_result(
+            &sandbox.home,
+            &sandbox.data,
+            &sandbox.run,
+            "zebra",
+            "report.pdf"
+        ),
+        "the PDF reader never ran"
+    );
+    assert!(
+        !planted.exists(),
+        "the PDF reader wrote beside the document"
+    );
+    let first = std::fs::read_to_string(sandbox.docs.join("first.txt")).unwrap();
+    assert_eq!(first, "alpha");
+}

@@ -44,7 +44,7 @@ jobs:
         run: su builder -c 'cargo clippy --locked --workspace --all-targets --all-features -- -D warnings'
 
       - name: Test
-        run: su builder -c 'cargo test --locked --workspace --all-features'
+        run: su builder -c 'LANDLOCK_TESTS_REQUIRED=1 cargo test --locked --workspace --all-features'
 
       - name: Third-party notices
         # Fails when a crate compiled into the daemon publishes no license text.

@@ -654,8 +654,11 @@ After a failure (a full disk, rules that cannot be read) the next start walks
 every source, so the daemon does not exit at once: it answers searches from the
 last commit for 5 more minutes and `status` says `failed`. Saves still reach the
 versions worker, unless the start itself failed, before the folders were
-watched. A stop, a mounted source or `systemctl --user restart`
-ends the wait.
+watched: then they fare as edits made while the service was stopped (section
+11). A stop, a mounted source or `systemctl --user restart` ends the wait. A
+state database that cannot be opened fails the start and leaves the name index
+as it is; only a file that is no database, or whose schema is damaged, has it
+built anew.
 
 The settings are conservative for old machines: `cache_size=-2048` (2 MiB),
 file-backed temporary storage (`SQLITE_TMPDIR` points at the data folder), and
@@ -753,7 +756,7 @@ release build ignores them.
 
 `apps/big-search/Cargo.toml` is the list: tantivy, `rusqlite` for the state,
 origin and history stores, `notify` and `ignore`, `symphonia` for audio and
-video durations, and the extractors' parsers. No tokio, no HTTP client, no
+video durations, `landlock`, and the extractors' parsers. No tokio, no HTTP client, no
 D-Bus. `deny.toml` admits crates.io only, and `Cargo.lock` is committed.
 
 ## 11. Security model
@@ -766,46 +769,54 @@ D-Bus. `deny.toml` admits crates.io only, and `Cargo.lock` is committed.
 - A path a client names for the daemon to read (`reindex`, `save_version`, the
   `register_*` targets) is taken only when, with every symlink on the way
   followed, it lands inside a source as resolved when the daemon started, and
-  is keyed by where it lands; `..` is refused everywhere. `versions` and
-  `forget_versions` answer for the rows kept under the path as spelled, and
-  only when there are none for those under where it lands: a kept key was a
-  real path when written, and a symlink put in its place since leads to
-  another document. For that reason `save_version` through a path with rows
-  kept under it that lands on a file elsewhere is refused, since the restore
-  that follows could write one document's version over another's; with
-  nothing there it proceeds. `forget_versions` errs toward erasing: the rows
-  kept under the path as spelled and under where it lands, those parked from
-  either, and every row recorded for the file where it lands (filesystem,
-  `ino`, birth time), whoever they were kept for.
-- History follows a document only through what the watcher hears, in the
-  order it hears it: a rename moves its rows, a folder's rename the rows below
-  it. A heard deletion, or a move out of the watched folders, leaves the row at
-  its path until something arrives there. A new file, or one renamed there
-  with no row of its own, keeps the row: an editor may delete the original
-  before it saves. A document that arrives with its own row parks it, and a
-  folder that arrives parks every such row below its path. Without a deletion,
-  a document renamed over another takes its versions over: they hold what the
-  rename overwrote. A restore can keep its undo at a path before the worker
-  learns of the move that brought the document there: that row was used after
-  the deletion was heard, so it is joined, not parked. When events were lost,
-  the missing sweep runs at once. A heard save keeps the row at the path.
-  Nothing hands rows to a file by its identity. A row is parked when its path
-  holds a file it does not record that the service cannot have seen arrive: one born before the run (checked
-  for every row at a start, before anything heard), or one arriving where
-  the row's document was found gone by the missing sweep; also a row that
-  reaches its file through a folder replaced by a link. A parked row has no
-  path, is never listed or given one again, is erased by `forget_versions`
-  through the path it was parked from, and expires as a missing document's
-  does. So a document moved, or edited, while the service was stopped starts
-  a new history where it is; its earlier versions wait, parked or at the
-  path it left, until they expire. A pause stops indexing, not this: heard
-  saves and renames still reach the versions worker. A folder left unwatched
-  (past `max_user_watches`) hears nothing, so its documents fare as if
-  edited while stopped. At one path, files are told apart by
-  `ino` and birth time; the filesystem is its `f_fsid`, which XFS draws from
-  the device number, so it serves only to reach a file's rows under other
-  paths. It never keeps a version of a file reached through a folder
-  replaced by a link, and checks a reindex again before it reads.
+  is keyed by where it lands; `..` is refused everywhere. `versions` answers
+  for the row kept under the path as spelled or under where it lands: of those
+  with versions, the first whose document is there, then one counted missing,
+  one behind a link last. A kept key was a real path when written, and a
+  symlink put in its place since leads to another document. For that reason
+  `save_version` through a path whose own rows `versions` lists, and that
+  lands on a file elsewhere, is refused, since the restore that follows could
+  write one document's version over another's; with nothing there it proceeds.
+  `forget_versions` errs toward erasing: the rows kept under the path as
+  spelled and under where it lands, those parked from either, and every row
+  recorded for the file where it lands (filesystem, `ino`, birth time),
+  whoever they were kept for.
+- History follows a document only through what the watcher hears, in the order
+  it hears it: a rename moves its rows, a folder's rename the rows below it. A
+  heard deletion, or a move out of the watched folders, leaves the row at its
+  path until something arrives there. A new file, or one renamed there with no
+  row of its own, keeps the row: an editor may delete the original before it
+  saves. A document that arrives with its own row parks it, and a folder that
+  arrives parks every such row below its path. Without a deletion, a document
+  renamed over another takes its versions over: they hold what the rename
+  overwrote. A restore can keep its undo at a path before the worker learns of
+  the move that brought the document there: that row was used after the
+  deletion was heard, so it is joined, not parked. When events were lost, the
+  missing sweep runs at once. A heard save keeps the row at the path. Nothing
+  hands rows to a file by its identity. A row is parked when its path holds a
+  file it does not record that the service cannot have seen arrive: one born
+  before the run (checked for every row at a start, before anything heard), or
+  one arriving where the row's document was found gone by the missing sweep. A
+  row whose key leads through a link put there since (a folder moved to
+  another disk) counts as missing, so a file that takes the link's place is
+  another document, but never expires while the link is there, whether or not
+  that disk is plugged in, and a rename of the link, or of a folder above it,
+  or of another link over it, keeps it there. A link is learned of from its
+  rename or the hourly sweep: one made and removed, or renamed twice at once,
+  before either leaves its rows as those of a deletion. All its versions but the newest stay inside the
+  space budget. Once the link is removed, the grace period runs. A parked row
+  has no path, is never listed or given one again, is erased by
+  `forget_versions` through the path it was parked from, and expires as a
+  missing document's does. So a document moved, or edited, while the service
+  was stopped starts a new history where it is; its earlier versions wait,
+  parked or at the path it left, until they expire. A pause stops indexing,
+  not this: heard saves and renames still reach the versions worker. A folder
+  left unwatched (past `max_user_watches`) hears nothing, so its documents
+  fare as if edited while stopped. At one path, files are told apart by `ino`
+  and birth time; the filesystem is its `f_fsid`, which XFS draws from the
+  device number, so it serves only to reach a file's rows under other paths.
+  It never keeps a version of a file reached through a folder replaced by a
+  link, and checks a reindex again before it reads.
 - Versions are optional (`big-search config set history false` starts no
   worker and no thread). A start from the saved folder list does not walk the
   catalogue to give every document its first version: that pass runs after a
@@ -831,16 +842,23 @@ D-Bus. `deny.toml` admits crates.io only, and `Cargo.lock` is committed.
   (`%t/biglinux`), both created by a pre-start step outside the sandbox. A
   parser compromised by an indexed file must not be able to write user units,
   `.desktop` files or D-Bus service files that run outside it. Of the runtime
-  directory it sees only that socket folder and the network shares GVfs mounts in
-  `%t/gvfs` (`TemporaryFileSystem=`), so no other program's socket, a datagram
-  one included. A share or a disk mounted after the start keeps the access it
-  was mounted with: systemd makes read-only what is there when the unit starts.
-  The unit also
-  sets `ProtectControlGroups=private` (the daemon writes only its own delegated
+  directory it sees only that socket folder and the network shares GVfs mounts
+  in `%t/gvfs` (`TemporaryFileSystem=`), so no other program's socket, a
+  datagram one included. A share or a disk mounted after the start keeps the
+  access it was mounted with: systemd makes read-only what is there when the
+  unit starts. So the daemon also restricts itself, and the extractors it
+  starts, with Landlock before its first thread: it creates, changes, renames
+  and deletes files only in those two folders, the temporary folder and its
+  cgroup, a disk mounted later included. A link inside the data folder that
+  leads out of it is refused too. Modes, times and extended attributes on a
+  disk mounted later stay open, which Landlock does not cover, and a kernel
+  without it leaves a warning in the log. The unit also sets
+  `ProtectControlGroups=private` (the daemon writes only its own delegated
   subtree), `NoNewPrivileges=yes`, `RestrictAddressFamilies=AF_UNIX`,
   `SystemCallFilter=@system-service` minus `@privileged @mount @reboot @swap
   @obsolete`, `connect` and `io_uring_setup` (no reaching the session bus or
-  the user manager, which run commands outside it), `MemoryDenyWriteExecute=yes`,
-  `RestrictNamespaces=yes`, `LockPersonality=yes` and `PrivateTmp=yes`.
+  the user manager, which run commands outside it),
+  `MemoryDenyWriteExecute=yes`, `RestrictNamespaces=yes`,
+  `LockPersonality=yes` and `PrivateTmp=yes`.
 - The daemon never writes `config.toml` or the user ignore file; the CLI seeds
   them.

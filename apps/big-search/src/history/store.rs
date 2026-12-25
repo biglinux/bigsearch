@@ -191,8 +191,9 @@ pub(super) fn parked_from(conn: &Connection, keys: &[&Path]) -> Result<Vec<i64>>
 /// Left alone, the unique path would refuse the move, and `from`'s row would
 /// expire with every version in it. A row whose document was found gone, or
 /// heard leaving (`gone`), is parked instead: at `to` it held nothing the
-/// rename overwrote. One found gone at `from` moves only with its own file,
-/// when `arrived` names the row, not with another one that arrived there.
+/// rename overwrote. One found gone at `from` moves only when `settled` gives
+/// the `missing_since` it takes at `to`, not with another file that arrived
+/// there.
 ///
 /// # Errors
 ///
@@ -202,14 +203,15 @@ pub(super) fn parked_from(conn: &Connection, keys: &[&Path]) -> Result<Vec<i64>>
 pub(super) fn follow_renames<'a>(
     conn: &rusqlite::Transaction<'_>,
     moves: impl IntoIterator<Item = (&'a Path, &'a Path)>,
-    arrived: &[i64],
+    settled: &HashMap<i64, Option<i64>>,
     gone: &HashMap<i64, PathBuf>,
 ) -> Result<()> {
     for (from, to) in moves {
         let Some(moved) = kept_at(conn, from)? else {
             continue;
         };
-        if moved.missing_since.is_some() && !arrived.contains(&moved.id) {
+        let at_destination = settled.get(&moved.id);
+        if moved.missing_since.is_some() && at_destination.is_none() {
             park(conn, moved.id)?;
             continue;
         }
@@ -230,8 +232,8 @@ pub(super) fn follow_renames<'a>(
             None => {}
         }
         conn.execute(
-            "UPDATE files SET current_path = ?2, missing_since = NULL WHERE id = ?1",
-            params![from_id, key],
+            "UPDATE files SET current_path = ?2, missing_since = ?3 WHERE id = ?1",
+            params![from_id, key, at_destination.copied().flatten()],
         )?;
     }
     Ok(())
@@ -362,18 +364,42 @@ pub(super) fn file_id_for_path(conn: &Connection, path: &Path) -> Result<Option<
         .optional()?)
 }
 
-/// The row of the first of `spellings` that has one, with that spelling.
+/// The `missing_since` of a row whose key leads through a link. No grace period
+/// runs from it: the sweep that finds the link removed, or the row parked,
+/// starts one.
+pub(super) const BEHIND_LINK: i64 = i64::MAX;
+
+/// The row that answers for a document named by `spellings`, with its spelling:
+/// of those with versions, the first whose document is there, else the first
+/// counted missing, one behind a link last.
 pub(super) fn first_stored<'a>(
     conn: &Connection,
     spellings: &'a [impl AsRef<Path>],
 ) -> Result<Option<(i64, &'a Path)>> {
+    let mut missing = None;
+    let mut behind_link = None;
     for path in spellings {
         let path = path.as_ref();
-        if let Some(file_id) = file_id_for_path(conn, path)? {
-            return Ok(Some((file_id, path)));
+        let Some(key) = path.to_str() else {
+            continue;
+        };
+        let stored: Option<(i64, Option<i64>)> = conn
+            .query_row(
+                "SELECT id, missing_since FROM files
+                  WHERE current_path = ?1
+                    AND EXISTS (SELECT 1 FROM versions WHERE file_id = files.id)",
+                params![key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        match stored {
+            Some((id, None)) => return Ok(Some((id, path))),
+            Some((id, Some(BEHIND_LINK))) => behind_link = behind_link.or(Some((id, path))),
+            Some((id, Some(_))) => missing = missing.or(Some((id, path))),
+            None => {}
         }
     }
-    Ok(None)
+    Ok(missing.or(behind_link))
 }
 
 /// A name for one object: two hex characters of directory, then the rest.

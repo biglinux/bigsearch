@@ -58,7 +58,7 @@ fn rename_over_a_kept_document() {
     follow_renames(
         &transaction,
         [(Path::new("/d/a.md"), Path::new("/d/b.md"))],
-        &[],
+        &HashMap::new(),
         &HashMap::new(),
     )
     .unwrap();
@@ -97,7 +97,7 @@ fn rename_with_a_missing_document() {
             (Path::new("/d/a.md"), Path::new("/d/b.md")),
             (Path::new("/d/c.md"), Path::new("/d/e.md")),
         ],
-        &[],
+        &HashMap::new(),
         &HashMap::new(),
     )
     .unwrap();
@@ -384,6 +384,74 @@ fn restore_through_kept_spelling() {
     assert_eq!(row_ids(history.lock().conn.as_ref().unwrap()), [1]);
 }
 
+/// Guards: concurrency: a restore between the look at the disk and the rename
+/// puts a file in the row, which what the disk said before is not about.
+#[test]
+fn row_restored_during_rename_stays() {
+    let (dir, mut store, real, _alias) = alias_fixture("bs-history-restored-during-rename");
+    insert_kept(store.conn.as_ref().unwrap(), &real, 1, &real);
+    let from = dir.join("renamed.txt");
+    let missing_since = |store: &History| -> Option<i64> {
+        let conn = store.conn.as_ref().unwrap();
+        conn.query_row("SELECT missing_since FROM files", [], |row| row.get(0))
+            .unwrap()
+    };
+    let observed = |store: &History| {
+        let (_, there) = store.rows_met_by_rename(&from, &real).unwrap();
+        let behind_link = there.into_iter().map(|kept| (kept, Some(BEHIND_LINK)));
+        behind_link.collect::<Vec<_>>()
+    };
+
+    let before = observed(&store);
+    let conn = store.conn.as_ref().unwrap();
+    conn.execute("UPDATE files SET ino = ino + 1", []).unwrap();
+    store.note_rename(&from, &real, before).unwrap();
+    assert_eq!(missing_since(&store), None);
+
+    let now = observed(&store);
+    store.note_rename(&from, &real, now).unwrap();
+    assert_eq!(missing_since(&store), Some(BEHIND_LINK));
+}
+
+/// Guards: persisted data: once the document a folder was moved to has versions
+/// of its own, a path through the link left behind lists and restores those;
+/// until then, the ones kept before the move.
+#[test]
+fn moved_document_answers_through_link() {
+    let (_dir, store, real, alias) = alias_fixture("bs-history-moved-through-link");
+    let conn = store.conn.as_ref().unwrap();
+    insert_kept(conn, &alias, 1, &real);
+    let behind_link = params![store::BEHIND_LINK];
+    conn.execute("UPDATE files SET missing_since = ?1", behind_link)
+        .unwrap();
+    let history = SharedHistory::new(store);
+    let execute = |sql: &str| {
+        let store = history.lock();
+        store.conn.as_ref().unwrap().execute(sql, []).unwrap();
+    };
+    let spellings = [alias.clone(), real.clone()];
+    let listed = || -> Vec<i64> {
+        let versions = history.versions(&spellings).unwrap();
+        versions.iter().map(|version| version.id).collect()
+    };
+    let old = listed();
+    assert_eq!(old.len(), 1);
+    history.check_restore_through(&alias, &real).unwrap_err();
+    insert_kept(history.lock().conn.as_ref().unwrap(), &real, 2, &real);
+    // As a first copy that failed leaves the row.
+    execute("DELETE FROM versions WHERE file_id = 2");
+    assert_eq!(listed(), old);
+    execute("DELETE FROM files WHERE id = 2");
+    insert_kept(history.lock().conn.as_ref().unwrap(), &real, 2, &real);
+    let new = listed();
+    assert_eq!(new.len(), 1);
+    assert_ne!(new, old);
+    history.check_restore_through(&alias, &real).unwrap();
+    // Deleted at the new place.
+    execute("UPDATE files SET missing_since = 1 WHERE id = 2");
+    assert_eq!(listed(), new);
+}
+
 /// A copy of `real` into the object `name`, taken without the lock, as the
 /// worker takes it.
 fn copy_in_flight(store: &mut History, dir: &Path, real: &Path, name: &str) -> VersionToCopy {
@@ -422,7 +490,7 @@ fn copy_follows_rows_changed_meanwhile() {
     follow_renames(
         &transaction,
         [(renamed.as_path(), real.as_path())],
-        &[],
+        &HashMap::new(),
         &HashMap::new(),
     )
     .unwrap();
@@ -794,7 +862,7 @@ fn rename_into_non_utf8_refused() {
         follow_renames(
             &transaction,
             [(Path::new("/d/a.md"), latin1)],
-            &[],
+            &HashMap::new(),
             &HashMap::new()
         )
         .is_err()

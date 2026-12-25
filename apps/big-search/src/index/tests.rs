@@ -208,7 +208,10 @@ fn deflated_index_repair_adds_missing_paths() {
         repair_deflated_against_state(&index, &mut state).unwrap(),
         2
     );
-    assert_eq!(document_count(&index.reader().unwrap()), state.len() as u64);
+    assert_eq!(
+        document_count(&index.reader().unwrap()),
+        state.len().unwrap() as u64
+    );
     assert_eq!(
         crate::query::search(
             &index.reader().unwrap(),

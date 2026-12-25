@@ -554,7 +554,7 @@ fn cgroup_cpu_seconds(cgroup: &std::path::Path) -> Option<f64> {
 }
 
 /// Where systemd mounts the cgroup v2 hierarchy.
-pub(crate) const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+pub const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 
 /// This process's cgroup v2 directory, from the `0::` line of `/proc/self/cgroup`.
 pub(crate) fn own_cgroup_dir() -> Option<std::path::PathBuf> {

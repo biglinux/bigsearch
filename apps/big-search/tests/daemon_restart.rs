@@ -696,3 +696,55 @@ fn browser_downloads_read_when_allowed() {
     assert_eq!(origin()["source_domain"], "files.example.org");
     let _ = std::fs::remove_dir_all(&sandbox.base);
 }
+
+/// Guards: recovery: a state database that cannot be opened, as on a full disk,
+/// costs the start and not the name index, which would answer nothing until a
+/// walk filled it again.
+#[test]
+fn unopenable_catalogue_keeps_names() {
+    let sandbox = Sandbox::new("bs-restart-unopenable");
+    let daemon = sandbox.start();
+    assert!(sandbox.await_idle());
+    sandbox.stop(daemon);
+    let database = sandbox.data.join("big-search/state.sqlite");
+    let aside = sandbox.base.join("state.sqlite");
+    std::fs::rename(&database, &aside).unwrap();
+    std::fs::create_dir(&database).unwrap();
+    let daemon = sandbox.start();
+    assert!(settles(|| {
+        send_daemon_request(&sandbox.sock, "{\"v\":2,\"cmd\":\"status\"}")
+            .contains("\"activity\":\"failed\"")
+    }));
+    assert_eq!(sandbox.name_hits("first"), 1);
+    drop(daemon);
+    std::fs::remove_file(&sandbox.sock).unwrap();
+
+    std::fs::remove_dir(&database).unwrap();
+    std::fs::rename(&aside, &database).unwrap();
+    let _daemon = sandbox.start();
+    assert!(sandbox.await_idle());
+    assert_eq!(sandbox.name_hits("first"), 1);
+}
+
+/// Guards: recovery: a damaged state database does not keep the service from
+/// starting: the names are read from the disk again.
+#[test]
+fn damaged_catalogue_rebuilds_names() {
+    let sandbox = Sandbox::new("bs-restart-damaged");
+    let daemon = sandbox.start();
+    assert!(sandbox.await_idle());
+    sandbox.stop(daemon);
+    std::fs::write(sandbox.docs.join("second.txt"), "beta").unwrap();
+    for end in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(sandbox.data.join(format!("big-search/state.sqlite{end}")));
+    }
+    std::fs::write(
+        sandbox.data.join("big-search/state.sqlite"),
+        "x".repeat(8192),
+    )
+    .unwrap();
+    let _daemon = sandbox.start();
+    assert!(sandbox.await_idle());
+    assert_eq!(sandbox.name_hits("first"), 1);
+    assert_eq!(sandbox.name_hits("second"), 1);
+}

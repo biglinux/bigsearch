@@ -38,6 +38,8 @@ datasketches
 deranged
 downcast-rs
 either
+enumflags2
+enumflags2_derive
 env_filter
 env_logger
 equivalent
@@ -81,6 +83,7 @@ jiff-static
 js-sys
 kqueue
 kqueue-sys
+landlock
 lazy_static
 levenshtein_automata
 libc

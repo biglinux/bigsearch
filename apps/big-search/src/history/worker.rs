@@ -13,19 +13,34 @@ use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
 
 use super::disk::{disk_capacity, low_disk_threshold, recovered_disk_target, shortfall};
-use super::store::{Kept, all_rows, kept_at, now_secs, park};
+use super::store::{BEHIND_LINK, Kept, all_rows, kept_at, now_secs, park};
 use super::{Reason, SharedHistory};
 
 /// How long a file is kept in the catalogue after its path disappears.
 const MISSING_GRACE_SECONDS: i64 = 7 * 24 * 60 * 60;
 
+/// What a sweep found at a row's key.
+#[derive(Clone, Copy)]
+enum AtKey {
+    /// Its document, or a file the watcher heard arrive.
+    Document,
+    /// Another file, which arrived while nothing watched or took the place of a
+    /// link.
+    Other,
+    Nothing,
+    /// A link on the way: the person moved the document, and the disk it is on
+    /// may be unplugged.
+    Link,
+}
+
 /// Check every row against the file at its key: park one whose key holds a
-/// file born before this run began that the row does not record, or reaches
-/// its file through a folder replaced by a link (both arrived while nothing
-/// watched), count one whose file is gone missing, and forget those gone
-/// long enough, parked ones included. The watcher runs it before its first
-/// watch, so what changed while the service was stopped is settled before
-/// any change is heard; the worker, once an hour.
+/// file the row does not record, born before this run began (it arrived while
+/// nothing watched) or found where a link was, count one whose file is gone
+/// missing, and forget those gone long enough, parked ones included. One whose
+/// key now leads through a link counts as missing and is never forgotten for
+/// it. The watcher runs it before its first watch, so what changed while the
+/// service was stopped is settled before any change is heard; the worker, once
+/// an hour.
 ///
 /// The store is locked to read the rows and to write the outcome, not while
 /// the filesystem is asked about every document: both callers run at low
@@ -44,17 +59,12 @@ pub fn check_kept_paths(history: &SharedHistory) -> Result<()> {
         };
         (all_rows(conn)?, store.started_at)
     };
-    let mut real_folders: HashMap<PathBuf, bool> = HashMap::new();
+    let mut linked_folders: HashMap<PathBuf, bool> = HashMap::new();
     let checked: Vec<_> = rows
         .into_iter()
         .map(|(path, kept)| {
-            let found = path.as_deref().map(|path| {
-                let path = Path::new(path);
-                let unwatched = std::fs::symlink_metadata(path).is_ok_and(|metadata| {
-                    super::born(&metadata).is_some_and(|born| born < started_at)
-                        && !(kept.records(&metadata) && is_real(path, &mut real_folders))
-                });
-                (!is_gone(path), unwatched)
+            let found = path.as_deref().map_or(AtKey::Nothing, |path| {
+                at_key(Path::new(path), &kept, started_at, &mut linked_folders)
             });
             (path, kept, found)
         })
@@ -67,14 +77,43 @@ pub fn check_kept_paths(history: &SharedHistory) -> Result<()> {
     };
     let mut expired = Vec::new();
     for (path, kept, found) in checked {
-        let (exists, unwatched) = found.unwrap_or((false, false));
-        if unwatched {
-            park_if_unchanged(conn, &kept, path.as_deref())?;
-        } else if note_presence(conn, &kept, path.as_deref(), exists, now)? {
-            expired.push(kept.id);
+        match found {
+            AtKey::Other => park_if_unchanged(conn, &kept, path.as_deref())?,
+            AtKey::Link => set_missing(conn, &kept, path.as_deref(), BEHIND_LINK)?,
+            AtKey::Document | AtKey::Nothing => {
+                let exists = matches!(found, AtKey::Document);
+                if note_presence(conn, &kept, path.as_deref(), exists, now)? {
+                    expired.push(kept.id);
+                }
+            }
         }
     }
     store.erase_rows(conn, &expired)
+}
+
+fn at_key(
+    path: &Path,
+    kept: &Kept,
+    started_at: i64,
+    linked_folders: &mut HashMap<PathBuf, bool>,
+) -> AtKey {
+    let metadata = std::fs::symlink_metadata(path);
+    if metadata.as_ref().is_ok_and(std::fs::Metadata::is_symlink)
+        || is_below_link(path, linked_folders)
+    {
+        return AtKey::Link;
+    }
+    let other = metadata.is_ok_and(|metadata| {
+        let unheard = super::born(&metadata).is_some_and(|born| born < started_at);
+        (unheard || kept.missing_since == Some(BEHIND_LINK)) && !kept.records(&metadata)
+    });
+    if other {
+        AtKey::Other
+    } else if is_gone(path) {
+        AtKey::Nothing
+    } else {
+        AtKey::Document
+    }
 }
 
 /// Whether nothing is at `path`. A file that cannot be asked about, below a
@@ -86,25 +125,51 @@ fn is_gone(path: &Path) -> bool {
     }
 }
 
-/// Whether `path`'s folder is a real path, as its key was when kept:
-/// asked once per folder.
-fn is_real(path: &Path, real_folders: &mut HashMap<PathBuf, bool>) -> bool {
+/// Whether a folder on the way to `path` is a link, one leading nowhere
+/// included: asked once per folder. A key was a real path when kept, so the
+/// link took the folder's place later.
+pub(super) fn is_below_link(path: &Path, linked_folders: &mut HashMap<PathBuf, bool>) -> bool {
     let Some(folder) = path.parent() else {
         return false;
     };
-    *real_folders
+    *linked_folders
         .entry(folder.to_path_buf())
-        .or_insert_with(|| std::fs::canonicalize(folder).is_ok_and(|real| real == folder))
+        .or_insert_with(|| folder.ancestors().any(Path::is_symlink))
 }
 
 /// Park the row checked as `kept` under `path`, if it is still that row.
 fn park_if_unchanged(conn: &rusqlite::Connection, kept: &Kept, path: Option<&str>) -> Result<()> {
-    let now_kept = match path {
-        Some(path) => kept_at(conn, Path::new(path))?,
-        None => None,
-    };
-    if now_kept.is_some_and(|now_kept| now_kept == *kept) {
+    if let Some(path) = path
+        && is_unchanged(conn, kept, path)?
+    {
         park(conn, kept.id)?;
+    }
+    Ok(())
+}
+
+/// Whether `path` still has the row checked as `kept`, not saved since.
+fn is_unchanged(conn: &rusqlite::Connection, kept: &Kept, path: &str) -> Result<bool> {
+    Ok(kept_at(conn, Path::new(path))?.is_some_and(|now_kept| now_kept == *kept))
+}
+
+/// Count the row checked as `kept` missing since `since`, if it is unchanged.
+fn set_missing(
+    conn: &rusqlite::Connection,
+    kept: &Kept,
+    path: Option<&str>,
+    since: i64,
+) -> Result<()> {
+    if let Some(path) = path
+        && !is_unchanged(conn, kept, path)?
+    {
+        return Ok(());
+    }
+    if kept.missing_since != Some(since) {
+        conn.execute(
+            "UPDATE files SET missing_since = ?3
+              WHERE id = ?1 AND current_path IS ?2 AND missing_since IS ?4",
+            params![kept.id, path, since, kept.missing_since],
+        )?;
     }
     Ok(())
 }
@@ -127,13 +192,7 @@ fn note_presence(
                 params![id, path],
             )?;
         }
-        (false, None) => {
-            conn.execute(
-                "UPDATE files SET missing_since = ?3
-                  WHERE id = ?1 AND current_path IS ?2 AND missing_since IS NULL",
-                params![id, path, now],
-            )?;
-        }
+        (false, None | Some(BEHIND_LINK)) => set_missing(conn, kept, path, now)?,
         (false, Some(since)) if now - since > MISSING_GRACE_SECONDS => {
             let unchanged: Option<i64> = conn
                 .query_row(
@@ -700,8 +759,8 @@ mod tests {
     }
 
     /// After a start, a row is parked when its key holds a file born before
-    /// the run that it does not record, or reaches its file through a folder
-    /// replaced by a link; its own file keeps it, a gone one counts it missing.
+    /// the run that it does not record; its own file keeps it, and a gone one or a
+    /// link in its folder's place counts it missing.
     #[test]
     fn kept_paths_checked_after_start() {
         let (_dir, history) = rows_of_own("bs-history-kept-after-start");
@@ -712,10 +771,43 @@ mod tests {
             [
                 (1, false, false),
                 (2, true, true),
-                (3, true, true),
+                (3, false, true),
                 (4, false, true)
             ]
         );
+    }
+
+    /// Guards: persisted data: the versions of a folder moved to another disk
+    /// behind a link never expire, that disk unplugged or not, and have the whole
+    /// grace period once the link is removed or another file parks them.
+    #[test]
+    fn versions_behind_link_kept() {
+        let (dir, history) = rows_of_own("bs-history-behind-link");
+        history.lock().started_at = i64::MAX;
+        let execute = |sql: &str| {
+            let store = history.lock();
+            store.conn.as_ref().unwrap().execute(sql, []).unwrap();
+        };
+        let missing_since = || -> i64 {
+            check_kept_paths(&history).unwrap();
+            let store = history.lock();
+            let sql = "SELECT missing_since FROM files WHERE id = 3";
+            let conn = store.conn.as_ref().unwrap();
+            conn.query_row(sql, [], |row| row.get(0)).unwrap()
+        };
+        let started = now_secs();
+        execute("UPDATE files SET missing_since = 1 WHERE id = 3");
+        assert_eq!(missing_since(), BEHIND_LINK);
+        std::fs::rename(dir.join("real"), dir.join("unplugged")).unwrap();
+        assert_eq!(missing_since(), BEHIND_LINK);
+        std::fs::remove_file(dir.join("alias")).unwrap();
+        assert!((started..=now_secs()).contains(&missing_since()));
+
+        execute(&format!(
+            "UPDATE files SET missing_since = {BEHIND_LINK} WHERE id = 3"
+        ));
+        park(history.lock().conn.as_ref().unwrap(), 3).unwrap();
+        assert!((started..=now_secs()).contains(&missing_since()));
     }
 
     /// Guards: persisted data: a document below a folder without permission is
@@ -745,7 +837,7 @@ mod tests {
             [
                 (1, false, false),
                 (2, false, false),
-                (3, false, false),
+                (3, false, true),
                 (4, false, true)
             ]
         );

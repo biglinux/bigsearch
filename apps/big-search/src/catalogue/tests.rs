@@ -212,7 +212,7 @@ fn entries_after_merges_pending_rows() {
     // Keyset cursor applies to pending entries too.
     let after = state.entries_after(Some("/a/kept.md"), 10).unwrap();
     assert_eq!(after, vec![(PathBuf::from("/c/added.md"), 2, 2)]);
-    assert_eq!(state.len(), 2);
+    assert_eq!(state.len().unwrap(), 2);
     assert!(!state.is_empty());
 }
 
@@ -302,7 +302,7 @@ fn len_tracks_pending_overlaps_and_removals() {
     state.set(Path::new("/p/a.md"), 1, 1);
     state.set(Path::new("/p/b.md"), 1, 1);
     state.persist().unwrap();
-    assert_eq!(state.len(), 2);
+    assert_eq!(state.len().unwrap(), 2);
     assert_eq!(state.pending_len(), 0);
 
     state.set(Path::new("/p/a.md"), 2, 2); // update of a persisted row: no double count
@@ -311,7 +311,11 @@ fn len_tracks_pending_overlaps_and_removals() {
     state.remove(Path::new("/p/b.md")); // persisted removal: -1
     state.remove(Path::new("/p/x.md")); // never persisted: no-op
     assert_eq!(state.pending_len(), 5);
-    assert_eq!(state.len(), 3, "a updated, c+d added, b removed, x ignored");
+    assert_eq!(
+        state.len().unwrap(),
+        3,
+        "a updated, c+d added, b removed, x ignored"
+    );
     assert!(!state.is_empty());
     assert_eq!(
         state.entries_after(None, 10).unwrap(),
@@ -324,7 +328,11 @@ fn len_tracks_pending_overlaps_and_removals() {
 
     state.clear();
     state.set(Path::new("/p/e.md"), 1, 1);
-    assert_eq!(state.len(), 1, "clear hides persisted rows, keeps pending");
+    assert_eq!(
+        state.len().unwrap(),
+        1,
+        "clear hides persisted rows, keeps pending"
+    );
     assert!(
         state.unseen_paths_after(None, 5).unwrap().is_empty(),
         "a cleared state has no deletions to stream"

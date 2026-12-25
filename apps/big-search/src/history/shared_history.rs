@@ -5,6 +5,7 @@
 //! A step that writes what the filesystem said reads the document's row first
 //! and starts over when another thread changed that row meanwhile.
 
+use std::collections::HashMap;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -14,6 +15,8 @@ use anyhow::{Context, Result};
 
 use super::disk::{FileIdentity, clone_file, identity};
 use super::eligibility::eligible_metadata;
+use super::store::BEHIND_LINK;
+use super::worker::is_below_link;
 use super::{History, Reason, Version, not_kept_error, state_of};
 
 /// The one versions store, as everything that touches it holds it.
@@ -41,7 +44,8 @@ impl SharedHistory {
     ///
     /// The state the document is in right now is left out: the newest version
     /// is normally a clone of it, and "go back" to it would do nothing. The
-    /// document is the first of `spellings` that has a stored row.
+    /// document is the first of `spellings` that has versions; one counted
+    /// missing answers only when the others have none, one behind a link last.
     ///
     /// # Errors
     ///
@@ -129,16 +133,22 @@ impl SharedHistory {
     }
 
     /// Refuse a restore through `spelled`, a path that leads to `resolved`
-    /// now, when versions are kept under `spelled` and a file is at
-    /// `resolved`: they were kept for what was at `spelled`, and the restore
-    /// that follows could write a version of one document over another.
+    /// now, when [`Self::versions`] answers with those kept under `spelled` and
+    /// a file is at `resolved`: they were kept for what was at `spelled`, and
+    /// the restore that follows could write a version of one document over
+    /// another.
     ///
     /// # Errors
     ///
     /// Returns an error naming both paths when refused, and when the versions
     /// database or `resolved` cannot be read.
     pub fn check_restore_through(&self, spelled: &Path, resolved: &Path) -> Result<()> {
-        if self.lock().row_at(spelled)?.is_none() {
+        let answers_for_spelled = match &self.lock().conn {
+            Some(conn) => super::store::first_stored(conn, &[spelled, resolved])?
+                .is_some_and(|(_, path)| path == spelled),
+            None => false,
+        };
+        if !answers_for_spelled {
             return Ok(());
         }
         match std::fs::symlink_metadata(resolved) {
@@ -185,15 +195,31 @@ impl SharedHistory {
     ///
     /// Returns an error when the versions database cannot be written.
     pub fn note_rename(&self, from: &Path, to: &Path) -> Result<()> {
-        let vacant = self.lock().vacant_rows_moved(from, to)?;
-        let arrived: Vec<i64> = vacant
-            .into_iter()
-            .filter(|(kept, moved)| {
-                std::fs::symlink_metadata(moved).is_ok_and(|metadata| kept.records(&metadata))
-            })
-            .map(|(kept, _)| kept.id)
-            .collect();
-        self.lock().note_rename(from, to, &arrived)
+        let (moved, at_destination) = self.lock().rows_met_by_rename(from, to)?;
+        let arrival = std::fs::symlink_metadata(to);
+        // What arrived at `to` may have been renamed again, which is heard next.
+        let left_again = arrival.is_err();
+        let link_arrived = arrival.is_ok_and(|metadata| metadata.is_symlink());
+        let mut linked_folders = HashMap::new();
+        let mut settled = Vec::new();
+        // A link inside a folder that arrived is not in the place of theirs.
+        for kept in at_destination {
+            if link_arrived || (left_again && kept.missing_since == Some(BEHIND_LINK)) {
+                settled.push((kept, Some(BEHIND_LINK)));
+            }
+        }
+        for (kept, path) in moved {
+            let metadata = std::fs::symlink_metadata(&path);
+            if metadata.as_ref().is_ok_and(std::fs::Metadata::is_symlink)
+                || is_below_link(&path, &mut linked_folders)
+                || (left_again && kept.missing_since == Some(BEHIND_LINK))
+            {
+                settled.push((kept, Some(BEHIND_LINK)));
+            } else if metadata.is_ok_and(|metadata| kept.records(&metadata)) {
+                settled.push((kept, None));
+            }
+        }
+        self.lock().note_rename(from, to, settled)
     }
 
     /// Settle the row at `path` once the watcher heard a change there, before

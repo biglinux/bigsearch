@@ -594,7 +594,12 @@ impl State {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    pub fn len(&self) -> usize {
+    /// How many paths are catalogued, changes not yet persisted included.
+    ///
+    /// # Errors
+    ///
+    /// The database cannot be read.
+    pub fn len(&self) -> Result<usize> {
         let mut count = if self.clear_before_persist {
             0usize
         } else {
@@ -603,8 +608,7 @@ impl State {
                     "SELECT COUNT(*) FROM file_state WHERE namespace = ?1",
                     params![self.namespace],
                     |row| row.get::<_, i64>(0),
-                )
-                .unwrap_or(0)
+                )?
                 .max(0) as usize
         };
         for (path, change) in &self.pending {
@@ -621,11 +625,12 @@ impl State {
                 }
             }
         }
-        count
+        Ok(count)
     }
 
+    /// Whether nothing is catalogued, or the database cannot be read.
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.len().unwrap_or(0) == 0
     }
 
     /// The value stored under `key` in the database's `meta` table.
