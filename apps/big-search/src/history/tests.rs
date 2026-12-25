@@ -384,6 +384,35 @@ fn restore_through_kept_spelling() {
     assert_eq!(row_ids(history.lock().conn.as_ref().unwrap()), [1]);
 }
 
+/// Guards: concurrency: a restore between the look at the disk and the rename
+/// puts a file in the row, which what the disk said before is not about.
+#[test]
+fn row_restored_during_rename_stays() {
+    let (dir, mut store, real, _alias) = alias_fixture("bs-history-restored-during-rename");
+    insert_kept(store.conn.as_ref().unwrap(), &real, 1, &real);
+    let from = dir.join("renamed.txt");
+    let missing_since = |store: &History| -> Option<i64> {
+        let conn = store.conn.as_ref().unwrap();
+        conn.query_row("SELECT missing_since FROM files", [], |row| row.get(0))
+            .unwrap()
+    };
+    let observed = |store: &History| {
+        let (_, there) = store.rows_met_by_rename(&from, &real).unwrap();
+        let behind_link = there.into_iter().map(|kept| (kept, Some(BEHIND_LINK)));
+        behind_link.collect::<Vec<_>>()
+    };
+
+    let before = observed(&store);
+    let conn = store.conn.as_ref().unwrap();
+    conn.execute("UPDATE files SET ino = ino + 1", []).unwrap();
+    store.note_rename(&from, &real, before).unwrap();
+    assert_eq!(missing_since(&store), None);
+
+    let now = observed(&store);
+    store.note_rename(&from, &real, now).unwrap();
+    assert_eq!(missing_since(&store), Some(BEHIND_LINK));
+}
+
 /// Guards: persisted data: once the document a folder was moved to has versions
 /// of its own, a path through the link left behind lists and restores those;
 /// until then, the ones kept before the move.

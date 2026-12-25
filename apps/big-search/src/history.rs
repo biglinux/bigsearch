@@ -442,13 +442,26 @@ impl History {
 
     /// [`SharedHistory::note_rename`], given the `missing_since` that the disk
     /// says of the [`Self::rows_met_by_rename`]: none for one whose own file
-    /// arrived, [`BEHIND_LINK`] for one whose path leads through a link.
+    /// arrived, [`BEHIND_LINK`] for one whose path leads through a link. A row
+    /// saved since it was read is for another file than the disk was asked of.
     fn note_rename(
         &mut self,
         from: &Path,
         to: &Path,
-        settled: &HashMap<i64, Option<i64>>,
+        observed: Vec<(Kept, Option<i64>)>,
     ) -> Result<()> {
+        let (moved, at_destination) = self.rows_met_by_rename(from, to)?;
+        let rows: HashMap<i64, Kept> = moved
+            .into_iter()
+            .map(|(kept, _)| kept)
+            .chain(at_destination)
+            .map(|kept| (kept.id, kept))
+            .collect();
+        let settled: HashMap<i64, Option<i64>> = observed
+            .into_iter()
+            .filter(|(kept, _)| rows.get(&kept.id) == Some(kept))
+            .map(|(kept, missing_since)| (kept.id, missing_since))
+            .collect();
         let Some(conn) = &self.conn else {
             return Ok(());
         };
@@ -503,7 +516,7 @@ impl History {
             moves
                 .iter()
                 .map(|(_, kept, moved)| (kept.as_path(), moved.as_path())),
-            settled,
+            &settled,
             &self.gone,
         )?;
         transaction.commit()?;

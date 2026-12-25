@@ -201,11 +201,11 @@ impl SharedHistory {
         let left_again = arrival.is_err();
         let link_arrived = arrival.is_ok_and(|metadata| metadata.is_symlink());
         let mut linked_folders = HashMap::new();
-        let mut settled = HashMap::new();
+        let mut settled = Vec::new();
         // A link inside a folder that arrived is not in the place of theirs.
         for kept in at_destination {
             if link_arrived || (left_again && kept.missing_since == Some(BEHIND_LINK)) {
-                settled.insert(kept.id, Some(BEHIND_LINK));
+                settled.push((kept, Some(BEHIND_LINK)));
             }
         }
         for (kept, path) in moved {
@@ -214,12 +214,12 @@ impl SharedHistory {
                 || is_below_link(&path, &mut linked_folders)
                 || (left_again && kept.missing_since == Some(BEHIND_LINK))
             {
-                settled.insert(kept.id, Some(BEHIND_LINK));
+                settled.push((kept, Some(BEHIND_LINK)));
             } else if metadata.is_ok_and(|metadata| kept.records(&metadata)) {
-                settled.insert(kept.id, None);
+                settled.push((kept, None));
             }
         }
-        self.lock().note_rename(from, to, &settled)
+        self.lock().note_rename(from, to, settled)
     }
 
     /// Settle the row at `path` once the watcher heard a change there, before
