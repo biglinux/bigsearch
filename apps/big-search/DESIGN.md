@@ -654,7 +654,9 @@ After a failure (a full disk, rules that cannot be read) the next start walks
 every source, so the daemon does not exit at once: it answers searches from the
 last commit for 5 more minutes and `status` says `failed`. Saves still reach the
 versions worker, unless the start itself failed, before the folders were
-watched. A stop, a mounted source or `systemctl --user restart`
+watched: then they fare as edits made while the service was stopped (section 11).
+A state database that cannot be opened fails the start and leaves the name index
+as it is; only a damaged one has it built anew. A stop, a mounted source or `systemctl --user restart`
 ends the wait.
 
 The settings are conservative for old machines: `cache_size=-2048` (2 MiB),
@@ -792,8 +794,11 @@ D-Bus. `deny.toml` admits crates.io only, and `Cargo.lock` is committed.
   Nothing hands rows to a file by its identity. A row is parked when its path
   holds a file it does not record that the service cannot have seen arrive: one born before the run (checked
   for every row at a start, before anything heard), or one arriving where
-  the row's document was found gone by the missing sweep; also a row that
-  reaches its file through a folder replaced by a link. A parked row has no
+  the row's document was found gone by the missing sweep. A row whose key
+  leads through a link put there since (a folder moved to another disk) is
+  neither parked nor counted missing, whether or not that disk is plugged in:
+  its versions stay until they are forgotten, all but the newest still inside
+  the space budget, and removing the link starts the grace period. A parked row has no
   path, is never listed or given one again, is erased by `forget_versions`
   through the path it was parked from, and expires as a missing document's
   does. So a document moved, or edited, while the service was stopped starts

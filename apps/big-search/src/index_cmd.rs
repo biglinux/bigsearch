@@ -184,7 +184,7 @@ fn ensure_content_state_matches_index(content_index: &tantivy::Index) -> Result<
         &crate::config::state_db_path(),
         crate::catalogue::CONTENT_NAMESPACE,
     )
-    .len();
+    .len()?;
     if cached_content_paths == 0 {
         return Ok(());
     }
@@ -584,12 +584,8 @@ fn startup_sync(
     // is compiled after run_fingerprint writes the rules it reads.
     let scope = scan::Scope::compile();
     let detachable = available.iter().any(|s| settings::is_detachable(s, &scope));
-    let empty = index
-        .reader()
-        .ok()
-        .map(|reader| index::document_count(&reader))
-        .is_none_or(|count| count == 0);
-    let mut state = startup_name_state(empty, content_index);
+    let empty = index::document_count(&index.reader()?) == 0;
+    let mut state = startup_name_state(empty, content_index)?;
     let mut watch_list =
         catalogue::State::load(&config::state_db_path(), catalogue::WATCH_NAMESPACE);
     // The walk reads the metadata of every entry of the sources. An index
@@ -731,7 +727,7 @@ fn saved_watch_dirs(watch_list: &catalogue::State) -> Option<Vec<(PathBuf, u64)>
 }
 
 /// The name state the startup walk reconciles against.
-fn startup_name_state(empty: bool, content_index: &tantivy::Index) -> catalogue::State {
+fn startup_name_state(empty: bool, content_index: &tantivy::Index) -> Result<catalogue::State> {
     // An empty name index is rebuilt from the walk below. The content
     // index is another matter: its rows are kept unless it is empty too,
     // the same rule as for a full one: a new name schema (which
@@ -744,14 +740,28 @@ fn startup_name_state(empty: bool, content_index: &tantivy::Index) -> catalogue:
     if let Err(e) = content::mark_older_readings_stale() {
         log::warn!("mark documents to read again: {e:#}");
     }
-    let mut state = catalogue::State::load(
-        &crate::config::state_db_path(),
-        crate::catalogue::NAME_NAMESPACE,
-    );
+    let mut state = open_name_state()?;
     if empty {
         state.clear();
     }
-    state
+    Ok(state)
+}
+
+/// The name catalogue, or an empty one that saves nothing when the file is no
+/// database or its schema is damaged. Any other failure to open it, as on a full disk, is an error: an
+/// empty catalogue would have the name index erased.
+fn open_name_state() -> Result<catalogue::State> {
+    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
+    let (db_path, namespace) = (config::state_db_path(), catalogue::NAME_NAMESPACE);
+    catalogue::State::open(&db_path, namespace).or_else(|error| {
+        let code = error
+            .downcast_ref()
+            .and_then(rusqlite::Error::sqlite_error_code);
+        match code {
+            Some(DatabaseCorrupt | NotADatabase) => Ok(catalogue::State::load(&db_path, namespace)),
+            _ => Err(error),
+        }
+    })
 }
 
 fn prune_content_at_start(content_index: &tantivy::Index) {
@@ -894,11 +904,14 @@ fn sync_with_retry(
 }
 
 fn recover_inflated_index(index: &mut tantivy::Index) -> Result<()> {
-    let mut cached_state = catalogue::State::load(
-        &crate::config::state_db_path(),
-        crate::catalogue::NAME_NAMESPACE,
-    );
-    let cached_paths = cached_state.len() as u64;
+    let opened = open_name_state().and_then(|state| Ok((state.len()?, state)));
+    let (cached_paths, mut cached_state) = match opened {
+        Ok((paths, state)) => (paths as u64, state),
+        Err(error) => {
+            log::warn!("name index left as it is, its catalogue cannot be read: {error:#}");
+            return Ok(());
+        }
+    };
     let indexed_documents = index::document_count(&index.reader()?);
     if !index::is_divergent_document_count(indexed_documents, cached_paths) {
         return Ok(());
