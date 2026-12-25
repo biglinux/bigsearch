@@ -158,9 +158,6 @@ impl WatchBatch {
         }
         let (left, to) = match (kind, paths) {
             (EventKind::Modify(ModifyKind::Name(RenameMode::Both)), [from, to]) => {
-                // The pair repeats its first half, heard just before.
-                self.origin_departures
-                    .pop_if(|last| last.to.is_none() && last.from == *from);
                 (std::slice::from_ref(from), Some(to))
             }
             (

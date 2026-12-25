@@ -24,12 +24,21 @@ pub(crate) struct Departures(VecDeque<(Instant, Departure)>);
 
 impl Departures {
     /// Hold `departure` until it settles, if a record is under the path left,
-    /// or will be once an earlier rename settles.
+    /// or will be once an earlier rename settles. A rename takes the place of its
+    /// first half, heard before it as a file that left for nowhere.
     pub(crate) fn note(&mut self, writer: &OriginWriter, departure: Departure) -> Result<()> {
         let Some(conn) = &writer.conn else {
             return Ok(());
         };
         let from = &departure.from;
+        if departure.to.is_some()
+            && let Some(half) = self
+                .0
+                .iter()
+                .rposition(|(_, held)| held.to.is_none() && held.from == *from)
+        {
+            self.0.remove(half);
+        }
         let awaited = self
             .0
             .iter()

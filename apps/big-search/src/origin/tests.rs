@@ -331,3 +331,49 @@ fn store_recording_devices_migrated() {
     assert_eq!(rows, 1);
     let _ = std::fs::remove_dir_all(&folder);
 }
+
+/// Guards: persisted data: a rename whose two halves were heard apart, with
+/// another file's deletion between them, takes the record along.
+#[test]
+fn rename_heard_in_halves_keeps_record() {
+    let db = temporary_origin_path("halves");
+    let folder = db.parent().unwrap().to_path_buf();
+    let (from, other, to) = (
+        folder.join("a.pdf"),
+        folder.join("c.pdf"),
+        folder.join("b.pdf"),
+    );
+    let writer = OriginWriter::open(db.clone()).unwrap();
+    for path in [&from, &other] {
+        open_writer(&db)
+            .unwrap()
+            .execute(
+                "INSERT INTO file_origin(path, kind, confidence, label, first_seen_at, updated_at)
+                 VALUES (?1, 'downloaded', 1, 'x', 0, 0)",
+                params![path.to_str()],
+            )
+            .unwrap();
+    }
+    let mut departures = Departures::default();
+    for (left, arrived) in [(&from, None), (&other, None), (&from, Some(&to))] {
+        let departure = Departure {
+            from: left.clone(),
+            to: arrived.cloned(),
+        };
+        departures.note(&writer, departure).unwrap();
+    }
+    while let Some(wait) = departures.wait() {
+        std::thread::sleep(wait);
+        departures.settle(&writer).unwrap();
+    }
+    let recorded: Vec<String> = Connection::open(&db)
+        .unwrap()
+        .prepare("SELECT path FROM file_origin")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(recorded, [to.to_str().unwrap()]);
+    let _ = std::fs::remove_dir_all(folder);
+}
