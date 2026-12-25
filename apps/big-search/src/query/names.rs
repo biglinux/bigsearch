@@ -12,6 +12,12 @@ use tantivy::{IndexReader, TantivyDocument, Term};
 /// and the letters turn away.
 const MIN_READ: usize = 64;
 
+/// Most candidates one search ranks.
+const MAX_CANDIDATES: usize = 50_000;
+
+/// How much larger the pool gets when the letters turned away too many of it.
+const POOL_GROWTH: usize = 16;
+
 /// Substring filename search. Returns up to `limit` paths whose file name contains
 /// `q` (case-insensitive). A word of one or two letters matches only a whole word
 /// of the name.
@@ -49,30 +55,40 @@ pub(super) fn ranked_names(
 
     // Over-fetch for the post-filter, but cap the candidate pool so a huge
     // `limit` (e.g. -a) doesn't allocate an enormous TopDocs heap.
-    let candidate_limit = limit.saturating_mul(4).clamp(40, 50_000);
-    let candidates = newest_first_on_ties(&searcher, &query, candidate_limit)?;
-
+    let mut candidate_limit = limit.saturating_mul(4).clamp(40, MAX_CANDIDATES);
     let mut ranked: Vec<(NameMatch, Hit)> = Vec::with_capacity(limit.min(1024));
     let mut seen_paths = HashSet::with_capacity(limit.min(1024));
-    // As many at a time as are still missing: the first ones nearly always
-    // fill the page, and a few turned away cost a few more.
-    let mut unread = candidates.as_slice();
-    while ranked.len() < limit && !unread.is_empty() {
-        let missing = (limit - ranked.len()).max(MIN_READ);
-        let (batch, rest) = unread.split_at(missing.min(unread.len()));
-        unread = rest;
-        let addresses: Vec<_> = batch.iter().map(|(_, addr)| *addr).collect();
-        for (((score, _), _), doc) in batch.iter().zip(stored_documents(&searcher, &addresses)) {
-            let Some((quality, hit)) = name_hit(&doc?, &f, &words, *score) else {
-                continue;
-            };
-            if seen_paths.insert(hit.path.clone()) {
-                ranked.push((quality, hit));
-            }
-            if ranked.len() >= limit {
-                break;
+    let mut read = 0;
+    loop {
+        // The order is total, so a larger pool starts with the smaller one.
+        let candidates = newest_first_on_ties(&searcher, &query, candidate_limit)?;
+        // As many at a time as are still missing: the first ones nearly always
+        // fill the page, and a few turned away cost a few more.
+        while ranked.len() < limit && read < candidates.len() {
+            let missing = (limit - ranked.len()).max(MIN_READ);
+            let batch = &candidates[read..candidates.len().min(read + missing)];
+            read += batch.len();
+            let addresses: Vec<_> = batch.iter().map(|(_, addr)| *addr).collect();
+            for (((score, _), _), doc) in batch.iter().zip(stored_documents(&searcher, &addresses))
+            {
+                let Some((quality, hit)) = name_hit(&doc?, &f, &words, *score) else {
+                    continue;
+                };
+                if seen_paths.insert(hit.path.clone()) {
+                    ranked.push((quality, hit));
+                }
+                if ranked.len() >= limit {
+                    break;
+                }
             }
         }
+        let every_match_read = candidates.len() < candidate_limit;
+        if ranked.len() >= limit || every_match_read || candidate_limit == MAX_CANDIDATES {
+            break;
+        }
+        candidate_limit = candidate_limit
+            .saturating_mul(POOL_GROWTH)
+            .min(MAX_CANDIDATES);
     }
     // Best match first; within one kind of match, the index's order (a
     // shorter name first) stays.

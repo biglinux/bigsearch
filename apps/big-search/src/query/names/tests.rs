@@ -48,6 +48,25 @@ fn short_queries_prefer_whole_names() {
     );
 }
 
+/// `arquivo familiar` starts and ends a word with the letters of `ar`, so the
+/// index offers it, and its shorter names rank before the ones that match.
+#[test]
+fn rejected_names_do_not_hide_matches() {
+    let mut paths: Vec<String> = (0..300)
+        .map(|i| format!("/h/arquivo familiar {i}.txt"))
+        .collect();
+    paths.extend((0..30).map(|i| {
+        format!("/h/manual de instalacao do ar condicionado da sala {i} do segundo andar.pdf")
+    }));
+    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let index = index_with("rejected-names", &refs);
+    let found = |limit| names(search(&index, "ar", &Filter::default(), limit).unwrap());
+    assert_eq!(found(10).len(), 10);
+    let all = found(100);
+    assert_eq!(all.len(), 30);
+    assert!(all.iter().all(|name| name.contains(" ar ")));
+}
+
 /// A name is found the way a person types it, whatever script, accents,
 /// decomposition or letter forms it was written with.
 #[test]
