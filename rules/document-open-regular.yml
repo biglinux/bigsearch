@@ -10,9 +10,9 @@ files:
   - apps/big-search/src/meta.rs
   - apps/big-search/src/mime.rs
   - apps/big-search/src/prominent.rs
-  - apps/big-search/src/content_dedupe.rs
   - apps/big-search/src/history.rs
   - apps/big-search/src/history/**
+  - apps/big-search/src/scan/scope.rs
 ignores:
   - '**/tests.rs'
 rule:
@@ -20,6 +20,7 @@ rule:
     - any:
         - pattern: File::open($PATH)
         - pattern: std::fs::File::open($PATH)
+        - pattern: std::fs::read_to_string($PATH)
         - pattern: FileFormat::from_file($PATH)
         - pattern: file_format::FileFormat::from_file($PATH)
         - pattern: imagesize::size($PATH)
@@ -28,6 +29,9 @@ rule:
             - has:
                 stopBy: end
                 pattern: $BUILDER.read(true)
+    # What the kernel says of itself and of a process.
+    - not:
+        regex: ^std::fs::read_to_string\((format!\()?"/proc/
     # The owner's own opens.
     - not:
         inside:
@@ -36,3 +40,13 @@ rule:
           has:
             field: name
             regex: ^open_regular_with$
+    # mime.rs reads the installed MIME database, not a document.
+    - not:
+        all:
+          - pattern: std::fs::read_to_string(dir.join($NAME))
+          - inside:
+              stopBy: end
+              kind: impl_item
+              has:
+                field: type
+                regex: ^Database$

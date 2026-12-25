@@ -34,6 +34,8 @@ pub struct State {
     /// rows are dropped as one key range when it runs, never read into memory.
     removed_trees: Vec<String>,
     clear_before_persist: bool,
+    /// The folders whose rows that clear leaves.
+    kept_on_clear: Vec<String>,
     dirty: bool,
     changes: Changes,
 }
@@ -73,6 +75,7 @@ impl State {
             pending: HashMap::new(),
             removed_trees: Vec::new(),
             clear_before_persist: false,
+            kept_on_clear: Vec::new(),
             dirty: false,
             changes: Changes::default(),
         })
@@ -215,10 +218,23 @@ impl State {
     /// Forget every entry. A `Rebuild` clears the index, so the cache must agree
     /// or unchanged-checks would skip re-indexing the wiped documents.
     pub fn clear(&mut self) {
+        self.clear_except(&[]);
+    }
+
+    /// [`Self::clear`], leaving the rows of the folders `kept` and below: an
+    /// unplugged source keeps its entries. They read as absent, like the rest,
+    /// until [`Self::persist`].
+    pub(crate) fn clear_except(&mut self, kept: &[PathBuf]) {
+        self.kept_on_clear = kept.iter().map(|folder| key(folder)).collect();
         self.pending.clear();
         self.removed_trees.clear();
         self.clear_before_persist = true;
         self.dirty = true;
+    }
+
+    /// Whether [`Self::persist`] has something to write.
+    pub(crate) const fn has_unsaved(&self) -> bool {
+        self.dirty
     }
 
     /// Number of not-yet-flushed row changes. The scanner uses this to keep the
@@ -662,9 +678,16 @@ impl State {
         // (see [`Self::scan_pass`]); on its own it is a transaction like any.
         let tx = self.conn.savepoint().context("begin state transaction")?;
         if self.clear_before_persist {
+            // `json_each` has a `path` column of its own.
             tx.execute(
-                "DELETE FROM file_state WHERE namespace = ?1",
-                params![self.namespace],
+                "DELETE FROM file_state WHERE namespace = ?1 AND NOT EXISTS (
+                     SELECT 1 FROM json_each(?2) AS kept
+                      WHERE file_state.path = kept.value
+                         OR (file_state.path >= kept.value || '/' AND file_state.path < kept.value || '0'))",
+                params![
+                    self.namespace,
+                    serde_json::to_string(&self.kept_on_clear).context("name the kept folders")?
+                ],
             )
             .context("clear state table")?;
         }
@@ -683,6 +706,7 @@ impl State {
         self.pending.clear();
         self.removed_trees.clear();
         self.clear_before_persist = false;
+        self.kept_on_clear.clear();
         self.dirty = false;
         Ok(())
     }
@@ -705,6 +729,7 @@ impl State {
             pending: HashMap::new(),
             removed_trees: Vec::new(),
             clear_before_persist: false,
+            kept_on_clear: Vec::new(),
             dirty: false,
             changes: Changes::default(),
         }
@@ -1000,6 +1025,24 @@ pub fn meta_pair(m: &std::fs::Metadata) -> (i64, u64) {
 /// `(mtime_secs, size)` for `path`, or `None` if it cannot be stat'd.
 pub fn meta(path: &Path) -> Option<(i64, u64)> {
     Some(meta_pair(&std::fs::symlink_metadata(path).ok()?))
+}
+
+/// Remove deleted rows from the files of the database, not only from its
+/// tables: `VACUUM` writes the new pages to the write-ahead log, which keeps the
+/// old ones until it is emptied.
+///
+/// # Errors
+///
+/// Returns an error when the database cannot be rewritten, or another connection
+/// still reads the rows.
+pub(crate) fn erase_deleted_rows(conn: &Connection) -> Result<()> {
+    conn.execute_batch("VACUUM")?;
+    let busy: bool = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+    anyhow::ensure!(
+        !busy,
+        "deleted rows stay on disk while another connection reads them; try again"
+    );
+    Ok(())
 }
 
 #[cfg(test)]

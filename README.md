@@ -6,7 +6,7 @@ Pre-release: the socket protocol, the configuration file and the on-disk format 
 
 ## Features
 
-- **Names:** case-insensitive substring search over the full path, filtered by
+- **Names:** case-insensitive substring search over file and folder names, filtered by
   folder and extension from the CLI and, through the socket, by media type and
   by whether an entry is a folder.
 - **Content:** plain text, Markdown, source code, HTML, PDF (through
@@ -14,6 +14,10 @@ Pre-release: the socket protocol, the configuration file and the on-disk format 
   RTF and Word 97-2003 (through `antiword`). Chinese, Japanese, Korean and
   South-East Asian scripts are indexed as overlapping bigrams, so they are
   searchable without a dictionary.
+- **Media and tags:** the tags of music, the dimensions of pictures and the tags
+  given to a file on the desktop, found by a content search once
+  `big-search config set metadata true`, or any preset but `names-only`, turns
+  them on.
 - **Live index:** inotify on every visible folder, so a saved file is
   searchable within seconds. A restart finds files created, renamed or deleted
   while the service was down without reading every file; `big-search rescan`
@@ -23,7 +27,8 @@ Pre-release: the socket protocol, the configuration file and the on-disk format 
 - **Origin:** where a file came from (a browser download, a copy, a move),
   when that is known.
 - **Light on the machine:** extraction runs at idle priority and paces itself
-  by CPU load, I/O and memory pressure and whether the laptop is on battery.
+  by how busy the processor's shared cores, the disk and the memory are, and by
+  whether the laptop is on battery.
   An idle daemon sleeps until a file changes.
 
 BigSearch runs as a user service. It needs no root, watches the folders you can
@@ -107,7 +112,7 @@ then on; `big-search rebuild` reads the indexed ones again under it.
 Extra exclusions go in `~/.config/big-search/ignore`, in gitignore syntax. A
 `!` line brings back something the built-in rules skip (`node_modules/`,
 `target/`, the `src/` and `pkg/` folders of a makepkg build, minified files
-and the like).
+and the like). An edit applies within seconds, after a walk of the folders.
 
 The indexes and state live in `~/.local/share/big-search/`; the socket is
 `$XDG_RUNTIME_DIR/biglinux/indexd.sock`, mode `0600`.

@@ -13,6 +13,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 
+use super::disk::FileIdentity;
+
 /// Whether this is a live session, where nothing survives the reboot: the root
 /// is an overlay.
 pub(super) fn is_live_session() -> bool {
@@ -182,31 +184,32 @@ pub(super) fn parked_from(conn: &Connection, keys: &[&Path]) -> Result<Vec<i64>>
     Ok(parked)
 }
 
-/// Move each `from`'s catalogue row to its `to`, in one transaction.
+/// Move each `from`'s catalogue row to its `to`, in the caller's transaction.
 ///
 /// When `to` has a row of its own (`mv a.md b.md` over a document with
 /// history), its versions join `from`'s: they hold what the rename overwrote.
 /// Left alone, the unique path would refuse the move, and `from`'s row would
-/// expire with every version in it. A row whose document was found gone is
-/// parked instead: at `to` it held nothing the rename overwrote, and at
-/// `from` it moves only with its own file, not another one that arrived there.
+/// expire with every version in it. A row whose document was found gone, or
+/// heard leaving (`gone`), is parked instead: at `to` it held nothing the
+/// rename overwrote. One found gone at `from` moves only with its own file,
+/// when `arrived` names the row, not with another one that arrived there.
 ///
 /// # Errors
 ///
-/// Returns an error, moving nothing, when a `to` with a row to receive is not
-/// UTF-8: its key would name no file. Also when the database cannot be written.
+/// Returns an error when a `to` with a row to receive is not UTF-8 (its key
+/// would name no file) or the database cannot be written; the caller's
+/// transaction, dropped, moves nothing.
 pub(super) fn follow_renames<'a>(
-    conn: &Connection,
+    conn: &rusqlite::Transaction<'_>,
     moves: impl IntoIterator<Item = (&'a Path, &'a Path)>,
+    arrived: &[i64],
+    gone: &HashMap<i64, PathBuf>,
 ) -> Result<()> {
-    let transaction = conn.unchecked_transaction()?;
     for (from, to) in moves {
         let Some(moved) = kept_at(conn, from)? else {
             continue;
         };
-        if moved.missing_since.is_some()
-            && !std::fs::symlink_metadata(to).is_ok_and(|metadata| moved.records(&metadata))
-        {
+        if moved.missing_since.is_some() && !arrived.contains(&moved.id) {
             park(conn, moved.id)?;
             continue;
         }
@@ -218,7 +221,9 @@ pub(super) fn follow_renames<'a>(
             );
         };
         match kept_at(conn, to)? {
-            Some(overwritten) if overwritten.missing_since.is_some() => {
+            Some(overwritten)
+                if overwritten.missing_since.is_some() || gone.contains_key(&overwritten.id) =>
+            {
                 park(conn, overwritten.id)?;
             }
             Some(overwritten) => join_rows(conn, from_id, &[overwritten.id])?,
@@ -229,7 +234,6 @@ pub(super) fn follow_renames<'a>(
             params![from_id, key],
         )?;
     }
-    transaction.commit()?;
     Ok(())
 }
 
@@ -245,18 +249,33 @@ pub(super) fn join_rows(conn: &Connection, into: i64, rows: &[i64]) -> Result<()
     Ok(())
 }
 
-/// The rows below the folder `folder`, with their keys.
-pub(super) fn rows_under(conn: &Connection, folder: &Path) -> Result<Vec<(i64, PathBuf)>> {
-    let Some(key) = folder.to_str() else {
+/// Where `path`, at `from` or below it, is once `from` is renamed to `to`.
+pub(super) fn path_after_rename(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+    let below = path.strip_prefix(from).ok()?;
+    // Joining an empty path would ask for a folder: `to/`.
+    Some(if below.as_os_str().is_empty() {
+        to.to_path_buf()
+    } else {
+        to.join(below)
+    })
+}
+
+/// The rows at `path` or below it, with their keys.
+pub(super) fn kept_under(conn: &Connection, path: &Path) -> Result<Vec<(PathBuf, Kept)>> {
+    let Some(key) = path.to_str() else {
         return Ok(Vec::new());
     };
     // `0` follows `/` in byte order, so the range is every key starting
-    // `folder/`, read from the unique index on the key.
+    // `path/`, read from the unique index on the key.
     conn.prepare(
-        "SELECT id, current_path FROM files WHERE current_path > ?1 AND current_path < ?2",
+        "SELECT id, current_path, ino, born, missing_since FROM files
+          WHERE current_path = ?1 OR (current_path > ?2 AND current_path < ?3)",
     )?
-    .query_map(params![format!("{key}/"), format!("{key}0")], |row| {
-        Ok((row.get(0)?, PathBuf::from(row.get::<_, String>(1)?)))
+    .query_map(params![key, format!("{key}/"), format!("{key}0")], |row| {
+        Ok((
+            PathBuf::from(row.get::<_, String>("current_path")?),
+            Kept::read(row)?,
+        ))
     })?
     .collect::<rusqlite::Result<_>>()
     .map_err(Into::into)
@@ -264,10 +283,7 @@ pub(super) fn rows_under(conn: &Connection, folder: &Path) -> Result<Vec<(i64, P
 
 /// The rows recorded for the file with this `(fs, ino, born)`, parked ones
 /// included. A row or a file without a birth time matches on `(fs, ino)` alone.
-pub(super) fn rows_of_file(
-    conn: &Connection,
-    (fs, ino, born): (i64, i64, Option<i64>),
-) -> Result<Vec<i64>> {
+pub(super) fn rows_of_file(conn: &Connection, (fs, ino, born): FileIdentity) -> Result<Vec<i64>> {
     conn.prepare(
         "SELECT id FROM files
           WHERE fs = ?1 AND ino = ?2 AND (born IS NULL OR ?3 IS NULL OR born = ?3)",
@@ -364,17 +380,21 @@ pub(super) fn first_stored<'a>(
 ///
 /// Named after nothing in the document, because the document will be renamed and
 /// the object must not have to follow.
-pub(super) fn object_name() -> String {
+///
+/// # Errors
+///
+/// Returns an error when the kernel gives no random bytes: a guessable name
+/// would be taken twice.
+pub(super) fn object_name() -> Result<String> {
     let mut bytes = [0u8; 16];
     // SAFETY: `getrandom` writes at most `len` bytes into the buffer given.
     let filled =
         unsafe { libc::getrandom(bytes.as_mut_ptr().cast::<libc::c_void>(), bytes.len(), 0) };
     if filled != bytes.len() as isize {
-        let now = now_secs().to_le_bytes();
-        bytes[..8].copy_from_slice(&now);
+        return Err(std::io::Error::last_os_error()).context("name a version");
     }
     let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-    format!("{}/{}", &hex[..2], &hex[2..])
+    Ok(format!("{}/{}", &hex[..2], &hex[2..]))
 }
 
 pub(super) fn now_secs() -> i64 {

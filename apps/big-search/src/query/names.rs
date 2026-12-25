@@ -1,5 +1,5 @@
 //! Name search: ngram recall via Tantivy, then exact substring post-filter.
-use super::{EntryKind, Filter, Hit, count_capped, file_name};
+use super::{EntryKind, Filter, Hit, count_capped, file_name, stored_documents};
 use crate::index::fields;
 use anyhow::Result;
 use std::collections::HashSet;
@@ -7,6 +7,10 @@ use tantivy::collector::TopDocs;
 use tantivy::query::{BooleanQuery, ConstScoreQuery, Occur, Query, TermQuery};
 use tantivy::schema::{IndexRecordOption, Value};
 use tantivy::{IndexReader, TantivyDocument, Term};
+
+/// Fewest candidates read at a time, against a run of names the grams found
+/// and the letters turn away.
+const MIN_READ: usize = 64;
 
 /// Substring filename search. Returns up to `limit` paths whose file name contains
 /// `q` (case-insensitive). A word of one or two letters matches only a whole word
@@ -16,6 +20,19 @@ use tantivy::{IndexReader, TantivyDocument, Term};
 ///
 /// Returns an error when the index cannot be read.
 pub fn search(reader: &IndexReader, q: &str, filter: &Filter, limit: usize) -> Result<Vec<Hit>> {
+    Ok(ranked_names(reader, q, filter, limit)?
+        .into_iter()
+        .map(|(_, hit)| hit)
+        .collect())
+}
+
+/// The hits of [`search`], each with how its name answers the query.
+pub(super) fn ranked_names(
+    reader: &IndexReader,
+    q: &str,
+    filter: &Filter,
+    limit: usize,
+) -> Result<Vec<(NameMatch, Hit)>> {
     // A snapshot of the long-lived reader: a reader per query would re-open and
     // mmap every segment.
     let searcher = reader.searcher();
@@ -37,44 +54,53 @@ pub fn search(reader: &IndexReader, q: &str, filter: &Filter, limit: usize) -> R
 
     let mut ranked: Vec<(NameMatch, Hit)> = Vec::with_capacity(limit.min(1024));
     let mut seen_paths = HashSet::with_capacity(limit.min(1024));
-    for ((score, _), addr) in candidates {
-        let doc: TantivyDocument = searcher.doc(addr)?;
-        let Some(path) = doc.get_first(f.path).and_then(|v| v.as_str()) else {
-            continue;
-        };
-        if seen_paths.contains(path) {
-            continue;
-        }
-        let name = file_name(path);
-        // The grams only say the letters are there; this says how.
-        let Some(quality) = name_match(&name, &words) else {
-            continue;
-        };
-        seen_paths.insert(path.to_string());
-        let source = doc
-            .get_first(f.source)
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-        ranked.push((
-            quality,
-            Hit {
-                path: path.to_string(),
-                name,
-                score,
-                source,
-                mime: stored_mime(&doc, &f),
-                ..Default::default()
-            },
-        ));
-        if ranked.len() >= limit {
-            break;
+    // As many at a time as are still missing: the first ones nearly always
+    // fill the page, and a few turned away cost a few more.
+    let mut unread = candidates.as_slice();
+    while ranked.len() < limit && !unread.is_empty() {
+        let missing = (limit - ranked.len()).max(MIN_READ);
+        let (batch, rest) = unread.split_at(missing.min(unread.len()));
+        unread = rest;
+        let addresses: Vec<_> = batch.iter().map(|(_, addr)| *addr).collect();
+        for (((score, _), _), doc) in batch.iter().zip(stored_documents(&searcher, &addresses)) {
+            let Some((quality, hit)) = name_hit(&doc?, &f, &words, *score) else {
+                continue;
+            };
+            if seen_paths.insert(hit.path.clone()) {
+                ranked.push((quality, hit));
+            }
+            if ranked.len() >= limit {
+                break;
+            }
         }
     }
     // Best match first; within one kind of match, the index's order (a
     // shorter name first) stays.
     ranked.sort_by_key(|(quality, _)| std::cmp::Reverse(*quality));
-    Ok(ranked.into_iter().map(|(_, hit)| hit).collect())
+    Ok(ranked)
+}
+
+/// The hit `doc` stores and how its name answers `words`; `None` when it does
+/// not: the grams only say the letters are there.
+fn name_hit(
+    doc: &TantivyDocument,
+    f: &crate::index::Fields,
+    words: &[String],
+    score: tantivy::Score,
+) -> Option<(NameMatch, Hit)> {
+    let stored = |field| doc.get_first(field).and_then(|value| value.as_str());
+    let path = stored(f.path)?;
+    let name = file_name(path);
+    let quality = name_match(&name, words)?;
+    let hit = Hit {
+        path: path.to_string(),
+        name,
+        score,
+        source: stored(f.source).unwrap_or_default().to_string(),
+        mime: stored_mime(doc, f),
+        ..Default::default()
+    };
+    Some((quality, hit))
 }
 
 /// The top `limit` matches of `query`, each with its score and the day of

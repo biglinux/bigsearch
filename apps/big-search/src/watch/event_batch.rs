@@ -1,15 +1,19 @@
 //! What the inotify thread heard and the watcher loop in `watch.rs` has not
 //! taken yet: the paths to reconcile, the downloads worth an origin lookup,
-//! and the saves and renames worth a version. Held in memory only: of what a
+//! and what the versions worker follows documents by. Held in memory only: of what a
 //! stop loses, the next start's catch-up finds what moved a folder, and a file
 //! saved in place waits for `big-search rescan` or its next save.
 use super::WatchMessage;
+use crate::history::HistoryEvent;
 use crate::origin;
-use notify::event::{AccessKind, AccessMode, CreateKind, EventKind, ModifyKind, RenameMode};
+use notify::event::{
+    AccessKind, AccessMode, CreateKind, EventKind, ModifyKind, RemoveKind, RenameMode,
+};
 use std::collections::{BTreeSet, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::sync::{Mutex, PoisonError};
+use std::time::Instant;
 
 /// Paths a batch holds before they collapse into their folders: a backup or a
 /// recursive copy must not hold its whole tree in memory.
@@ -17,9 +21,10 @@ pub(super) const MAX_PATHS: usize = 16_384;
 /// Folders a batch holds before it gives them up for a walk of the sources:
 /// each one is walked whole.
 pub(super) const MAX_FOLDERS: usize = 256;
-/// Renames a batch keeps for the versions worker; past it a renamed
-/// document's versions stay under its old path.
-const MAX_RENAMES: usize = 16_384;
+/// Events a batch keeps for the versions worker; past it a renamed document's
+/// versions stay under its old path.
+const MAX_HISTORY_EVENTS: usize = 16_384;
+const MAX_DEPARTURES: usize = 16_384;
 
 /// Filled by the inotify thread, one entry per path however often it
 /// changes, and taken whole by the watcher loop.
@@ -43,18 +48,27 @@ impl Heard {
     /// Add one event, and wake the loop when it is the first since the loop
     /// last took the batch.
     pub(super) fn hear(&self, watcher_result: notify::Result<notify::Event>) {
+        self.add(|batch| match watcher_result {
+            Ok(event) => batch.ingest(event, &self.roots),
+            // A failed read of the kernel's queue loses what it held.
+            Err(error) => {
+                log::warn!("inotify read failed: {error}");
+                batch.give_up_paths(Rescan::Overflowed);
+            }
+        });
+    }
+
+    /// Have the versions worker offered the catalogue again: it had no place
+    /// for a file.
+    pub(super) fn offer_history_again(&self) {
+        self.add(|batch| batch.history_overflow = true);
+    }
+
+    fn add(&self, change: impl FnOnce(&mut WatchBatch)) {
         let first = {
             let mut batch = self.batch.lock().unwrap_or_else(PoisonError::into_inner);
             let first = batch.is_none();
-            let batch = batch.get_or_insert_with(WatchBatch::new);
-            match watcher_result {
-                Ok(event) => batch.ingest(event, &self.roots),
-                // A failed read of the kernel's queue loses what it held.
-                Err(error) => {
-                    log::warn!("inotify read failed: {error}");
-                    batch.give_up_paths(Rescan::Overflowed);
-                }
-            }
+            change(batch.get_or_insert_with(WatchBatch::new));
             first
         };
         if first {
@@ -91,12 +105,21 @@ pub(super) struct WatchBatch {
     pub(super) rescan: Option<Rescan>,
     origin_paths: Vec<PathBuf>,
     origin_overflow: bool,
-    /// Files that may have just been saved, for the versions worker. Bounded by
-    /// [`Self::HISTORY_LIMIT`].
-    pub(super) history_paths: HashSet<PathBuf>,
-    /// Renames as reported pairs: the save that usually follows replaces the
-    /// inode, so the destination alone would lose the document's past.
-    pub(super) history_renames: Vec<(PathBuf, PathBuf)>,
+    /// What left its path, for the origin store, in the order heard. Bounded by
+    /// [`MAX_DEPARTURES`]; past it a record outlives its file.
+    pub(super) origin_departures: Vec<origin::Departure>,
+    /// Saves, renames and deletions for the versions worker, in the order
+    /// heard: which document a name belongs to depends on it.
+    pub(super) history_events: Vec<HistoryEvent>,
+    /// The saves in `history_events` that no later move or deletion made
+    /// stale: each is told once. Bounded by [`Self::HISTORY_LIMIT`].
+    history_saves: HashSet<PathBuf>,
+    /// Set when a save was left out of `history_events`: the versions worker is
+    /// then offered the catalogue again.
+    pub(super) history_overflow: bool,
+    /// Set when a rename or a deletion went unheard or was left out of
+    /// `history_events`.
+    pub(super) history_missed: bool,
 }
 
 impl WatchBatch {
@@ -107,8 +130,11 @@ impl WatchBatch {
             rescan: None,
             origin_paths: Vec::new(),
             origin_overflow: false,
-            history_paths: HashSet::new(),
-            history_renames: Vec::new(),
+            origin_departures: Vec::new(),
+            history_events: Vec::new(),
+            history_saves: HashSet::new(),
+            history_overflow: false,
+            history_missed: false,
         }
     }
 
@@ -126,20 +152,78 @@ impl WatchBatch {
         }
     }
 
+    fn add_departures(&mut self, kind: EventKind, paths: &[PathBuf]) {
+        if !origin::settings().watch_enabled {
+            return;
+        }
+        let (left, to) = match (kind, paths) {
+            (EventKind::Modify(ModifyKind::Name(RenameMode::Both)), [from, to]) => {
+                (std::slice::from_ref(from), Some(to))
+            }
+            (
+                EventKind::Modify(ModifyKind::Name(RenameMode::From))
+                | EventKind::Remove(RemoveKind::File | RemoveKind::Folder),
+                paths,
+            ) => (paths, None),
+            _ => return,
+        };
+        for from in left {
+            if self.origin_departures.len() < MAX_DEPARTURES {
+                self.origin_departures
+                    .push(origin::Departure::new(from.clone(), to.cloned()));
+            }
+        }
+    }
+
     /// Most files one batch offers the versions worker; the catalogue pass
     /// covers the rest of a large burst (e.g. an unpacked archive).
     const HISTORY_LIMIT: usize = 512;
 
-    /// Note what may have been saved, and the renames as pairs.
+    /// Note what may have been saved, what left its path, and the renames as
+    /// pairs: the save that usually follows a rename replaces the inode, so
+    /// the destination alone would lose the document's past.
     fn add_history(&mut self, kind: EventKind, paths: &[PathBuf]) {
         if let EventKind::Modify(ModifyKind::Name(RenameMode::Both)) = kind
             && let (Some(from), Some(to)) = (paths.first(), paths.get(1))
         {
-            if self.history_renames.len() < MAX_RENAMES {
-                self.history_renames.push((from.clone(), to.clone()));
+            // The pair repeats its two halves. Another event may stand between
+            // the first one and it: `History::note_rename` allows for that.
+            self.history_events
+                .pop_if(|last| matches!(last, HistoryEvent::Changed(path) if path == to));
+            self.history_events
+                .pop_if(|last| matches!(last, HistoryEvent::Gone(path, _) if path == from));
+            self.history_saves.clear();
+            let exchanged = matches!(
+                self.history_events.last(),
+                Some(HistoryEvent::Renamed(earlier_from, earlier_to))
+                    if earlier_from == to && earlier_to == from
+            );
+            self.remember_move(HistoryEvent::Renamed(from.clone(), to.clone()));
+            // An atomic exchange is heard as two renames, and leaves a file at both names.
+            if exchanged {
+                self.remember_save(from);
             }
-            self.remember_history_path(to.clone());
             return;
+        }
+        match kind {
+            EventKind::Modify(ModifyKind::Name(RenameMode::From))
+            | EventKind::Remove(RemoveKind::Folder) => {
+                self.history_saves.clear();
+                for path in paths {
+                    self.remember_move(HistoryEvent::Gone(path.clone(), Instant::now()));
+                }
+                return;
+            }
+            EventKind::Remove(RemoveKind::File) => {
+                for path in paths {
+                    if crate::history::may_be_a_document(path) {
+                        self.history_saves.remove(path);
+                        self.remember_move(HistoryEvent::Gone(path.clone(), Instant::now()));
+                    }
+                }
+                return;
+            }
+            _ => {}
         }
         // A close after writing is the strongest signal a save finished. Create
         // and rename-to cover the file that arrives already written (from a
@@ -154,17 +238,32 @@ impl WatchBatch {
             return;
         }
         for path in paths {
-            self.remember_history_path(path.clone());
+            self.remember_save(path);
         }
     }
 
-    fn remember_history_path(&mut self, path: PathBuf) {
+    fn remember_move(&mut self, event: HistoryEvent) {
+        if self.history_events.len() < MAX_HISTORY_EVENTS {
+            self.history_events.push(event);
+        } else {
+            self.history_missed = true;
+        }
+    }
+
+    fn remember_save(&mut self, path: &Path) {
         // Filtered here: most changes are not documents, and each would cost a
         // clone and a channel send to reject in the worker.
-        if self.history_paths.len() < Self::HISTORY_LIMIT
-            && crate::history::may_be_a_document(&path)
+        if !crate::history::may_be_a_document(path) || self.history_saves.contains(path) {
+            return;
+        }
+        if self.history_saves.len() < Self::HISTORY_LIMIT
+            && self.history_events.len() < MAX_HISTORY_EVENTS
         {
-            self.history_paths.insert(path);
+            self.history_saves.insert(path.to_path_buf());
+            self.history_events
+                .push(HistoryEvent::Changed(path.to_path_buf()));
+        } else {
+            self.history_overflow = true;
         }
     }
 
@@ -173,6 +272,7 @@ impl WatchBatch {
             self.give_up_paths(Rescan::Overflowed);
         }
         self.add_origin_paths(origin_paths_for_event(event.kind, &event.paths));
+        self.add_departures(event.kind, &event.paths);
         self.add_history(event.kind, &event.paths);
         for path in event.paths {
             self.add_path(path, roots);
@@ -194,7 +294,10 @@ impl WatchBatch {
             // The walk of a folder reads what changed in it; a source itself
             // has no folder to stand for it.
             let folder = match path.parent() {
-                Some(parent) if roots.iter().any(|root| parent.starts_with(root)) => {
+                Some(parent)
+                    if !roots.contains(&path)
+                        && roots.iter().any(|root| parent.starts_with(root)) =>
+                {
                     parent.to_path_buf()
                 }
                 _ => path,
@@ -225,6 +328,7 @@ impl WatchBatch {
 
     fn give_up_paths(&mut self, cause: Rescan) {
         self.rescan = Some(cause);
+        self.history_missed |= cause == Rescan::Overflowed;
         self.paths = HashSet::new();
         self.folders = BTreeSet::new();
     }

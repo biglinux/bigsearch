@@ -27,11 +27,11 @@
 //! * Never delays the search. A failure here is a version that does not exist,
 //!   and nothing else.
 
+use std::collections::HashMap;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::UNIX_EPOCH;
+use std::time::{Instant, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -39,20 +39,23 @@ use rusqlite::{Connection, OptionalExtension, params};
 mod disk;
 mod eligibility;
 mod retention;
+mod shared_history;
 mod store;
 #[cfg(test)]
 mod tests;
 mod worker;
 
-pub(crate) use disk::{Refusal, clone_file, identity};
+pub(crate) use disk::{Refusal, identity};
 pub use eligibility::may_be_a_document;
+pub use shared_history::SharedHistory;
 pub use worker::{HistoryEvent, Pending, check_kept_paths, run_worker};
 
-use disk::{born, disk_capacity};
-use eligibility::{eligible_metadata, eligible_name, work_tree};
+use disk::{FileIdentity, born, disk_capacity};
+use eligibility::{eligible_name, work_tree};
 use store::{
-    file_id_for_path, first_stored, follow_renames, is_live_session, kept_at, now_secs,
-    object_name, open_store, park, parked_from, prepare_store, rows_of_file, rows_under,
+    Kept, file_id_for_path, first_stored, follow_renames, is_live_session, kept_at, kept_under,
+    now_secs, object_name, open_store, park, parked_from, path_after_rename, prepare_store,
+    rows_of_file,
 };
 
 /// Why a version was written.
@@ -112,26 +115,19 @@ pub struct Version {
     pub was_named: Option<String>,
 }
 
-/// The one versions store, as everything that touches it holds it.
-///
-/// One store and one lock: whether this disk can share blocks, and whether
-/// space has run out, are learned by *trying* to write a version, so a second
-/// store would report "not tested yet" forever.
-#[derive(Clone)]
-pub struct SharedHistory(Arc<Mutex<History>>);
+/// A document's content as a version records it: `(mtime_s, mtime_ns, size)`.
+/// Nanoseconds, not the seconds the search index keeps: two saves inside one
+/// second are one save to `catalogue::meta_pair`, and here they are two.
+type DocumentState = (i64, i64, i64);
 
-impl SharedHistory {
-    pub fn new(history: History) -> Self {
-        Self(Arc::new(Mutex::new(history)))
-    }
+type StatedVersion = (Version, DocumentState);
 
-    /// The store, also after a thread panicked holding it. A panic leaves what
-    /// a crash at that point would: SQLite rolls back the transaction it drops,
-    /// rows whose objects were already removed wait for the next start's sweep,
-    /// and the flags are set again by the next step.
-    pub fn lock(&self) -> MutexGuard<'_, History> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
+fn state_of(metadata: &std::fs::Metadata) -> DocumentState {
+    (
+        metadata.mtime(),
+        metadata.mtime_nsec(),
+        metadata.len().cast_signed(),
+    )
 }
 
 /// A version [`History::prepare_version`] decided to keep, before its copy.
@@ -141,6 +137,16 @@ struct VersionToCopy {
     name: String,
     metadata: std::fs::Metadata,
     reason: Reason,
+}
+
+/// Delete a copy somebody asked to forget: its row stays while it is on disk.
+fn remove_object(object: &Path) -> Result<()> {
+    match std::fs::remove_file(object) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            Err(error).with_context(|| format!("remove {}", object.display()))
+        }
+        _ => Ok(()),
+    }
 }
 
 fn not_kept_error(why: &'static str) -> anyhow::Error {
@@ -166,6 +172,23 @@ fn device(metadata: &std::fs::Metadata) -> u64 {
     metadata.dev()
 }
 
+/// Which documents of a work tree the settings leave to git or Jujutsu.
+#[derive(Clone, Copy)]
+struct GitPolicy {
+    skip_repositories: bool,
+    respect_gitignore: bool,
+}
+
+impl GitPolicy {
+    /// Whether git or Jujutsu, not this store, looks after `path`. Reads the
+    /// ignore files above it, which another process may hold for a while.
+    fn keeps_history_of(self, path: &Path) -> bool {
+        (self.skip_repositories || self.respect_gitignore)
+            && work_tree(path).is_some()
+            && (self.skip_repositories || crate::scan::repo_ignored(path, false))
+    }
+}
+
 /// The versions store.
 pub struct History {
     conn: Option<Connection>,
@@ -184,12 +207,18 @@ pub struct History {
     /// sums the whole `versions` table, so it runs once per housekeeping turn
     /// rather than per version.
     budget_unchecked: bool,
-    skip_git_repositories: bool,
-    respect_gitignore: bool,
+    git: GitPolicy,
     /// When this run of the service opened the store, in the nanoseconds
     /// [`born`] counts in: a file born before it may have reached its path
     /// while nothing watched.
     started_at: i64,
+    /// Rows whose document was heard leaving its path, until a file is heard
+    /// or kept there, each with what was heard leaving: the document or a folder
+    /// above it. A file that arrives with no row of its own is the same
+    /// document saved again, as an editor that deletes first saves it.
+    gone: HashMap<i64, PathBuf>,
+    /// When a restore last kept its undo in each row.
+    restored: HashMap<i64, Instant>,
 }
 
 impl History {
@@ -209,9 +238,13 @@ impl History {
             keep_days: settings.keep_days,
             paused_for_space: false,
             budget_unchecked: false,
-            skip_git_repositories: settings.skip_git_repositories,
-            respect_gitignore: settings.respect_gitignore,
+            git: GitPolicy {
+                skip_repositories: settings.skip_git_repositories,
+                respect_gitignore: settings.respect_gitignore,
+            },
             started_at: now_nanos(),
+            gone: HashMap::new(),
+            restored: HashMap::new(),
         };
         let disabled = |reason| store(None, Support::Unavailable(reason), 0);
         if !settings.enabled {
@@ -281,26 +314,25 @@ impl History {
             log::info!("every kept version was forgotten");
             return Ok(());
         };
-        for name in &self.all_object_names()? {
-            let _ = std::fs::remove_file(self.objects.join(name));
-        }
-        conn.execute("DELETE FROM versions", [])?;
-        conn.execute("DELETE FROM files", [])?;
-        conn.execute_batch("VACUUM")?;
+        let every_row: Vec<i64> = conn
+            .prepare("SELECT id FROM files")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let erased = self.erase_rows(conn, &every_row);
+        crate::catalogue::erase_deleted_rows(conn)?;
+        erased?;
         self.paused_for_space = false;
         log::info!("every kept version was forgotten");
         Ok(())
     }
 
-    /// Forget the versions of one document, also from a store turned off:
-    /// every row kept under one of `spellings` or parked from one of them or
-    /// from `file_at`, and every row recorded for the file at `file_at`. A
-    /// forget errs toward erasing: what is listed through any of them goes.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the versions database or the stored copies cannot be changed.
-    pub fn forget(&mut self, spellings: &[impl AsRef<Path>], file_at: Option<&Path>) -> Result<()> {
+    /// [`SharedHistory::forget`], given the identity of the file at `file_at`.
+    fn forget(
+        &mut self,
+        spellings: &[impl AsRef<Path>],
+        file_at: Option<&Path>,
+        file: Option<FileIdentity>,
+    ) -> Result<()> {
         let opened;
         let conn = match &self.conn {
             Some(conn) => conn,
@@ -318,108 +350,159 @@ impl History {
         for path in &paths {
             file_ids.extend(file_id_for_path(conn, path)?);
         }
-        if let Some(file_at) = file_at
-            && let Ok(metadata) = std::fs::symlink_metadata(file_at)
-        {
-            let file = identity(file_at, &metadata)
-                .with_context(|| format!("read {}", file_at.display()))?;
+        if let Some(file) = file {
             file_ids.extend(rows_of_file(conn, file)?);
         }
         file_ids.sort_unstable();
         file_ids.dedup();
-        self.erase_rows(conn, &file_ids)
+        let erased = self.erase_rows(conn, &file_ids);
+        // The document's name goes from the disk with it, also when its row
+        // went before: by housekeeping, or by a forget that failed here.
+        crate::catalogue::erase_deleted_rows(conn)?;
+        erased
     }
 
     /// Delete these rows with their versions: the objects first, as
-    /// [`Self::forget_everything`] explains.
+    /// [`Self::forget_everything`] explains. A copy that cannot be deleted
+    /// keeps its rows, keeps none of the others back, and is the error returned.
     fn erase_rows(&self, conn: &Connection, file_ids: &[i64]) -> Result<()> {
+        let mut outcome = Ok(());
+        let transaction = conn.unchecked_transaction()?;
         for &file_id in file_ids {
-            let objects: Vec<String> = conn
-                .prepare("SELECT object FROM versions WHERE file_id = ?1")?
-                .query_map(params![file_id], |row| row.get::<_, String>(0))?
+            let versions: Vec<(i64, String)> = transaction
+                .prepare("SELECT id, object FROM versions WHERE file_id = ?1")?
+                .query_map(params![file_id], |row| Ok((row.get(0)?, row.get(1)?)))?
                 .collect::<rusqlite::Result<_>>()?;
-            for name in &objects {
-                let _ = std::fs::remove_file(self.objects.join(name));
+            for (id, name) in versions {
+                match remove_object(&self.objects.join(name)) {
+                    Ok(()) => {
+                        transaction.execute("DELETE FROM versions WHERE id = ?1", params![id])?;
+                    }
+                    Err(error) => outcome = outcome.and(Err(error)),
+                }
             }
-            conn.execute("DELETE FROM versions WHERE file_id = ?1", params![file_id])?;
-            conn.execute("DELETE FROM files WHERE id = ?1", params![file_id])?;
+            transaction.execute(
+                "DELETE FROM files WHERE id = ?1
+                    AND NOT EXISTS (SELECT 1 FROM versions WHERE file_id = ?1)",
+                params![file_id],
+            )?;
+        }
+        transaction.commit()?;
+        outcome
+    }
+
+    /// Whether the document of row `id` was heard leaving a place below `folder`
+    /// before the folder itself moved.
+    fn left_before(&self, id: i64, folder: &Path) -> bool {
+        self.gone
+            .get(&id)
+            .is_some_and(|left| left != folder && left.starts_with(folder))
+    }
+
+    /// The rows whose documents were found gone or heard leaving before the
+    /// move, among those a rename moves, each with the path its file would be at.
+    fn vacant_rows_moved(&self, from: &Path, to: &Path) -> Result<Vec<(Kept, PathBuf)>> {
+        let Some(conn) = &self.conn else {
+            return Ok(Vec::new());
+        };
+        Ok(kept_under(conn, from)?
+            .into_iter()
+            .filter(|(_, kept)| kept.missing_since.is_some() || self.left_before(kept.id, from))
+            .filter_map(|(path, kept)| Some((kept, path_after_rename(&path, from, to)?)))
+            .collect())
+    }
+
+    /// Note that what was at `path`, a document or a folder of them, left it.
+    /// `heard` is when: a row a restore kept its undo in since then belongs
+    /// to a document that arrived meanwhile.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the versions database cannot be read.
+    pub fn note_gone(&mut self, path: &Path, heard: Instant) -> Result<()> {
+        let Some(conn) = &self.conn else {
+            return Ok(());
+        };
+        for (_, Kept { id, .. }) in kept_under(conn, path)? {
+            let arrived_since = self
+                .restored
+                .get(&id)
+                .is_some_and(|restored| *restored >= heard);
+            if !arrived_since {
+                self.gone.entry(id).or_insert_with(|| path.to_path_buf());
+            }
         }
         Ok(())
     }
 
-    /// Follow a renamed document, or every document in a renamed folder: keep
-    /// their history under the destination name.
-    ///
-    /// The watcher hears the rename as a pair (the kernel gives both names in
-    /// one event), and that pair is the only reliable way to follow a document
-    /// that is renamed and then saved: the save replaces the inode, so by the
-    /// time anything looks, neither the source name nor its identity is there
-    /// to match on.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the versions database cannot be written.
-    pub fn note_rename(&self, from: &Path, to: &Path) -> Result<()> {
+    /// [`SharedHistory::note_rename`], given the ids of the
+    /// [`Self::vacant_rows_moved`] whose own files arrived.
+    fn note_rename(&mut self, from: &Path, to: &Path, arrived: &[i64]) -> Result<()> {
         let Some(conn) = &self.conn else {
             return Ok(());
         };
-        let mut moves: Vec<(PathBuf, PathBuf)> = rows_under(conn, from)?
+        let mut moves: Vec<(i64, PathBuf, PathBuf)> = kept_under(conn, from)?
             .into_iter()
-            .filter_map(|(_, kept)| {
-                let moved = to.join(kept.strip_prefix(from).ok()?);
-                Some((kept, moved))
+            .filter_map(|(path, kept)| {
+                let moved = path_after_rename(&path, from, to)?;
+                Some((kept.id, path, moved))
             })
             .collect();
-        moves.push((from.to_path_buf(), to.to_path_buf()));
+        // One deleted before its folder moved is not in the folder that arrived.
+        moves.retain(|(id, _, _)| arrived.contains(id) || !self.left_before(*id, from));
         // Only to a place the versions could be asked for again. A document
         // renamed into a hidden name is on its way out: a file manager deletes
         // for good with one rename to `.something-delete-...` and then an
-        // unlink, and following it there would file the history
-        // under a name nobody can type, out of reach of the request to forget it.
-        moves.retain(|(_, moved)| eligible_name(moved).is_ok());
-        // rename(2) moves a folder only onto an empty one, and nothing lies
-        // below a file, so every row below the destination is a document's
-        // that left it, deleted or moved while the service was stopped:
-        // parked, never handed to one arriving there.
-        let parked = conn.unchecked_transaction()?;
-        for (file_id, _) in rows_under(conn, to)? {
-            park(conn, file_id)?;
+        // unlink, and following it there would file the history under a name
+        // nobody can type, out of reach of the request to forget it.
+        for (id, _, moved) in &moves {
+            if eligible_name(moved).is_ok() {
+                self.gone.remove(id);
+            } else {
+                self.gone.insert(*id, from.to_path_buf());
+            }
         }
-        parked.commit()?;
+        moves.retain(|(id, _, _)| !self.gone.contains_key(id));
+        // rename(2) moves a folder only onto an empty one, so a row below the
+        // destination is a document's that left it, parked and never handed to
+        // one arriving there, or that of a document that arrived with the
+        // folder and was restored before the rename was heard here.
+        let transaction = conn.unchecked_transaction()?;
+        for (path, kept) in kept_under(&transaction, to)? {
+            let vacant = kept.missing_since.is_some() || self.gone.contains_key(&kept.id);
+            if vacant && path != to {
+                park(&transaction, kept.id)?;
+            }
+        }
         follow_renames(
-            conn,
+            &transaction,
             moves
                 .iter()
-                .map(|(kept, moved)| (kept.as_path(), moved.as_path())),
-        )
+                .map(|(_, kept, moved)| (kept.as_path(), moved.as_path())),
+            arrived,
+            &self.gone,
+        )?;
+        transaction.commit()?;
+        Ok(())
     }
 
-    /// Settle the row at `path` once the watcher heard a change there, before
-    /// its version is due: the file there now is the row's document saved
-    /// again, unless that document was found gone, so another file arrived
-    /// and the row is parked.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the versions database cannot be written.
-    pub fn note_change(&self, path: &Path) -> Result<()> {
+    /// The row kept under `path`, none in a store turned off.
+    fn row_at(&self, path: &Path) -> Result<Option<Kept>> {
+        match &self.conn {
+            Some(conn) => kept_at(conn, path),
+            None => Ok(None),
+        }
+    }
+
+    /// Give the row `kept` to `file`, heard arriving at its path, or park it
+    /// when its document was found gone.
+    fn settle_row(&self, kept: &Kept, (fs, ino, born): FileIdentity) -> Result<()> {
         let Some(conn) = &self.conn else {
             return Ok(());
         };
-        let Some(kept) = kept_at(conn, path)? else {
-            return Ok(());
-        };
-        let Ok(metadata) = std::fs::symlink_metadata(path) else {
-            return Ok(());
-        };
-        if !metadata.is_file() || kept.records(&metadata) {
-            return Ok(());
-        }
         if kept.missing_since.is_some() {
             return park(conn, kept.id);
         }
-        let (fs, ino, born) =
-            identity(path, &metadata).with_context(|| format!("read {}", path.display()))?;
         conn.execute(
             "UPDATE files SET fs = ?2, ino = ?3, born = ?4 WHERE id = ?1",
             params![kept.id, fs, ino, born],
@@ -427,57 +510,18 @@ impl History {
         Ok(())
     }
 
-    /// Refuse a restore through `spelled`, a path that leads to `resolved`
-    /// now, when versions are kept under `spelled` and a file is at
-    /// `resolved`: they were kept for what was at `spelled`, and the restore
-    /// that follows could write a version of one document over another.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error naming both paths when refused, and when the versions
-    /// database or `resolved` cannot be read.
-    pub fn check_restore_through(&self, spelled: &Path, resolved: &Path) -> Result<()> {
+    /// Every version of the document at the first of `spellings` that has a
+    /// row, newest first, each with the state it holds; and that spelling.
+    fn kept_versions<'a>(
+        &self,
+        spellings: &'a [impl AsRef<Path>],
+    ) -> Result<Option<(&'a Path, Vec<StatedVersion>)>> {
         let Some(conn) = &self.conn else {
-            return Ok(());
-        };
-        if file_id_for_path(conn, spelled)?.is_none() {
-            return Ok(());
-        }
-        match std::fs::symlink_metadata(resolved) {
-            Ok(_) => anyhow::bail!(
-                "{} leads to {} now, and nothing shows it is the file its versions were kept from",
-                spelled.display(),
-                resolved.display()
-            ),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                Ok(())
-            }
-            Err(error) => Err(error).with_context(|| format!("read {}", resolved.display())),
-        }
-    }
-
-    /// The earlier versions of one document, newest first.
-    ///
-    /// The state the document is in right now is left out: the newest version
-    /// is normally a clone of it, and "go back" to it would do nothing. The
-    /// document is the first of `spellings` that has a stored row.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the versions database cannot be read.
-    pub fn versions(&self, spellings: &[impl AsRef<Path>]) -> Result<Vec<Version>> {
-        let Some(conn) = &self.conn else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
         let Some((file_id, path)) = first_stored(conn, spellings)? else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
-        let live = std::fs::metadata(path).ok();
         let mut statement = conn.prepare(
             "SELECT id, saved_at, size, reason, object, was_named, mtime_s, mtime_ns
                FROM versions WHERE file_id = ?1 ORDER BY saved_at DESC, id DESC",
@@ -492,90 +536,44 @@ impl History {
                     object: self.objects.join(row.get::<_, String>(4)?),
                     was_named: row.get(5)?,
                 },
-                row.get::<_, i64>(6)?,
-                row.get::<_, i64>(7)?,
+                (row.get(6)?, row.get(7)?, row.get(2)?),
             ))
         })?;
-        let mut versions = Vec::new();
-        for row in rows {
-            let (version, mtime_s, mtime_ns) = row?;
-            let is_live = live.as_ref().is_some_and(|metadata| {
-                mtime_s == metadata.mtime()
-                    && mtime_ns == metadata.mtime_nsec()
-                    && version.size == metadata.len()
-            });
-            if !is_live {
-                versions.push(version);
-            }
-        }
-        Ok(versions)
+        let versions = rows.collect::<rusqlite::Result<_>>()?;
+        Ok(Some((path, versions)))
     }
 
-    /// Keep the state `path` is in now, if it earns a version.
-    ///
-    /// `Ok(false)` is the ordinary answer for a file that is not a document, has
-    /// not changed, or lives on a disk that cannot share blocks.
-    ///
-    /// Before a restore, a state that exists but could not be kept is an error:
-    /// the caller is about to overwrite it, and `Ok` would let it.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the versions database or store cannot be written, and before a
-    /// restore when the current state exists but cannot be kept.
-    pub fn save_version(&mut self, path: &Path, reason: Reason) -> Result<bool> {
-        let Some(version) = self.prepare_version(path, reason)? else {
-            return Ok(false);
-        };
-        let copied = clone_file(path, &version.object);
-        self.finish_version(version, copied)
-    }
-
-    /// Everything before the copy: whether `path` earns a version now, and the
-    /// object it will be copied to. `None` when there is nothing to copy.
-    ///
-    /// Split from the copy so the idle-priority worker can copy without
-    /// holding the store's lock, which a file manager's request may be
-    /// waiting on.
-    fn prepare_version(&mut self, path: &Path, reason: Reason) -> Result<Option<VersionToCopy>> {
-        let not_kept = |why: &'static str| {
-            if reason == Reason::BeforeRestore {
-                Err(not_kept_error(why))
-            } else {
-                Ok(None)
-            }
-        };
-        let metadata = match eligible_metadata(path) {
-            Ok(metadata) => metadata,
-            Err(why) => {
-                // A restore over no file, or an empty one, loses nothing.
-                let lost = reason == Reason::BeforeRestore
-                    && std::fs::symlink_metadata(path)
-                        .is_ok_and(|metadata| !metadata.is_file() || metadata.len() > 0);
-                return if lost {
-                    Err(not_kept_error(why))
-                } else {
-                    Ok(None)
-                };
-            }
-        };
+    /// Why no version of this file is kept now, whatever it holds.
+    fn refusal(&self, metadata: &std::fs::Metadata, reason: Reason) -> Option<&'static str> {
         if self.conn.is_none() {
-            return not_kept("versions are turned off");
+            return Some("versions are turned off");
         }
-        // A restore still keeps its undo: the person is putting back a version
-        // this store already holds, whatever the setting says now.
-        if reason != Reason::BeforeRestore && self.left_to_git(path) {
-            return Ok(None);
-        }
-        if self.hopeless_devices.contains(&device(&metadata)) {
-            return not_kept("this disk cannot share blocks");
+        if self.hopeless_devices.contains(&device(metadata)) {
+            return Some("this disk cannot share blocks");
         }
         // The baseline is allowed even when space is short: it shares the live
         // file's blocks and costs no data.
-        if reason != Reason::Baseline && self.paused_for_space {
-            return not_kept("the disk is short of space");
+        (reason != Reason::Baseline && self.paused_for_space)
+            .then_some("the disk is short of space")
+    }
+
+    /// Everything before the copy: whether the state of `path`, a file nothing
+    /// refuses ([`Self::refusal`]), earns a version, and the object it will be
+    /// copied to. `kept` is the row at `path`. `None` when the state is kept
+    /// already.
+    fn prepare_version(
+        &mut self,
+        path: &Path,
+        kept: Option<Kept>,
+        metadata: std::fs::Metadata,
+        file: FileIdentity,
+        reason: Reason,
+    ) -> Result<Option<VersionToCopy>> {
+        let file_id = self.upsert_file(path, kept, &metadata, file)?;
+        self.gone.remove(&file_id);
+        if reason == Reason::BeforeRestore {
+            self.restored.insert(file_id, Instant::now());
         }
-        let file_id = self.upsert_file(path, &metadata)?;
         if self.matches_newest_version(file_id, &metadata)? {
             // The state is already kept, so there is nothing to clone. But when
             // the file manager is about to write an older version over this one,
@@ -587,7 +585,7 @@ impl History {
             }
             return Ok(None);
         }
-        let name = object_name();
+        let name = object_name()?;
         Ok(Some(VersionToCopy {
             object: self.objects.join(&name),
             name,
@@ -598,7 +596,9 @@ impl History {
     }
 
     /// Record a version once its copy was attempted, under the row its path
-    /// has now: a request may have moved or forgotten that row during the copy.
+    /// has now, if that row records the copied file: a request may have moved
+    /// or forgotten the row during the copy, and another document may have
+    /// taken the path.
     fn finish_version(
         &mut self,
         version: VersionToCopy,
@@ -612,11 +612,11 @@ impl History {
                 Ok(false)
             };
         }
-        if self.support == Support::Untested {
-            self.support = Support::Ready;
-        }
+        // Also after a refusal: another filesystem was asked first.
+        self.support = Support::Ready;
         let conn = self.conn.as_ref().expect("checked by the caller");
-        let Some(file_id) = file_id_for_path(conn, &version.path)? else {
+        let kept = kept_at(conn, &version.path)?.filter(|kept| kept.records(&version.metadata));
+        let Some(file_id) = kept.map(|kept| kept.id) else {
             let _ = std::fs::remove_file(&version.object);
             return if version.reason == Reason::BeforeRestore {
                 Err(not_kept_error(
@@ -626,31 +626,29 @@ impl History {
                 Ok(false)
             };
         };
-        self.record_version(
+        if let Err(error) = self.record_version(
             file_id,
             &version.path,
             &version.metadata,
             &version.name,
             version.reason,
-        )?;
+        ) {
+            // No row leads to the copy, so no forget would reach it.
+            let _ = std::fs::remove_file(&version.object);
+            return Err(error);
+        }
         self.budget_unchecked = true;
-        if let Err(error) = self.prune_file(file_id) {
+        // The person is about to put one of the older versions back: the next
+        // save thins them.
+        if version.reason != Reason::BeforeRestore
+            && let Err(error) = self.prune_file(file_id, store::now_secs())
+        {
             log::warn!(
                 "kept a version of {}, but could not thin its older ones: {error:#}",
                 version.path.display()
             );
         }
         Ok(true)
-    }
-
-    /// Whether git or Jujutsu, not this store, looks after `path`, as far as
-    /// the settings say to leave it there.
-    fn left_to_git(&self, path: &Path) -> bool {
-        if !self.skip_git_repositories && !self.respect_gitignore {
-            return false;
-        }
-        work_tree(path).is_some()
-            && (self.skip_git_repositories || crate::scan::repo_ignored(path, false))
     }
 
     /// Call the newest kept version what it is about to become: the way back.
@@ -672,7 +670,7 @@ impl History {
         let Some(conn) = &self.conn else {
             return Ok(true);
         };
-        let newest: Option<(i64, i64, i64)> = conn
+        let newest: Option<DocumentState> = conn
             .query_row(
                 "SELECT mtime_s, mtime_ns, size FROM versions
                   WHERE file_id = ?1 ORDER BY saved_at DESC, id DESC LIMIT 1",
@@ -680,13 +678,7 @@ impl History {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
-        // Nanoseconds, not the seconds the search index keeps: two saves inside
-        // one second are one save to `catalogue::meta_pair`, and here they are two.
-        Ok(newest.is_some_and(|(mtime_s, mtime_ns, size)| {
-            mtime_s == metadata.mtime()
-                && mtime_ns == metadata.mtime_nsec()
-                && size == metadata.len() as i64
-        }))
+        Ok(newest == Some(state_of(metadata)))
     }
 
     /// The catalogue entries no version holds yet: a document whose newest
@@ -722,15 +714,20 @@ impl History {
             .collect()
     }
 
-    /// Find or create the row for this document: the row at its path, unless it
-    /// records another file that arrived unheard, which parks it (DESIGN.md, section 11).
-    fn upsert_file(&self, path: &Path, metadata: &std::fs::Metadata) -> Result<i64> {
+    /// Find or create the row for this document: `kept`, the row at its path,
+    /// unless it records another file that arrived unheard, which parks it
+    /// (DESIGN.md, section 11).
+    fn upsert_file(
+        &self,
+        path: &Path,
+        kept: Option<Kept>,
+        metadata: &std::fs::Metadata,
+        (fs, ino, born): FileIdentity,
+    ) -> Result<i64> {
         let conn = self.conn.as_ref().expect("checked by the caller");
         let key = path.to_string_lossy().into_owned();
-        let (fs, ino, born) =
-            identity(path, metadata).with_context(|| format!("read {}", path.display()))?;
         let transaction = conn.unchecked_transaction()?;
-        let id = match kept_at(conn, path)? {
+        let id = match kept {
             Some(kept)
                 if kept.records(metadata)
                     || (kept.missing_since.is_none()

@@ -164,29 +164,35 @@ impl Database {
                 followed.as_ref()
             }
         };
-        // `conf.d` is a directory, not D source, and an empty `.mp4` no video.
-        if known.is_some_and(std::fs::Metadata::is_dir) {
-            return Some(DIRECTORY.to_string());
+        if let Some(mime) = self.settle_by_name(path, known) {
+            return Some(mime.to_string());
         }
-        if known.is_some_and(|metadata| metadata.is_file() && metadata.len() == 0) {
-            return Some("application/x-zerosize".to_string());
+        if !known?.is_file() {
+            return None;
         }
         let name = path.file_name()?.to_str()?;
-        let candidates = self.candidates(name);
+        self.settle_by_content(path, self.candidates(name))
+    }
+
+    /// The type the name and `known` settle, if they do, without a read.
+    fn settle_by_name(&self, path: &Path, known: Option<&std::fs::Metadata>) -> Option<&str> {
+        // `conf.d` is a directory, not D source, and an empty `.mp4` no video.
+        if known.is_some_and(std::fs::Metadata::is_dir) {
+            return Some(DIRECTORY);
+        }
+        if known.is_some_and(|metadata| metadata.is_file() && metadata.len() == 0) {
+            return Some("application/x-zerosize");
+        }
+        let candidates = self.candidates(path.file_name()?.to_str()?);
         // shared-mime-info's checking order: the heaviest glob decides when
         // one type holds it. `*.html` is also XHTML and `*.png` also APNG, at
         // lower weights; only a tie at the top is worth reading the file for.
         let top = candidates.iter().map(|glob| glob.weight).max();
         let mut leaders = candidates.iter().filter(|glob| Some(glob.weight) == top);
-        if let Some(first) = leaders.next()
-            && leaders.all(|glob| self.canonical(&glob.mime) == self.canonical(&first.mime))
-        {
-            return Some(first.mime.clone());
-        }
-        if !known?.is_file() {
-            return None;
-        }
-        self.settle_by_content(path, candidates)
+        let first = leaders.next()?;
+        leaders
+            .all(|glob| self.canonical(&glob.mime) == self.canonical(&first.mime))
+            .then_some(first.mime.as_str())
     }
 
     /// Choose among several name candidates by what the file's first bytes say.
@@ -275,6 +281,15 @@ fn database() -> &'static Database {
 #[must_use]
 pub fn of(path: &Path, metadata: Option<&std::fs::Metadata>) -> Option<String> {
     database().of(path, metadata)
+}
+
+/// [`of`] for a regular file whose name settles its type; `None` when its
+/// content would have to be read.
+pub(crate) fn of_name(path: &Path, metadata: &std::fs::Metadata) -> Option<String> {
+    metadata
+        .is_file()
+        .then(|| database().settle_by_name(path, Some(metadata)))?
+        .map(str::to_string)
 }
 
 /// Whether `mime` is what `wanted` asks for: the same type, or `major/*`.

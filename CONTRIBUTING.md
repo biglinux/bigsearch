@@ -25,8 +25,9 @@ cargo test --workspace --all-features
 The integration tests start real daemons in temporary directories; they need
 no running session and touch nothing under your home.
 
-CI runs the three commands above. The checks below run by hand before a pull
-request.
+CI runs the three commands above, and the tests of earlier versions once more on
+a Btrfs disk: on a disk without reflinks they pass without running, unless
+`HISTORY_TESTS_REQUIRED` is set. The checks below run by hand before a pull request.
 
 Three files at the root hold limits a change may not pass without saying why:
 

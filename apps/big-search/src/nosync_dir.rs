@@ -112,7 +112,8 @@ impl MetaWatch {
         );
         let mut watcher = RecommendedWatcher::new(
             move |event: notify::Result<notify::Event>| {
-                if event.is_ok_and(|event| is_meta_commit(&event)) {
+                // A commit may be among events the watch lost.
+                if event.map_or(true, |event| event.need_rescan() || is_meta_commit(&event)) {
                     // Same as tantivy's poller: wait for the reloads before the next event.
                     let _ = fired.broadcast().wait();
                 }

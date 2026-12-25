@@ -4,7 +4,7 @@ use crate::catalogue::State;
 use crate::cjk_tokenizer::CjkFriendlyTokenizer;
 use crate::settings::{ContentIndexMode, ResolvedContentIndexMode};
 use anyhow::{Context, Result};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tantivy::indexer::IndexWriterOptions;
 use tantivy::schema::{
     Field, IndexRecordOption, NumericOptions, Schema, TextFieldIndexing, TextOptions, Value,
@@ -632,10 +632,10 @@ fn content_state_sync_marker(dir: &Path) -> std::path::PathBuf {
 /// references (the sweep walks every live document).
 ///
 /// The marker is only trustworthy because exactly one thing creates such
-/// documents ([`crate::content::clear_content_state`], which drops every row
-/// and leaves the documents behind) and that function clears this marker. A
-/// "done once" flag without that coupling would suppress the repair precisely
-/// when it became necessary again.
+/// documents ([`crate::content::clear_content_state`], which drops the rows
+/// outside the folders it keeps and leaves the documents behind) and that
+/// function clears this marker. A "done once" flag without that coupling would
+/// suppress the repair precisely when it became necessary again.
 pub fn is_unreferenced_pruned(dir: &Path) -> bool {
     unreferenced_prune_marker(dir).exists()
 }
@@ -725,6 +725,37 @@ fn writer_memory_budget_mb(env_name: &str, default_mb: usize) -> usize {
         .filter(|megabytes| *megabytes >= MIN_WRITER_MEMORY_MB)
         .unwrap_or(adaptive_default)
         .saturating_mul(1 << 20)
+}
+
+/// Deletes every document of either index but those of the folders `kept` and
+/// below, including those `writer` has not committed, which its own
+/// `delete_all_documents` leaves.
+///
+/// # Errors
+///
+/// Returns an error when the writer refuses the deletion.
+pub(crate) fn delete_all_except(
+    writer: &IndexWriter<TantivyDocument>,
+    path: Field,
+    kept: &[PathBuf],
+) -> Result<()> {
+    use std::ops::Bound;
+    use tantivy::query::{AllQuery, BooleanQuery, Occur, Query, RangeQuery, TermQuery};
+    let term = |text: &str| tantivy::Term::from_field_text(path, text);
+    let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![(Occur::Must, Box::new(AllQuery))];
+    for folder in kept {
+        let folder = folder.to_string_lossy();
+        let itself = TermQuery::new(term(&folder), IndexRecordOption::Basic);
+        clauses.push((Occur::MustNot, Box::new(itself)));
+        // `0` follows `/`: every path that starts with the folder's.
+        let below = RangeQuery::new(
+            Bound::Included(term(&format!("{folder}/"))),
+            Bound::Excluded(term(&format!("{folder}0"))),
+        );
+        clauses.push((Occur::MustNot, Box::new(below)));
+    }
+    writer.delete_query(Box::new(BooleanQuery::new(clauses)))?;
+    Ok(())
 }
 
 /// Merges every segment of the writer's index into one, then closes the

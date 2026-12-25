@@ -81,7 +81,7 @@ A query never waits for extraction, and indexing yields the CPU to queries
 | `scan.rs`, `scan_roots.rs` | the walk of visible files; resolving configured roots and top-level symlinks |
 | `watch.rs` | inotify, coalescing, overflow rescans, segment compaction |
 | `mounts.rs` | which mount holds a path, from `/proc/self/mountinfo`; removable and network sources |
-| `content.rs`, `content_dedupe.rs` | the background content pass; reading reflinked copies once, when enabled |
+| `content.rs` | the background content pass |
 | `extract*.rs`, `mime.rs`, `meta.rs`, `prominent.rs` | text, media type and metadata of an untrusted file; the lines it sets as its title |
 | `index.rs`, `nosync_dir.rs`, `cjk_tokenizer.rs` | the two tantivy indexes, their analyzers and directory |
 | `fold.rs`, `simplified_chinese.rs` | case and script folding; Traditional to Simplified Chinese |
@@ -157,9 +157,9 @@ more, its small segments are joined into one (`watch::compact_when_worth_it`,
 joining at three segments wrote less than the default policy (334 against 355
 MB) and left at most 2 segments instead of 4: cold queries took 124 to 374 ms
 instead of 335 to 655 ms, and 55 to 213 ms right after a full merge. At five,
-up to four segments wait between joins, and each join rewrites less often. On the notebook's own index a
-full merge took 61 MB to 32 MB and cold queries from 743 to 1041 ms down to 42
-to 62 ms.
+up to four segments wait between joins, and each join rewrites less often. On
+the notebook's own index a full merge took 61 MB to 32 MB and cold queries from
+743 to 1041 ms down to 42 to 62 ms.
 
 `reindex` writes both indexes without merges and merges each into one segment
 at the end (`index::merge_into_one_segment`): tantivy's policy rewrites the same
@@ -232,8 +232,20 @@ the rest had one letter after the article.
 
 A query reads only the candidates its page needs when the index answers every
 filter, and counts its total from the postings up to a ceiling
-(`query::count_capped`). Warm, a name query takes 3 to 5 ms and a combined one
-5 to 18 ms, against 17 to 24 and 19 to 25 ms when every candidate is read.
+(`query::count_capped`). Warm, a name query takes 3 to 5 ms, against 17 to 24 ms
+when every candidate is read.
+
+A combined query ranks first the files both indexes found, so it reads the
+stored name of every candidate up to the ceiling. It looks each one up in the
+content index instead of reading that index's documents (`query::search_both`):
+with 5000 candidates on each side, 101 ms on the notebook against 151 ms.
+
+On a cold 5400 rpm disk each read costs about 10 ms, and a page of 50 results
+costs about 150 to 200 of them, many to `stat` its files. A result's type
+comes from its name, since looking it up in the index took three reads per
+result. Reading in parallel threads was slower for content and combined
+queries (BFQ waits on each thread's queue in turn), and asking the kernel for
+whole index files ahead of the query gained nothing.
 
 ### Folding and scripts
 
@@ -333,7 +345,9 @@ Symlinks are never followed during the walk. With `follow_symlinks` on (off by
 default), a symlinked folder at the top of a root is resolved into a root of
 its own by `scan_roots::resolve_roots_with_policy`: a target on anything but a
 known local filesystem is skipped, and under the default `personal-local`
-policy so are operating-system trees. The walk runs at background priority
+policy so are operating-system trees and anything under a hidden folder. The
+default does not reach a removable or network source, whose links somebody else
+may have written: those need `follow_symlinks` of their own. The walk runs at background priority
 (section 7).
 
 ## 5. Watch
@@ -377,9 +391,7 @@ concurrently and a single writer applies the results through a bounded channel,
 so workers block when the writer falls behind. A changed file is left alone for
 `content_cooldown_secs` (900 s by default) before its text is read again, so a
 document being edited is not re-read on every save. Files whose `(mtime, size)`
-match the state store are never read again. With `BIG_SEARCH_DEDUP_CONTENT`
-set (off by default), reflinked copies sharing the same physical extents are
-read once (`content_dedupe.rs`).
+match the state store are never read again.
 
 | Format | Method |
 |---|---|
@@ -390,7 +402,18 @@ read once (`content_dedupe.rs`).
 | EPUB | container, package and spine chapters, read as HTML |
 | `eml` | headers and the plain or HTML body: MIME parts, base64, quoted-printable, RFC 2047 (`extract_mail.rs`) |
 | RTF | control words, `\'hh` and `\u` escapes, skipped destinations (`extract_rtf.rs`) |
-| `doc` | refused past `office_max_mb`; OLE2 through the `antiword` subprocess, an RTF file saved as `.doc` through the RTF reader, plain text as text |
+| `doc` | refused past `office_max_mb`; OLE2 through the `antiword` subprocess |
+
+A document that opens as a PDF, an RTF file, a web page or OLE2 goes to that
+reader whatever its extension says, except a page under a text extension, which
+is indexed as its source. One that declares no type is read as plain text when
+the reader of its extension finds nothing (`extract::read_document`).
+A zip under `.doc` or `.rtf` goes to the office reader, and the main part an
+office archive holds says its format (`extract::office_format`).
+
+When the readers of some formats improve, `content::READERS_VERSION` goes up: the
+next start marks the rows of those extensions stale and the paced content pass
+reads them again, once, each keeping its old text until then.
 
 Every indexed file is untrusted input. Subprocesses get argv arrays, never a
 shell, a null stdin and a capped stdout, with `RLIMIT_AS`, a CPU-time limit and
@@ -447,10 +470,8 @@ against 1.5 ms in-process.
 ### Word 97-2003 through `antiword`
 
 OLE2 is a compound binary format, not zip and XML. `antiword -m UTF-8.txt -w 0`
-runs through the same runner as `pdftotext`. The file is told by its first
-bytes: OLE2 goes to `antiword`, RTF (which Word also saves as `.doc`) to the RTF
-reader. Against `catdoc`, on 19 Word files and 31 saved by LibreOffice, with
-LibreOffice's text as reference: `antiword` recall 0.99 and 1.00, accented words
+runs through the same runner as `pdftotext`. Against `catdoc`, on 19 Word files
+and 31 saved by LibreOffice, with LibreOffice's text as reference: `antiword` recall 0.99 and 1.00, accented words
 243 of 246 and 10,842 of 10,858; `catdoc` 0.88 and 0.00 (empty on every
 LibreOffice file), 188 of 246, and it reads the text as Cyrillic without
 `-s cp1252`. Both take 1 to 2 ms a file. `litchi`, a native OLE2 crate, is the
@@ -553,7 +574,9 @@ it. Since the work runs slower and waits for idle CPU, extraction is bounded by
 CPU time (`RLIMIT_CPU`: `pdf_timeout_secs` scaled by 1024/512), not wall-clock
 time: a PDF waiting its turn on a busy machine must not be killed and recorded
 as having no text. The wall-clock deadline, three times that, only catches hangs
-such as a stalled network mount.
+such as a stalled network mount: at each deadline an extractor that ran,
+waited for a CPU or read anything gets another, up to its CPU limit. Without a pidfd
+(`timeout(1)` stands in) the deadline stops a slow one too.
 
 ## 8. State
 
@@ -622,10 +645,17 @@ with, so it exits with status 75 and the unit starts it again
 That exit and a stop (SIGTERM from the service manager, or SIGINT) wait for the
 watcher: after the events already queued, it gathers what the kernel reports
 for one more debounce window, applies it, and lets the versions worker note
-every save it was sent, so a document saved just before a logout keeps its
-versions where a kill would leave them parked at the next start. A walk or the
-start's sync can hold the watcher longer, so the daemon exits after 5 s
-without it.
+every save it was sent and keep a version of the last ones, so a document saved
+just before a logout keeps its versions where a kill would leave them parked at
+the next start. A walk or the start's sync can hold the watcher longer, so the
+daemon exits after 5 s without it.
+
+After a failure (a full disk, rules that cannot be read) the next start walks
+every source, so the daemon does not exit at once: it answers searches from the
+last commit for 5 more minutes and `status` says `failed`. Saves still reach the
+versions worker, unless the start itself failed, before the folders were
+watched. A stop, a mounted source or `systemctl --user restart`
+ends the wait.
 
 The settings are conservative for old machines: `cache_size=-2048` (2 MiB),
 file-backed temporary storage (`SQLITE_TMPDIR` points at the data folder), and
@@ -639,6 +669,10 @@ Peak memory does not grow with the catalogue:
   rows at a time (`State::scan_changes_after`). The merge yields each new,
   changed and gone path, so deletion never holds the whole stale set, and
   pending state changes are flushed every 2048 rows.
+- The index writer keeps over 1 KB for each delete until its commit. A walk of
+  an empty or just cleared index therefore sends none
+  (`scan::Unrecorded::Absent`): on a first start they would cost more memory
+  than everything else together.
 - The roots of offline removable and network sources are marked seen before
   that comparison, so an unplugged device keeps its catalogue.
 - The content backfill picks each batch from one of two sources, bounded by
@@ -705,14 +739,14 @@ or `0`, `false`, `no` or `off`, in any case; any other value is ignored.
 | `BIG_SEARCH_ORIGIN`, `BIG_SEARCH_ORIGIN_WATCH`, `BIG_SEARCH_ORIGIN_BROWSER_HISTORY` | `[origin]` `enabled` (and the watch it starts), `browser_history` |
 | `BIG_SEARCH_ORIGIN_XATTR`, `BIG_SEARCH_ORIGIN_QUERY`, `BIG_SEARCH_ORIGIN_MAX_BATCH` | origin from extended attributes, origin in query results, origin paths gathered before a write |
 | `BIG_SEARCH_META_SNIFF`, `_AUDIO`, `_VIDEO`, `_IMAGE`, `BIG_SEARCH_META_MAX_MB` | metadata by content type and its read cap (`meta.rs`) |
-| `BIG_SEARCH_CONTENT_WORKERS`, `BIG_SEARCH_DEDUP_CONTENT` | extraction workers (up to 4), reading reflinked copies once (off by default) |
+| `BIG_SEARCH_CONTENT_WORKERS` | extraction workers (up to 4) |
 | `BIG_SEARCH_BACKGROUND_WRITER_MB`, `BIG_SEARCH_BULK_WRITER_MB`, `BIG_SEARCH_CONTENT_WRITER_MB` | tantivy writer memory |
 | `BIG_SEARCH_BENCH` | prints timings from `reindex` |
 
 Debug builds and tests also read `BIG_SEARCH_CATALOG_CONTENT_BATCH`,
 `BIG_SEARCH_DAEMON_CONTENT_BATCH`, `BIG_SEARCH_DAEMON_CONTENT_BATCH_MB`,
-`BIG_SEARCH_DAEMON_CONTENT_IDLE_MS`, which shrink batches and waits,
-and `BIG_SEARCH_KEEP_PRIORITY`, which keeps the indexer at normal priority; a
+`BIG_SEARCH_DAEMON_CONTENT_IDLE_MS` and `BIG_SEARCH_FAILURE_WAIT_MS`, which
+shrink batches and waits, and `BIG_SEARCH_KEEP_PRIORITY`, which keeps the indexer at normal priority; a
 release build ignores them.
 
 ## 10. Dependencies
@@ -743,14 +777,20 @@ D-Bus. `deny.toml` admits crates.io only, and `Cargo.lock` is committed.
   kept under the path as spelled and under where it lands, those parked from
   either, and every row recorded for the file where it lands (filesystem,
   `ino`, birth time), whoever they were kept for.
-- History follows a document only through what the watcher hears: a rename
-  moves its rows, a folder's rename the rows below it, and every other row
-  below the destination is parked (a folder is renamed only onto an empty
-  one, so they are deleted documents' or those of documents moved away while
-  the service was stopped). A heard save keeps the row at the path, since an
-  editor's save is a new file there. Nothing hands rows to a file by its
-  identity. A row is parked when its path holds a file it does not record
-  that the service cannot have seen arrive: one born before the run (checked
+- History follows a document only through what the watcher hears, in the
+  order it hears it: a rename moves its rows, a folder's rename the rows below
+  it. A heard deletion, or a move out of the watched folders, leaves the row at
+  its path until something arrives there. A new file, or one renamed there
+  with no row of its own, keeps the row: an editor may delete the original
+  before it saves. A document that arrives with its own row parks it, and a
+  folder that arrives parks every such row below its path. Without a deletion,
+  a document renamed over another takes its versions over: they hold what the
+  rename overwrote. A restore can keep its undo at a path before the worker
+  learns of the move that brought the document there: that row was used after
+  the deletion was heard, so it is joined, not parked. When events were lost,
+  the missing sweep runs at once. A heard save keeps the row at the path.
+  Nothing hands rows to a file by its identity. A row is parked when its path
+  holds a file it does not record that the service cannot have seen arrive: one born before the run (checked
   for every row at a start, before anything heard), or one arriving where
   the row's document was found gone by the missing sweep; also a row that
   reaches its file through a folder replaced by a link. A parked row has no
@@ -774,8 +814,15 @@ D-Bus. `deny.toml` admits crates.io only, and `Cargo.lock` is committed.
   stopped, or present when versions are turned on, gets its first version at
   the next rescan or its first heard save. Origin and browser downloads are
   optional the same way (`origin`, `origin-browser-history`).
-- Extraction subprocesses get argv arrays, never `sh -c`; a failure or a
-  timeout skips the file and is logged, and never stops the daemon.
+- A recorded origin leaves with its file. When the watcher hears a file deleted
+  or moved out of the watched folders and its path is still vacant 5 seconds
+  later, the record is deleted, so a new file under that name shows no origin;
+  after a rename it follows the file. The wait keeps the record of a file an
+  editor deletes and writes again. A file taken back from the trash has lost
+  its origin, and one deleted while the service was stopped leaves its record.
+- Extraction subprocesses get argv arrays, never `sh -c`. One that fails or
+  reaches a limit leaves the file with the text it had written, and never stops
+  the daemon; a hang is logged.
 - The socket lives in `$XDG_RUNTIME_DIR`, mode `0600`, `AF_UNIX` only, same UID.
 - No network, and logs carry paths and counts, never file contents.
 - The systemd user unit (`packaging/big-search.service`) runs with
@@ -783,11 +830,17 @@ D-Bus. `deny.toml` admits crates.io only, and `Cargo.lock` is committed.
   only the data folder (`~/.local/share/big-search`) and the socket folder
   (`%t/biglinux`), both created by a pre-start step outside the sandbox. A
   parser compromised by an indexed file must not be able to write user units,
-  `.desktop` files or D-Bus service files that run outside it. The unit also
+  `.desktop` files or D-Bus service files that run outside it. Of the runtime
+  directory it sees only that socket folder and the network shares GVfs mounts in
+  `%t/gvfs` (`TemporaryFileSystem=`), so no other program's socket, a datagram
+  one included. A share or a disk mounted after the start keeps the access it
+  was mounted with: systemd makes read-only what is there when the unit starts.
+  The unit also
   sets `ProtectControlGroups=private` (the daemon writes only its own delegated
   subtree), `NoNewPrivileges=yes`, `RestrictAddressFamilies=AF_UNIX`,
   `SystemCallFilter=@system-service` minus `@privileged @mount @reboot @swap
-  @obsolete`, `MemoryDenyWriteExecute=yes`, `RestrictNamespaces=yes`,
-  `LockPersonality=yes` and `PrivateTmp=yes`.
+  @obsolete`, `connect` and `io_uring_setup` (no reaching the session bus or
+  the user manager, which run commands outside it), `MemoryDenyWriteExecute=yes`,
+  `RestrictNamespaces=yes`, `LockPersonality=yes` and `PrivateTmp=yes`.
 - The daemon never writes `config.toml` or the user ignore file; the CLI seeds
   them.

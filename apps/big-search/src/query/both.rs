@@ -1,56 +1,30 @@
 //! The `both` mode: name and content matches merged into ranked bands.
-use super::content::search_content;
-use super::names::{NameMatch, name_match, search};
+use super::content::{content_hits, top_documents};
+use super::names::{NameMatch, ranked_names};
 use super::{Filter, Hit, MatchKind};
+use crate::index::content_fields;
 use anyhow::Result;
 use std::collections::HashMap;
-use tantivy::IndexReader;
+use tantivy::schema::IndexRecordOption;
+use tantivy::{DocAddress, DocSet, IndexReader, Score, TERMINATED, Term};
 
-/// One file while the two searches are being merged, with the score each index
-/// gave it kept apart: BM25 over different indexes and fields is not one scale,
-/// so each tier is ordered by the evidence it actually has.
+/// A name match, with the score its body has when the content search found the
+/// file too. BM25 over different indexes and fields is not one scale, so the
+/// two are never blended: the hit reports its name score.
 struct Candidate {
     hit: Hit,
-    name_match: Option<NameMatch>,
-    name_score: Option<f32>,
-    body_score: Option<f32>,
-}
-
-impl Candidate {
-    /// Which band this file sorts in; lower comes first.
-    ///
-    /// Both indexes agreeing about a file beats a filename match, which beats a
-    /// match found only inside the file. The band is the first sort key, never
-    /// inferred from arithmetic on incomparable scores.
-    fn tier(&self) -> u8 {
-        match self.hit.match_kind {
-            MatchKind::Both => 0,
-            MatchKind::Name => 1,
-            MatchKind::Body => 2,
-        }
-    }
-
-    /// The hit, carrying the relevance of its own band.
-    ///
-    /// A name or both match reports its filename score, a body match its content
-    /// score. Never a blend: a number that mixes the two would be a scale no
-    /// caller can reason about.
-    fn into_hit(mut self) -> Hit {
-        self.hit.score = self.name_score.or(self.body_score).unwrap_or_default();
-        self.hit
-    }
+    name_match: NameMatch,
+    body_score: Option<Score>,
 }
 
 /// Filename ∪ content matches, ranked by band and then by relevance within it:
 /// files matching in both name and content rank highest, then name-only,
-/// then content-only.
+/// then content-only. Returns the first `read` of them and how many there are;
+/// each index gives at most `limit` candidates, and so does the merge.
 ///
-/// The order is total, so it is the same on every run for the same input; a
-/// tie left to the merge would follow `HashMap` iteration, which differs per
-/// process.
-///
-/// Within `Both`, the filename score leads and the content score is secondary
-/// evidence.
+/// The order depends on `limit`, never on `read`, and is total: the same on
+/// every run for the same input. Within `Both`, the filename score leads and
+/// the content score is secondary evidence.
 ///
 /// The final tie-break is the path, raw rather than folded: determinism is all
 /// it has to provide, and folding would allocate a second string per candidate.
@@ -66,76 +40,109 @@ pub(crate) fn search_both(
     q: &str,
     filter: &Filter,
     limit: usize,
-) -> Result<Vec<Hit>> {
+    read: usize,
+) -> Result<(Vec<Hit>, usize)> {
     // The content index knows no folder or type, but the name index does:
     // narrowed there, the names spend the limit on files the filter keeps.
-    let names = search(reader, q, filter, limit)?;
-    let contents = search_content(content_reader, q, limit)?;
+    let names = ranked_names(reader, q, filter, limit)?;
+    let bodies = content_reader.searcher();
+    let mut body_only = top_documents(&bodies, q, limit)?;
 
-    let mut candidates = merge_by_path(names, contents, q);
-    // Descending on both scores, ascending on the path: a missing score sorts
-    // last, which only matters inside `Both`, since the band is compared first.
-    let score_of = |score: Option<f32>| score.unwrap_or(f32::NEG_INFINITY);
+    let mut candidates = join_bodies(names, &bodies, &mut body_only)?;
     candidates.sort_by(|a, b| {
-        a.tier()
-            .cmp(&b.tier())
+        // A name the content search found too comes first.
+        b.body_score
+            .is_some()
+            .cmp(&a.body_score.is_some())
             .then_with(|| b.name_match.cmp(&a.name_match))
-            .then_with(|| score_of(b.name_score).total_cmp(&score_of(a.name_score)))
-            .then_with(|| score_of(b.body_score).total_cmp(&score_of(a.body_score)))
+            .then_with(|| b.hit.score.total_cmp(&a.hit.score))
+            .then_with(|| {
+                let score_of = |candidate: &Candidate| candidate.body_score.unwrap_or_default();
+                score_of(b).total_cmp(&score_of(a))
+            })
             .then_with(|| a.hit.path.cmp(&b.hit.path))
     });
-
-    Ok(candidates
+    let total = (candidates.len() + body_only.len()).min(limit);
+    let read = read.min(total);
+    let mut hits: Vec<Hit> = candidates
         .into_iter()
-        .take(limit)
-        .map(Candidate::into_hit)
-        .collect())
+        .take(read)
+        .map(|candidate| candidate.hit)
+        .collect();
+    let missing = read - hits.len();
+    hits.extend(best_bodies(&bodies, &body_only, missing)?);
+    Ok((hits, total))
 }
 
-/// One candidate per path: a file both searches found keeps its name hit and
-/// gains the body score.
-fn merge_by_path(names: Vec<Hit>, contents: Vec<Hit>, q: &str) -> Vec<Candidate> {
-    let mut merged: HashMap<String, Candidate> =
-        HashMap::with_capacity(names.len() + contents.len());
-    // The kind of name match (whole name, word, start of a word, part) leads
-    // the name score inside a band, as it does in a name search.
-    let words = crate::index::name_words(q);
-    for hit in names {
-        let name_score = hit.score;
-        let name_match = name_match(&hit.name, &words);
-        merged.insert(
-            hit.path.clone(),
-            Candidate {
-                hit,
-                name_match,
-                name_score: Some(name_score),
-                body_score: None,
-            },
-        );
+/// Gives each name its body score, and takes the bodies found that way out of
+/// `body_only`. A lookup by path costs a fraction of reading a stored document.
+fn join_bodies(
+    names: Vec<(NameMatch, Hit)>,
+    bodies: &tantivy::Searcher,
+    body_only: &mut Vec<(Score, DocAddress)>,
+) -> Result<Vec<Candidate>> {
+    let path = content_fields(bodies.index())?.path;
+    let mut body_scores: HashMap<DocAddress, Score> = body_only
+        .iter()
+        .map(|&(score, address)| (address, score))
+        .collect();
+    let mut candidates: Vec<Candidate> = names
+        .into_iter()
+        .map(|(name_match, hit)| Candidate {
+            hit,
+            name_match,
+            body_score: None,
+        })
+        .collect();
+    if body_scores.is_empty() {
+        return Ok(candidates);
     }
-    for hit in contents {
-        match merged.get_mut(&hit.path) {
-            // Both indexes answered. The name hit is the one kept, because its
-            // `source` came from the indexed document rather than from a lookup.
-            Some(candidate) => {
-                candidate.hit.match_kind = MatchKind::Both;
-                candidate.body_score = Some(hit.score);
-            }
-            None => {
-                let body_score = hit.score;
-                merged.insert(
-                    hit.path.clone(),
-                    Candidate {
-                        hit,
-                        name_match: None,
-                        name_score: None,
-                        body_score: Some(body_score),
-                    },
-                );
+    // The order of the term dictionary: neighbors share its pages.
+    candidates.sort_unstable_by(|a, b| a.hit.path.cmp(&b.hit.path));
+    for (segment, ordinal) in bodies.segment_readers().iter().zip(0..) {
+        let inverted = segment.inverted_index(path)?;
+        for candidate in &mut candidates {
+            let term = Term::from_field_text(path, &candidate.hit.path);
+            let Some(mut postings) = inverted.read_postings(&term, IndexRecordOption::Basic)?
+            else {
+                continue;
+            };
+            // Postings keep the replaced versions of a file until a merge; the
+            // search returned only live ones.
+            while postings.doc() != TERMINATED {
+                let address = DocAddress::new(ordinal, postings.doc());
+                if let Some(score) = body_scores.remove(&address) {
+                    candidate.body_score = Some(score);
+                    candidate.hit.match_kind = MatchKind::Both;
+                }
+                postings.advance();
             }
         }
     }
-    merged.into_values().collect()
+    body_only.retain(|(_, address)| body_scores.contains_key(address));
+    Ok(candidates)
+}
+
+/// The first `count` of `ranked`, which is best first, with equal scores
+/// ordered by path.
+fn best_bodies(
+    bodies: &tantivy::Searcher,
+    ranked: &[(Score, DocAddress)],
+    count: usize,
+) -> Result<Vec<Hit>> {
+    let Some(&(last_score, _)) = count.checked_sub(1).and_then(|last| ranked.get(last)) else {
+        return Ok(Vec::new());
+    };
+    // Every tie of the last one is read: the path that orders them is stored.
+    let end = ranked.partition_point(|(score, _)| *score >= last_score);
+    let mut hits = content_hits(bodies, &ranked[..end])?;
+    hits.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    hits.truncate(count);
+    Ok(hits)
 }
 
 #[cfg(test)]

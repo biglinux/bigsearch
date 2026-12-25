@@ -295,6 +295,13 @@ fn reindex_root_absolute_and_checked() {
     );
     let missing = in_home(&["reindex", "no-such-folder"]);
     assert_eq!(missing.status.code(), Some(1));
+    assert_eq!(in_home(&["reindex", "docs/a.txt"]).status.code(), Some(1));
+    let docs = home.join("docs");
+    let mode = |mode| std::os::unix::fs::PermissionsExt::from_mode(mode);
+    fs::set_permissions(&docs, mode(0o000)).unwrap();
+    let unreadable = in_home(&["reindex", "docs"]);
+    fs::set_permissions(&docs, mode(0o700)).unwrap();
+    assert_eq!(unreadable.status.code(), Some(1));
     // Only docs/a.txt: the entries strictly under the root.
     assert_eq!(run(&home, &xdg_storage_home, &["count"]), "1");
 }
@@ -372,5 +379,123 @@ fn versions_without_service_named() {
         assert_eq!(output.status.code(), Some(1), "{command}");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("daemon"), "{command}: {stderr}");
+    }
+}
+
+/// An argument a command does not take is refused, never dropped: `rebuild
+/// Documents` would otherwise rebuild everything.
+#[test]
+fn stray_arguments_refused() {
+    let base = scratch::scratch_dir("bs-cli-stray");
+    let (home, data) = (base.join("home"), base.join("data"));
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(data.join("run")).unwrap();
+    for args in [
+        &["daemon", "x"][..],
+        &["rebuild", "Documents"],
+        &["status", "extra"],
+        &["-n", "abc", "x"],
+        &["list", "--under"],
+        &["x", "-e"],
+    ] {
+        let output = big_search(&home, &data, args).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(
+            stderr.contains("takes no argument") || stderr.contains("needs a"),
+            "{args:?}: {stderr}"
+        );
+    }
+    assert!(run(&home, &data, &["daemon", "--help"]).contains("Usage"));
+}
+
+/// README: files on an unplugged removable disk stay searchable, whether its
+/// folder is left empty or goes away with it, and named directly or by a link.
+#[test]
+fn reindex_keeps_unplugged_source() {
+    for case in 0..8 {
+        let (follow, folder_stays, linked) = (case & 1 == 0, case & 2 == 0, case & 4 == 0);
+        let base = scratch::scratch_dir(&format!("bs-cli-unplugged-{case}"));
+        let (home, data) = (base.join("home"), base.join("data"));
+        let disk = base.join("media/BACKUP");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&disk).unwrap();
+        fs::write(disk.join("zebrafish.txt"), "aquarium").unwrap();
+        let source = if linked {
+            std::os::unix::fs::symlink("media/BACKUP", base.join("Backup")).unwrap();
+            base.join("Backup")
+        } else {
+            disk.clone()
+        };
+        let config_home = data.join("cfg");
+        fs::create_dir_all(config_home.join("big-search")).unwrap();
+        fs::write(
+            config_home.join("big-search/config.toml"),
+            format!(
+                "[[source]]\npath = \"{}\"\n\n[[source]]\npath = \"{}\"\nremovable = true\nfollow_symlinks = {follow}\n",
+                home.display(),
+                source.display()
+            ),
+        )
+        .unwrap();
+        run(&home, &data, &["reindex"]);
+
+        fs::rename(&disk, base.join("unplugged")).unwrap();
+        if folder_stays {
+            fs::create_dir(&disk).unwrap();
+        }
+        run(&home, &data, &["reindex"]);
+        for args in [&["zebrafish"][..], &["content", "aquarium"]] {
+            assert!(
+                run(&home, &data, args).contains("zebrafish.txt"),
+                "follow_symlinks {follow}, folder stays {folder_stays}, linked {linked}: {args:?}"
+            );
+        }
+    }
+}
+
+/// With no rules written yet, a service that cannot read the user's own must
+/// not index what they, or the built-in ones, exclude. It answers and says so
+/// for a while before it exits for a new start.
+#[cfg(debug_assertions)] // release builds ignore the shortened pause
+#[test]
+fn first_start_needs_ignore_rules() {
+    let base = scratch::scratch_dir("bs-cli-first-rules");
+    let (home, data) = (base.join("home"), base.join("data"));
+    fs::create_dir_all(home.join("node_modules")).unwrap();
+    fs::create_dir_all(data.join("run")).unwrap();
+    fs::create_dir_all(data.join("cfg/big-search/ignore")).unwrap();
+    let start = |wait_ms| {
+        daemon::KillOnDrop(
+            big_search(&home, &data, &["daemon"])
+                .env("BIG_SEARCH_FAILURE_WAIT_MS", wait_ms)
+                .spawn()
+                .unwrap(),
+        )
+    };
+    assert_eq!(start("1").0.wait().unwrap().code(), Some(1));
+    let _service = start("600000");
+    assert!(daemon::settles(|| {
+        let status = big_search(&home, &data, &["status"]).output().unwrap();
+        String::from_utf8_lossy(&status.stdout).contains("indexing failed")
+    }));
+}
+
+/// A session without a runtime directory (cron, `su`) searches the index.
+#[test]
+fn search_without_runtime_directory() {
+    let base = scratch::scratch_dir("bs-cli-no-runtime");
+    let (home, data) = (base.join("home"), base.join("data"));
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&data).unwrap();
+    fs::write(home.join("alpha.txt"), "zebra").unwrap();
+    run(&home, &data, &["reindex"]);
+    for args in [&["alpha"][..], &["content", "zebra"]] {
+        let output = big_search(&home, &data, args)
+            .env_remove("XDG_RUNTIME_DIR")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("alpha.txt"));
     }
 }

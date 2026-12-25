@@ -182,6 +182,14 @@ fn cli_exposes_origin_commands() {
     assert!(origin.contains("label: Created by Text Editor"), "{origin}");
     assert!(origin.contains("source_app: big-text-editor"), "{origin}");
 
+    // Read against the caller's folder, not the daemon's.
+    let relative = daemon::env_cmd(&["origin", "note.txt"], &home, &xdg_storage_home, &run)
+        .current_dir(home.join("docs"))
+        .output()
+        .unwrap();
+    let relative = String::from_utf8_lossy(&relative.stdout);
+    assert!(relative.contains("kind: app_created"), "{relative}");
+
     let query = run_stdout(&["--origin", "note"], &home, &xdg_storage_home, &run);
     assert!(query.contains("note.txt"), "{query}");
     assert!(query.contains("origin: Created by Text Editor"), "{query}");
@@ -192,4 +200,149 @@ fn cli_exposes_origin_commands() {
         capabilities.contains("file_origin_register"),
         "{capabilities}"
     );
+}
+
+/// A move keeps where the file came from, whatever is recorded at the name it
+/// takes, also after a rename nobody registered.
+#[test]
+fn registered_move_keeps_download_origin() {
+    let base = scratch::scratch_dir("bs-origin-move");
+    let (home, data, run) = (base.join("home"), base.join("data"), base.join("run"));
+    let docs = home.join("docs");
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::create_dir_all(&run).unwrap();
+    let sock = run.join("biglinux/indexd.sock");
+    let _daemon = serve(&home, &data, &run, &sock);
+    let request = |cmd: &str, fields: &str| {
+        send_daemon_request(&sock, &format!(r#"{{"v":2,"cmd":"{cmd}",{fields}}}"#))
+    };
+    let origin = |path: &Path| request("origin", &format!(r#""path":"{}""#, path.display()));
+    let register_move = |src: &Path, dst: &Path| {
+        let fields = format!(r#""src":"{}","dst":"{}""#, src.display(), dst.display());
+        let reply = request("register_move", &fields);
+        assert!(reply.contains(r#""kind":"ok""#), "{reply}");
+    };
+    let source = home.join("original.pdf");
+    std::fs::write(&source, "pdf").unwrap();
+
+    // The name it takes belonged to a file since deleted.
+    let taken = docs.join("r.pdf");
+    std::fs::write(&taken, "old").unwrap();
+    request(
+        "register_created",
+        &format!(r#""path":"{}","app_id":"big-text-editor""#, taken.display()),
+    );
+    let copied = home.join("copied.pdf");
+    std::fs::copy(&source, &copied).unwrap();
+    let fields = format!(
+        r#""src":"{}","dst":"{}""#,
+        source.display(),
+        copied.display()
+    );
+    request("register_copy", &fields);
+    // As a download is recorded, which replaces no record of another kind.
+    let changed = rusqlite::Connection::open(data.join("big-search/origin.sqlite"))
+        .unwrap()
+        .execute(
+            "UPDATE file_origin SET kind = 'web_download' WHERE path = ?1",
+            [copied.to_str().unwrap()],
+        );
+    assert_eq!(changed, Ok(1));
+    std::fs::rename(&copied, &taken).unwrap();
+    register_move(&copied, &taken);
+    assert!(
+        origin(&taken).contains("web_download"),
+        "{}",
+        origin(&taken)
+    );
+
+    // A rename nobody registered comes before the next move.
+    let renamed = docs.join("renamed.pdf");
+    std::fs::rename(&taken, &renamed).unwrap();
+    let last = docs.join("last.pdf");
+    std::fs::rename(&renamed, &last).unwrap();
+    register_move(&renamed, &last);
+    assert!(origin(&last).contains("web_download"), "{}", origin(&last));
+}
+
+/// Guards: privacy: what is recorded of where a file came from goes with the
+/// file: a new file under a deleted one's name has no origin, and a renamed
+/// file takes its own along. A save that deletes the original first keeps it.
+#[test]
+fn origin_leaves_with_its_file() {
+    let base = scratch::scratch_dir("bs-origin-departures");
+    let (home, data, run) = (base.join("home"), base.join("data"), base.join("run"));
+    let docs = home.join("docs");
+    std::fs::create_dir_all(docs.join("folder")).unwrap();
+    std::fs::create_dir_all(docs.join("moved")).unwrap();
+    std::fs::create_dir_all(&run).unwrap();
+    let names = [
+        "deleted.zip",
+        "saved.zip",
+        "renamed.zip",
+        "lost.zip",
+        "folder/below.zip",
+        "moved/below.zip",
+    ];
+    for name in names {
+        std::fs::write(docs.join(name), name).unwrap();
+    }
+    reindex(&home, &data, &run);
+    let sock = run.join("biglinux/indexd.sock");
+    let _daemon = KillOnDrop(
+        daemon::env_cmd(&["daemon"], &home, &data, &run)
+            .env("BIG_SEARCH_ORIGIN_WATCH", "1")
+            .spawn()
+            .unwrap(),
+    );
+    wait_socket(&sock);
+    let ask = |command: &str, name: &str| {
+        let path = docs.join(name);
+        send_daemon_request(
+            &sock,
+            &format!(r#"{{"v":2,"cmd":"{command}","path":"{}"}}"#, path.display()),
+        )
+    };
+    let has_origin = |name: &str| ask("origin", name).contains("app_created");
+    // The watches are placed once a change is indexed.
+    std::fs::write(docs.join("watched.zip"), "").unwrap();
+    assert!(daemon::settles(|| {
+        !daemon::query_paths(&sock, "name", "watched", &home)
+            .1
+            .is_empty()
+    }));
+    for name in names {
+        assert!(ask("register_created", name).contains(r#""kind":"ok""#));
+        assert!(has_origin(name), "{name}");
+    }
+
+    std::fs::remove_file(docs.join("deleted.zip")).unwrap();
+    std::fs::remove_file(docs.join("saved.zip")).unwrap();
+    std::fs::write(docs.join("saved.zip"), "saved again").unwrap();
+    std::fs::rename(docs.join("renamed.zip"), docs.join("kept.zip")).unwrap();
+    std::fs::rename(docs.join("lost.zip"), docs.join("lost-too.zip")).unwrap();
+    std::fs::remove_file(docs.join("lost-too.zip")).unwrap();
+    std::fs::rename(docs.join("folder"), base.join("elsewhere")).unwrap();
+    std::fs::rename(docs.join("moved"), docs.join("arrived")).unwrap();
+
+    let count = || -> i64 {
+        rusqlite::Connection::open(data.join("big-search/origin.sqlite"))
+            .unwrap()
+            .query_row("SELECT count(*) FROM file_origin", [], |row| row.get(0))
+            .unwrap()
+    };
+    assert!(
+        daemon::settles_within(Duration::from_secs(40), || count() == 3),
+        "{} records left",
+        count()
+    );
+    std::fs::create_dir_all(docs.join("folder")).unwrap();
+    std::fs::create_dir_all(docs.join("moved")).unwrap();
+    for name in names.into_iter().filter(|name| *name != "saved.zip") {
+        std::fs::write(docs.join(name), "another file").unwrap();
+        assert!(!has_origin(name), "{name}");
+    }
+    for name in ["saved.zip", "kept.zip", "arrived/below.zip"] {
+        assert!(has_origin(name), "{name}");
+    }
 }

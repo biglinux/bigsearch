@@ -267,6 +267,62 @@ fn type_filter_finds_videos_by_content() {
     );
 }
 
+/// A content hit's type comes from its name or inode where they settle it, and
+/// from the name index where only the bytes or the link's target tell it.
+#[test]
+fn content_hits_carry_their_type() {
+    let dir = crate::test_env::scratch_dir("lsearch-content-mime");
+    let mut stream = vec![0_u8; 188 * 4];
+    stream.iter_mut().step_by(188).for_each(|byte| *byte = 0x47);
+    let file = |name: &str, bytes: &[u8]| {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path.to_string_lossy().into_owned()
+    };
+    let read = file("recording", &stream);
+    let emptied = file("emptied", b"");
+    let link = dir.join("link");
+    std::os::unix::fs::symlink(&read, &link).unwrap();
+    let link = link.to_string_lossy().into_owned();
+    // `emptied` is left out of the name index: only its inode can type it.
+    let name = index_with("content-mime", &[&read, &link]);
+    let content = content_index_with(
+        "content-mime",
+        &[(&read, "acervo"), (&emptied, "acervo"), (&link, "acervo")],
+    );
+    let outcome = run_query(
+        QueryIndexes {
+            name: &name,
+            content: Some(&content),
+            catalogue: &no_catalogue(),
+        },
+        "acervo",
+        "content",
+        &Filter::default(),
+        &Page {
+            offset: 0,
+            limit: 10,
+        },
+        false,
+        None,
+    )
+    .unwrap();
+    let mut found: Vec<(&str, &str)> = outcome
+        .hits
+        .iter()
+        .map(|hit| (hit.name.as_str(), hit.mime.as_str()))
+        .collect();
+    found.sort_unstable();
+    assert_eq!(
+        found,
+        [
+            ("emptied", "application/x-zerosize"),
+            ("link", "video/mp2t"),
+            ("recording", "video/mp2t"),
+        ]
+    );
+}
+
 /// A folder is its type in the name index, so the index keeps folders, or
 /// leaves them out, in the name search and the listing alike.
 #[test]
@@ -467,6 +523,35 @@ fn a_page_counts_all_matches() {
     assert_eq!(outcome.next_offset, Some(5));
 }
 
+/// Guards: regression: a page of no hits, which any client can ask for,
+/// panicked the thread answering a content search.
+#[test]
+fn empty_page_still_counts() {
+    let paths = ["/n/nota a.txt", "/n/nota b.txt"];
+    let names = index_with("empty-page", &paths);
+    let content = content_index_with("empty-page", &paths.map(|path| (path, "nota")));
+    for mode in ["name", "content", "both"] {
+        let outcome = run_query(
+            QueryIndexes {
+                name: &names,
+                content: Some(&content),
+                catalogue: &no_catalogue(),
+            },
+            "nota",
+            mode,
+            &Filter::default(),
+            &Page {
+                offset: 0,
+                limit: 0,
+            },
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!((outcome.hits.len(), outcome.total), (0, 2), "{mode}");
+    }
+}
+
 /// Guards: regression: a content search filtered by folder after the
 /// candidate ceiling found nothing in a folder holding matches, silently.
 #[test]
@@ -479,7 +564,7 @@ fn ceiling_cut_reported_truncated() {
     let entries: Vec<(&str, &str)> = paths.iter().map(|p| (p.as_str(), p.as_str())).collect();
     let content = content_index_with("ceiling-cut", &entries);
     let names = index_with("ceiling-cut", &[]);
-    let content_page = |q: &str| {
+    let page = |q: &str, mode: &str, under: Option<&str>| {
         run_query(
             QueryIndexes {
                 name: &names,
@@ -487,9 +572,9 @@ fn ceiling_cut_reported_truncated() {
                 catalogue: &no_catalogue(),
             },
             q,
-            "content",
+            mode,
             &Filter {
-                under: Some("/home/u/b".into()),
+                under: under.map(str::to_string),
                 ..Default::default()
             },
             &Page {
@@ -501,8 +586,15 @@ fn ceiling_cut_reported_truncated() {
         )
         .unwrap()
     };
-    assert!(content_page("mango").truncated);
-    assert!(!content_page("kiwi").truncated);
+    for mode in ["content", "both"] {
+        assert!(page("mango", mode, Some("/home/u/b")).truncated, "{mode}");
+        assert!(!page("kiwi", mode, Some("/home/u/b")).truncated, "{mode}");
+    }
+    let unfiltered = page("mango", "both", None);
+    assert_eq!(
+        (unfiltered.total, unfiltered.truncated),
+        (CANDIDATE_CEILING, true)
+    );
 }
 
 /// A file found by name and by content is one hit and counts once.

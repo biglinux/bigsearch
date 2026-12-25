@@ -19,6 +19,45 @@ pub(crate) enum MountKind {
     Unknown,
 }
 
+/// Links followed while resolving a path by hand, as many as the kernel does.
+const MAX_LINKS: usize = 40;
+
+/// The real path of a source, under which its rows are stored. That of an
+/// unplugged one, whose folder is gone, is what its links and the folders still
+/// there make of it, so that its rows are known to be offline.
+pub(crate) fn resolved(path: &Path) -> PathBuf {
+    let (mut head, mut gone) = (path.to_path_buf(), PathBuf::new());
+    let mut links = 0;
+    loop {
+        if let Ok(real) = std::fs::canonicalize(&head) {
+            return if gone.as_os_str().is_empty() {
+                real
+            } else {
+                real.join(gone)
+            };
+        }
+        let Some(parent) = head.parent() else {
+            return path.to_path_buf();
+        };
+        if let Ok(target) = std::fs::read_link(&head)
+            && links < MAX_LINKS
+        {
+            links += 1;
+            head = parent.join(target);
+            continue;
+        }
+        let Some(name) = head.file_name() else {
+            return path.to_path_buf();
+        };
+        gone = if gone.as_os_str().is_empty() {
+            PathBuf::from(name)
+        } else {
+            Path::new(name).join(gone)
+        };
+        head = parent.to_path_buf();
+    }
+}
+
 /// Expand a base root set for symlink-aware scanning. The walk itself never
 /// follows symlinks, so deep links and loops are left alone. Only top-level links
 /// under a configured root are evaluated, and the target policy decides which
@@ -42,9 +81,7 @@ fn resolve_roots_with_mount_classifier(
     }
     let mut targets: Vec<PathBuf> = Vec::new();
     for root in base {
-        if let Ok(canon) = std::fs::canonicalize(root) {
-            targets.push(canon);
-        }
+        targets.push(resolved(root));
         let Ok(entries) = std::fs::read_dir(root) else {
             continue;
         };
@@ -57,12 +94,31 @@ fn resolve_roots_with_mount_classifier(
             // canonicalize resolves the link (and any chain) to a real path. The
             // walk still uses follow_links(false), so only these top-level
             // user-visible links are evaluated.
-            if let Ok(target) = std::fs::canonicalize(&path) {
+            if let Ok(target) = std::fs::canonicalize(&path)
+                && !(policy == SymlinkPolicy::PersonalLocal
+                    && (is_hidden_path(&path) || leads_to_hidden(&target, root)))
+            {
                 targets.extend(accepted_symlink_targets(&target, policy, &mount_kind_for));
             }
         }
     }
     prune_nested(targets)
+}
+
+/// Whether a hidden folder is on the way to `target`, past what it shares with
+/// the source `root` that links to it: hidden files stay out of the index, by
+/// whatever name they are reached.
+fn leads_to_hidden(target: &Path, root: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    let shared = target
+        .components()
+        .zip(resolved(root).components())
+        .take_while(|(a, b)| a == b)
+        .count();
+    target
+        .components()
+        .skip(shared)
+        .any(|part| part.as_os_str().as_bytes().starts_with(b"."))
 }
 
 fn accepted_symlink_targets(
@@ -83,15 +139,15 @@ fn personal_local_targets(target: &Path) -> Vec<PathBuf> {
     if is_rejected_system_target(target) {
         return Vec::new();
     }
+    if !looks_like_operating_system_root(target) {
+        return vec![target.to_path_buf()];
+    }
     let mut derived = windows_personal_targets(target);
     derived.extend(linux_home_targets(target));
-    if !derived.is_empty() {
-        return derived;
-    }
-    if looks_like_operating_system_root(target) {
-        return Vec::new();
-    }
-    vec![target.to_path_buf()]
+    // Whoever wrote the disk chose its links: one on the way would bring in a
+    // folder that none of these checks saw.
+    derived.retain(|dir| std::fs::canonicalize(dir).is_ok_and(|real| real == *dir));
+    derived
 }
 
 fn windows_personal_targets(target: &Path) -> Vec<PathBuf> {
@@ -157,8 +213,8 @@ fn is_windows_system_user_dir(path: &Path) -> bool {
 fn is_rejected_system_target(path: &Path) -> bool {
     let components = lowercase_components(path);
     if components
-        .windows(2)
-        .any(|pair| pair == ["users", "appdata"])
+        .windows(3)
+        .any(|parts| parts[0] == "users" && parts[2] == "appdata")
     {
         return true;
     }
@@ -295,6 +351,30 @@ mod tests {
     }
 
     #[test]
+    fn personal_policy_rejects_hidden_targets() {
+        let base = crate::test_env::scratch_dir("lsearch-hiddenlink");
+        let disk = base.join("disk");
+        std::fs::create_dir_all(&disk).unwrap();
+        for (link, target) in [
+            ("a", "home/.ssh"),
+            ("b", "home/.cfg/x"),
+            (".cache", "home/cache"),
+            ("c", "home/docs"),
+        ] {
+            std::fs::create_dir_all(base.join(target)).unwrap();
+            std::os::unix::fs::symlink(base.join(target), disk.join(link)).unwrap();
+        }
+        let roots = resolve_roots_with_mount_classifier(
+            std::slice::from_ref(&disk),
+            true,
+            SymlinkPolicy::PersonalLocal,
+            |_| MountKind::Local,
+        );
+        let base = std::fs::canonicalize(&base).unwrap();
+        assert_eq!(roots, [base.join("disk"), base.join("home/docs")]);
+    }
+
+    #[test]
     fn symlink_policy_takes_windows_user_dirs() {
         use std::os::unix::fs::symlink;
 
@@ -309,6 +389,7 @@ mod tests {
         std::fs::create_dir_all(windows.join("Users/Bruno/AppData")).unwrap();
         std::fs::create_dir_all(windows.join("Users/Public/Documents")).unwrap();
         symlink(&windows, home.join("windows")).unwrap();
+        symlink(windows.join("Users/Bruno/AppData"), home.join("programs")).unwrap();
 
         let roots = resolve_roots_with_mount_classifier(
             std::slice::from_ref(&home),
@@ -333,6 +414,44 @@ mod tests {
             !roots.contains(&win_root),
             "windows root rejected: {roots:?}"
         );
+    }
+
+    /// Guards: security refusal: a linked disk names no folder outside itself.
+    #[test]
+    fn linked_disk_cannot_redirect() {
+        use std::os::unix::fs::symlink;
+
+        let base = crate::test_env::scratch_dir("lsearch-redirect");
+        let base = std::fs::canonicalize(&base).unwrap();
+        let home = base.join("home");
+        let disk = base.join("disk");
+        for dir in [
+            "home/.ssh/keys",
+            "home/.cfg",
+            "disk/etc",
+            "disk/usr",
+            "disk/var",
+            "disk/home/ana",
+            "disk/Users/Ana",
+        ] {
+            std::fs::create_dir_all(base.join(dir)).unwrap();
+        }
+        symlink(home.join(".ssh"), disk.join("home/x")).unwrap();
+        symlink(home.join(".cfg"), disk.join("Users/Ana/Documents")).unwrap();
+        // The folder of the homes is a link itself.
+        let other = base.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        symlink(home.join(".ssh"), other.join("home")).unwrap();
+        symlink(&disk, home.join("disk")).unwrap();
+        symlink(&other, home.join("other")).unwrap();
+
+        let roots = resolve_roots_with_mount_classifier(
+            std::slice::from_ref(&home),
+            true,
+            SymlinkPolicy::PersonalLocal,
+            |_| MountKind::Local,
+        );
+        assert_eq!(roots, [disk.join("home/ana"), home, other]);
     }
 
     #[test]
@@ -404,7 +523,9 @@ mod tests {
         let home = base.join("home");
         let local_photos_target = base.join("DataDisk/Photos");
         std::fs::create_dir_all(&home).unwrap();
-        std::fs::create_dir_all(&local_photos_target).unwrap();
+        // Folders named as a system's are, on a disk that holds no system.
+        std::fs::create_dir_all(local_photos_target.join("home/reforma")).unwrap();
+        std::fs::create_dir_all(local_photos_target.join("Users/Ana/Documents")).unwrap();
         symlink(&local_photos_target, home.join("photos")).unwrap();
 
         let roots = resolve_roots_with_mount_classifier(
@@ -415,10 +536,8 @@ mod tests {
         );
         let canonical_local_photos_target = std::fs::canonicalize(&local_photos_target).unwrap();
 
-        assert!(
-            roots.contains(&canonical_local_photos_target),
-            "plain local data accepted: {roots:?}"
-        );
+        let home = std::fs::canonicalize(&home).unwrap();
+        assert_eq!(roots, [canonical_local_photos_target, home]);
     }
 
     #[test]

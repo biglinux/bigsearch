@@ -331,6 +331,35 @@ fn len_tracks_pending_overlaps_and_removals() {
     );
 }
 
+/// Guards: persisted data: a rebuild leaves the rows of an unplugged source, and
+/// no others: not those of a folder whose name only starts the same.
+#[test]
+fn clear_leaves_kept_folders() {
+    let dir = crate::test_env::scratch_dir("bs-state-clear-kept");
+    let file = dir.join("state.sqlite");
+    let mut state = State::empty(&file, NAME_NAMESPACE).unwrap();
+    for path in [
+        "/disk/a.txt",
+        "/disk/sub/b.txt",
+        "/disk0/c.txt",
+        "/home/d.txt",
+    ] {
+        state.set(Path::new(path), 1, 1);
+    }
+    state.persist().unwrap();
+    state.clear_except(&[PathBuf::from("/disk")]);
+    state.persist().unwrap();
+    assert_eq!(
+        State::load(&file, NAME_NAMESPACE)
+            .entries_after(None, 10)
+            .unwrap(),
+        [
+            (PathBuf::from("/disk/a.txt"), 1, 1),
+            (PathBuf::from("/disk/sub/b.txt"), 1, 1),
+        ]
+    );
+}
+
 #[test]
 fn on_disk_state_uses_wal_journal() {
     // tune_connection_for_low_memory switches to WAL; the default rollback
@@ -556,6 +585,29 @@ fn newest_page_uses_mtime_index() {
             .any(|step| step.contains("file_state_name_by_mtime")),
         "{steps:?}"
     );
+}
+
+/// Guards: persisted data: rows of a pass that failed name work the index never
+/// got.
+#[test]
+fn failed_pass_leaves_no_rows() {
+    let dir = crate::test_env::scratch_dir("lsearch-failed-pass");
+    let db = dir.join("state.sqlite");
+    let path = Path::new("/d/a.txt");
+    let mut state = State::open(&db, NAME_NAMESPACE).unwrap();
+    for (fails, kept) in [(true, false), (false, true)] {
+        let passed = state.scan_pass(|state| {
+            state.set(path, 1, 1);
+            state.persist()?;
+            anyhow::ensure!(!fails, "the walk failed");
+            Ok(())
+        });
+        assert_eq!(passed.is_err(), fails);
+        assert_eq!(
+            State::open(&db, NAME_NAMESPACE).unwrap().contains(path),
+            kept
+        );
+    }
 }
 
 #[test]

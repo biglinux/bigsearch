@@ -45,6 +45,28 @@ fn is_inline_element(name: &[u8]) -> bool {
     )
 }
 
+/// Whether `tag` names an element that ends the word before it.
+fn separates_words(tag: &[u8]) -> bool {
+    let name_start = tag
+        .iter()
+        .position(|&b| b != b'<' && b != b'/')
+        .unwrap_or(tag.len());
+    let name = &tag[name_start..];
+    let name = &name[..name
+        .iter()
+        .position(|b| !b.is_ascii_alphanumeric())
+        .unwrap_or(name.len())];
+    // No inline element's name is longer than the buffer.
+    let mut lowered = [0u8; 8];
+    let inline = name.len() <= lowered.len() && {
+        let lowered = &mut lowered[..name.len()];
+        lowered.copy_from_slice(name);
+        lowered.make_ascii_lowercase();
+        is_inline_element(lowered)
+    };
+    !name.is_empty() && !inline
+}
+
 /// Openings, lowercase, of the elements that end a line: a prefix, so `<h`
 /// also takes `<head>` and `<hr>`.
 const BLOCK_TAG_OPENINGS: &[&[u8]] = &[
@@ -54,6 +76,24 @@ const BLOCK_TAG_OPENINGS: &[&[u8]] = &[
 /// Elements whose content is not text, by opening and closing prefix,
 /// lowercase.
 const SKIPPED_ELEMENTS: [(&[u8], &[u8]); 2] = [(b"<script", b"</script"), (b"<style", b"</style")];
+
+/// Elements whose content holds no markup, by opening, cut to the bytes
+/// compared, and closing prefix, lowercase.
+const PLAIN_TEXT_ELEMENTS: [(&[u8], &[u8]); 2] =
+    [(b"<title", b"</title"), (b"<textare", b"</textarea")];
+
+/// Where the comment opened at `open` ends: past `-->` or `--!>`, whose dashes
+/// `<!--` may share, or at the end of the page when nothing closes it.
+fn comment_end(bytes: &[u8], open: usize) -> usize {
+    let dashes = open + 2;
+    memchr::memchr_iter(b'>', &bytes[dashes..])
+        .map(|i| dashes + i)
+        .find(|&end| {
+            let inside = &bytes[dashes..end];
+            inside.ends_with(b"--") || (inside.len() > 4 && inside.ends_with(b"--!"))
+        })
+        .map_or(bytes.len(), |end| end + 1)
+}
 
 /// First position of `needle` in `haystack`, ASCII case ignored. The first
 /// byte of `needle` has no case, so a byte search finds every candidate.
@@ -76,8 +116,24 @@ pub fn html_text(html: &str) -> String {
     // What is kept is cut from the page, so its length nearly always fits.
     let mut out = String::with_capacity(html.len());
     let mut at = 0;
+    // Where the title or text area being read ends: no comment opens inside.
+    let mut plain_until = 0;
     while let Some(open) = memchr::memchr(b'<', &bytes[at..]).map(|i| at + i) {
+        let is_comment = bytes[open..].starts_with(b"<!--");
+        // Only these open markup; any other `<` is text, as in `a < b`.
+        let is_markup = bytes
+            .get(open + 1)
+            .is_some_and(|&next| next.is_ascii_alphabetic() || matches!(next, b'/' | b'!' | b'?'));
+        if !is_markup || (is_comment && open < plain_until) {
+            out.push_str(&html[at..=open]);
+            at = open + 1;
+            continue;
+        }
         out.push_str(&html[at..open]);
+        if is_comment {
+            at = comment_end(bytes, open);
+            continue;
+        }
         let tag_end = memchr::memchr(b'>', &bytes[open..]).map_or(html.len(), |i| open + i + 1);
         let tag = &bytes[open..tag_end];
         // The tag's start, lowercased once: every opening compared fits in it,
@@ -94,30 +150,20 @@ pub fn html_text(html: &str) -> String {
                     .map_or(html.len(), |i| tag_end + i)
             })
         });
+        for (opening, closing) in PLAIN_TEXT_ELEMENTS {
+            // XHTML closes an empty one in its own tag.
+            if open >= plain_until && head.starts_with(opening) && !tag.ends_with(b"/>") {
+                plain_until = find_ignore_ascii_case(&bytes[tag_end..], closing)
+                    .map_or(html.len(), |i| tag_end + i);
+            }
+        }
         let block = BLOCK_TAG_OPENINGS
             .iter()
             .any(|opening| head.starts_with(opening));
-        let name_start = tag
-            .iter()
-            .position(|&b| b != b'<' && b != b'/')
-            .unwrap_or(tag.len());
-        let name = &tag[name_start..];
-        let name = &name[..name
-            .iter()
-            .position(|b| !b.is_ascii_alphanumeric())
-            .unwrap_or(name.len())];
-        // No inline element's name is longer than the buffer.
-        let mut lowered = [0u8; 8];
-        let inline = name.len() <= lowered.len() && {
-            let lowered = &mut lowered[..name.len()];
-            lowered.copy_from_slice(name);
-            lowered.make_ascii_lowercase();
-            is_inline_element(lowered)
-        };
         push_described_text(&html[open..tag_end], &mut out);
         if block {
             out.push('\n');
-        } else if skip_to.is_none() && !name.is_empty() && !inline {
+        } else if skip_to.is_none() && separates_words(tag) {
             // A table cell, a list or any other box ends the word before it.
             out.push(' ');
         }
@@ -176,6 +222,19 @@ pub(super) fn decode_entities(text: String) -> String {
     out
 }
 
+/// The code point a numeric reference stands for: pages written in Windows-1252
+/// number its characters by byte, and HTML reads 0x80 to 0x9F so.
+fn windows_1252_reference(code: u32) -> u32 {
+    const FROM_0X80: [u16; 32] = [
+        0x20AC, 0x81, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160,
+        0x2039, 0x0152, 0x8D, 0x017D, 0x8F, 0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013,
+        0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x9D, 0x017E, 0x0178,
+    ];
+    code.checked_sub(0x80)
+        .and_then(|at| FROM_0X80.get(at as usize))
+        .map_or(code, |&mapped| u32::from(mapped))
+}
+
 /// Pushes the character an entity's name or number (between `&` and `;`)
 /// stands for; false, pushing nothing, when it stands for none.
 fn push_entity(entity: &str, out: &mut String) -> bool {
@@ -184,13 +243,20 @@ fn push_entity(entity: &str, out: &mut String) -> bool {
         return true;
     }
     if let Some(number) = entity.strip_prefix('#') {
-        let code = match number.strip_prefix(['x', 'X']) {
-            Some(hex) => u32::from_str_radix(hex, 16).ok(),
-            None => number.parse().ok(),
+        let (digits, radix) = match number.strip_prefix(['x', 'X']) {
+            Some(hex) => (hex, 16),
+            None => (number, 10),
         };
-        let Some(c) = code.and_then(char::from_u32) else {
+        if digits.is_empty() || !digits.chars().all(|digit| digit.is_digit(radix)) {
             return false;
-        };
+        }
+        // HTML reads NUL, a surrogate and a number past Unicode as U+FFFD.
+        let c = u32::from_str_radix(digits, radix)
+            .ok()
+            .map(windows_1252_reference)
+            .filter(|&code| code != 0)
+            .and_then(char::from_u32)
+            .unwrap_or(char::REPLACEMENT_CHARACTER);
         out.push(c);
         return true;
     }

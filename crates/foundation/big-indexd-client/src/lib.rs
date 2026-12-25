@@ -316,7 +316,8 @@ pub enum RequestBody {
     /// Reconcile the sources with the catalogue without resuming: refused
     /// while indexing is paused.
     Rescan,
-    /// Read every catalogued folder from the start.
+    /// Read every catalogued folder from the start: refused while indexing is
+    /// paused.
     Rebuild,
     /// Index one path again.
     Reindex(ReindexRequest),
@@ -474,8 +475,8 @@ pub enum Reply {
     },
     /// A command that returns nothing was carried out; `pause`, `resume`,
     /// `rescan`, `rebuild` and `reindex` were queued for the watcher, which
-    /// carries them out after this reply. A pause that reaches it first drops
-    /// a queued rescan.
+    /// carries them out after this reply. A pause that reaches it first puts
+    /// off a queued rescan or rebuild until `resume`.
     Ok { v: u32 },
     /// The daemon refused the request; the client returns
     /// [`ClientError::Daemon`].

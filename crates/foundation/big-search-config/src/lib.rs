@@ -91,7 +91,8 @@ pub struct Defaults {
     pub office_max_mb: u64,
     /// Largest PDF read, in MiB. 0 reads any size.
     pub pdf_max_mb: u64,
-    /// Longest one PDF may take to read, in seconds, before it is skipped.
+    /// Seconds of work (CPU time at full clock) one PDF may take to read; the text
+    /// read by then is kept.
     pub pdf_timeout_secs: u64,
     /// How long a changed file is left alone before its text is read again, so
     /// a document being edited is not re-read on every save.
@@ -155,9 +156,9 @@ pub struct FileHistory {
     /// Keep earlier versions at all, where the filesystem supports it.
     pub enabled: bool,
     /// Most versions kept per document. A ceiling, not a target: the thinning
-    /// by age below usually keeps fewer.
+    /// by age below usually keeps fewer, and the last day takes at most half.
     pub keep_versions: u32,
-    /// Oldest version kept, in days.
+    /// Days a version is kept after a newer one replaced it.
     pub keep_days: u32,
     /// Most disk the whole history may hold, in GiB. `0` means "decide by the
     /// size of the disk": the smaller of a twentieth of it and 10 GiB.
@@ -280,7 +281,8 @@ pub struct SourceEntry {
     pub content: Option<bool>,
     /// Overrides [`Defaults::metadata`] for this folder.
     pub metadata: Option<bool>,
-    /// Overrides [`Defaults::follow_symlinks`] for this folder.
+    /// Overrides [`Defaults::follow_symlinks`] for this folder; on removable media
+    /// and network folders, only this one follows links.
     pub follow_symlinks: Option<bool>,
     /// Overrides [`Defaults::symlink_policy`] for this folder.
     pub symlink_policy: Option<SymlinkPolicy>,

@@ -3,25 +3,29 @@
 
 use super::*;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU8};
 
 pub(super) fn cmd_reindex(roots: &[String]) -> Result<()> {
-    // The daemon's lock: a running daemon holds the index writers and the state
-    // database, and the recovery below deletes index files from under them.
-    // Without a runtime directory no daemon can run, so there is nothing to
-    // exclude.
-    let _daemon_lock = match config::lock_path() {
-        Some(path) => Some(acquire_daemon_lock(&path)?.context(
-            "the big-search service is running; use `big-search rebuild` instead, \
-             or stop the service first",
-        )?),
-        None => None,
-    };
-    // Resolved before anything is deleted: a mistyped root must not empty the
-    // index, and a relative one would store paths only this folder can read.
+    // A running daemon holds the index writers and the state database, and the
+    // recovery below deletes index files from under them.
+    let index_lock = acquire_index_lock()?;
+    anyhow::ensure!(
+        !daemon_listens(),
+        "the big-search service is running; use `big-search rebuild` instead, \
+         or stop the service first"
+    );
+    let _index_lock = index_lock.context(
+        "another reindex is running, or the service is starting; try again when it is done",
+    )?;
+    // Resolved before anything is deleted: a mistyped or unreadable root must
+    // not empty the index, and a relative one would store paths only this folder can read.
     let explicit_roots = roots
         .iter()
-        .map(|root| std::fs::canonicalize(root).with_context(|| format!("reindex {root}")))
+        .map(|root| {
+            let folder = std::fs::canonicalize(root).with_context(|| format!("reindex {root}"))?;
+            std::fs::read_dir(&folder).with_context(|| format!("reindex {root}"))?;
+            Ok(folder)
+        })
         .collect::<Result<Vec<PathBuf>>>()?;
     throttle::lower_priority();
     settings::seed_config_template();
@@ -42,6 +46,7 @@ pub(super) fn cmd_reindex(roots: &[String]) -> Result<()> {
     } else {
         explicit_rebuild_plan(explicit_roots, &index, &mut content_index)?
     };
+    content::mark_older_readings_stale()?;
 
     let t0 = Instant::now();
     let mut name_writer = index::bulk_writer(&index)?;
@@ -61,7 +66,7 @@ pub(super) fn cmd_reindex(roots: &[String]) -> Result<()> {
     );
     let c = if settings::content_index_enabled() {
         if rebuild_content_from_state {
-            content::clear_content_state()?;
+            content::clear_content_state(&[])?;
         }
         let indexed = content::index_pending_catalog(&content_index)?;
         index::mark_content_state_synced(&config::content_index_dir())?;
@@ -128,7 +133,7 @@ fn reconcile_plan(
             crate::catalogue::NAME_NAMESPACE,
         )?;
         *content_index = index::recreate_content_on_disk(&config::content_index_dir())?;
-        content::clear_content_state()?;
+        content::clear_content_state(&[])?;
         state
     } else {
         ensure_content_state_matches_index(content_index)?;
@@ -159,12 +164,12 @@ fn explicit_rebuild_plan(
     writer.delete_all_documents()?;
     writer.commit()?;
     *content_index = index::recreate_content_on_disk(&config::content_index_dir())?;
-    content::clear_content_state()?;
+    content::clear_content_state(&[])?;
     Ok((explicit, state, false))
 }
 
 fn clear_content_sidecar(content_index: &tantivy::Index) -> Result<()> {
-    content::clear_content_state()?;
+    content::clear_content_state(&[])?;
     let mut writer = index::content_writer(content_index).context("content writer")?;
     writer.delete_all_documents()?;
     writer.commit().context("clear content index")?;
@@ -191,7 +196,7 @@ fn ensure_content_state_matches_index(content_index: &tantivy::Index) -> Result<
         log::warn!(
             "content index/state divergence detected: {indexed_content_documents} content docs for {cached_content_paths} cached paths; rebuilding content cache"
         );
-        content::clear_content_state()?;
+        content::clear_content_state(&[])?;
     }
     Ok(())
 }
@@ -222,56 +227,66 @@ fn self_cpu_ms() -> f64 {
     ms(usage.ru_utime) + ms(usage.ru_stime)
 }
 
-/// Take an exclusive, non-blocking advisory lock so exactly one daemon runs per
-/// user. Returns the held file on success (keep it alive for the daemon's life;
-/// the kernel releases the lock when the fd closes, including on crash), `None` if
-/// another daemon already holds it, `Err` only on an actual I/O failure.
-fn acquire_daemon_lock(path: &Path) -> Result<Option<std::fs::File>> {
-    if let Some(dir) = path.parent() {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .with_context(|| format!("create {}", dir.display()))?;
-    }
+/// Take the lock at [`config::lock_path`] without waiting: `None` when another
+/// process holds it. Keep the file open for as long as the indexes are used; the
+/// kernel releases the lock with it, also after a crash.
+fn acquire_index_lock() -> Result<Option<std::fs::File>> {
+    let path = config::lock_path();
     let file = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
-        .truncate(false) // lock target only; never written, so don't clobber it
-        .open(path)
-        .with_context(|| format!("open daemon lock {}", path.display()))?;
-    // SAFETY: flock on a freshly-opened valid fd; lock lifetime is tied to `file`.
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc == 0 {
-        return Ok(Some(file));
+        .truncate(false) // never written
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => {
+            Err(error).with_context(|| format!("lock {}", path.display()))
+        }
     }
-    let err = std::io::Error::last_os_error();
-    match err.raw_os_error() {
-        Some(libc::EWOULDBLOCK) => Ok(None), // another daemon holds the lock
-        _ => Err(anyhow::Error::new(err).context("flock daemon lock")),
-    }
+}
+
+/// Whether a daemon of this session accepts connections, as the kernel lists
+/// its socket: the unit lets the daemon connect to none. Asked beside the lock,
+/// which a daemon of an earlier version, still running after an upgrade, holds
+/// elsewhere.
+fn daemon_listens() -> bool {
+    /// `__SO_ACCEPTCON`, the flags of a socket that listens.
+    const LISTENS: &str = "00010000";
+    let Some(socket) = config::socket_path() else {
+        return false;
+    };
+    std::fs::read_to_string("/proc/net/unix").is_ok_and(|sockets| {
+        // Num: RefCount Protocol Flags Type St Inode Path
+        sockets.lines().any(|line| {
+            line.split_whitespace().nth(3) == Some(LISTENS)
+                && socket
+                    .to_str()
+                    .is_some_and(|path| line.ends_with(&format!(" {path}")))
+        })
+    })
 }
 
 pub(super) fn cmd_daemon() -> Result<()> {
     // Before anything is written: the data directory must not be readable by
     // other local accounts (it maps the user's whole home).
     config::ensure_private_data_dir().context("secure data directory")?;
-    // Single-instance guard: a second daemon must refuse, not steal the socket and
-    // deadlock the watcher on the Tantivy writer lock. Held for the whole run.
-    // No runtime directory means no private place for the socket and the lock.
+    // No runtime directory means no private place for the socket.
     // Serving from `/tmp` instead would put the index behind a socket any local
     // account can replace, so the service refuses to start at all.
-    let lock_path = config::lock_path()
+    let socket_path = config::socket_path()
         .context("this session has no XDG_RUNTIME_DIR; refusing to serve from /tmp")?;
-    let socket_path = config::socket_path().expect("runtime directory checked above");
-    let _daemon_lock = match acquire_daemon_lock(&lock_path)? {
-        Some(lock) => lock,
-        None => {
-            log::info!("another big-search daemon is already running; exiting");
-            return Ok(());
-        }
-    };
+    // A second daemon must refuse, not steal the socket and deadlock the watcher
+    // on the Tantivy writer lock. Held for the whole run.
+    let index_lock = acquire_index_lock()?;
+    if daemon_listens() {
+        log::info!("another big-search daemon is already running; exiting");
+        return Ok(());
+    }
+    // An error, so the unit starts again until the reindex is done.
+    let _index_lock =
+        index_lock.context("a reindex holds the indexes, or another daemon is starting")?;
     let mut index = index::open_or_create(&config::index_dir())?;
     let content_index = index::open_content_or_create(&config::content_index_dir())?;
     if !settings::content_index_enabled() {
@@ -290,7 +305,7 @@ pub(super) fn cmd_daemon() -> Result<()> {
         pending_content: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         unwatched_dirs: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
     };
-    stop_on_signal(control.commands.clone())?;
+    stop_on_signal(control.commands.clone(), control.activity.clone())?;
     // One versions store shared by the watcher (writes) and IPC (answers).
     let history = big_search::history::SharedHistory::new(big_search::history::History::open(
         &big_search_config::read().history,
@@ -314,7 +329,13 @@ pub(super) fn cmd_daemon() -> Result<()> {
     });
     spawn_watcher(&index, &content_index, &control, rx, &history, available)?;
     match mounts {
-        Ok((table, points)) => spawn_mount_watch(control.commands.clone(), started, table, points),
+        Ok((table, points)) => spawn_mount_watch(
+            control.commands.clone(),
+            control.activity.clone(),
+            started,
+            table,
+            points,
+        ),
         Err(e) => log::warn!("mounts are not followed: {e}"),
     }
 
@@ -341,7 +362,10 @@ const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// save heard in the last moments before a stop would never reach the
 /// versions worker, and the next start would take the file for one that
 /// arrived while nothing watched.
-fn stop_on_signal(commands: std::sync::mpsc::Sender<watch::WatchMessage>) -> Result<()> {
+fn stop_on_signal(
+    commands: std::sync::mpsc::Sender<watch::WatchMessage>,
+    activity: Arc<AtomicU8>,
+) -> Result<()> {
     let mut signals = signal_hook::iterator::Signals::new([
         signal_hook::consts::SIGTERM,
         signal_hook::consts::SIGINT,
@@ -352,7 +376,7 @@ fn stop_on_signal(commands: std::sync::mpsc::Sender<watch::WatchMessage>) -> Res
         .spawn(move || {
             if let Some(signal) = signals.forever().next() {
                 log::info!("stopping on signal {signal}");
-                stop(&commands, 0);
+                stop(&commands, &activity, 0);
             }
         })
         .context("start the stop thread")?;
@@ -361,11 +385,18 @@ fn stop_on_signal(commands: std::sync::mpsc::Sender<watch::WatchMessage>) -> Res
 
 /// Ask the watcher to apply what it heard and end the process with `status`;
 /// end it here after [`STOP_WAIT`] if the watcher has not.
-fn stop(commands: &std::sync::mpsc::Sender<watch::WatchMessage>, status: i32) -> ! {
-    // A watcher that is gone has already ended the process.
-    let _ = commands.send(watch::WatchMessage::Stop(status));
-    std::thread::sleep(STOP_WAIT);
-    log::warn!("the watcher did not stop within {STOP_WAIT:?}; exiting without it");
+fn stop(
+    commands: &std::sync::mpsc::Sender<watch::WatchMessage>,
+    activity: &AtomicU8,
+    status: i32,
+) -> ! {
+    let taken = commands.send(watch::WatchMessage::Stop(status)).is_ok();
+    // A watcher that took an earlier stop may still be saving versions; after a
+    // failure there is nothing to wait for.
+    if taken || activity.load(Ordering::Relaxed) != watch::ACTIVITY_FAILED {
+        std::thread::sleep(STOP_WAIT);
+        log::warn!("the watcher did not stop within {STOP_WAIT:?}; exiting without it");
+    }
     #[expect(
         clippy::exit,
         reason = "the service manager stops or restarts the unit with this status"
@@ -381,6 +412,7 @@ fn stop(commands: &std::sync::mpsc::Sender<watch::WatchMessage>, status: i32) ->
 /// new set.
 fn spawn_mount_watch(
     commands: std::sync::mpsc::Sender<watch::WatchMessage>,
+    activity: Arc<AtomicU8>,
     started: Vec<PathBuf>,
     mut table: mounts::MountTable,
     mut before: Vec<(PathBuf, u64)>,
@@ -403,7 +435,7 @@ fn spawn_mount_watch(
                     log::info!(
                         "a source came or went; stopping with status {EXIT_RESTART} for the service manager to start it again"
                     );
-                    stop(&commands, EXIT_RESTART);
+                    stop(&commands, &activity, EXIT_RESTART);
                 }
                 // The rules are compiled at a change inside a source: the
                 // watcher writes them at its start, after this thread began.
@@ -471,39 +503,44 @@ fn spawn_watcher(
     std::thread::Builder::new()
         .name("watcher".into())
         .spawn(move || {
-            let _watcher_exit_guard = WatcherExitGuard;
+            let _watcher_exit_guard = WatcherExitGuard {
+                activity: watch_activity.clone(),
+            };
             throttle::lower_priority();
-            let start = startup_sync(
+            let watched = startup_sync(
                 &available,
                 &watch_index,
                 &watch_content_index,
                 &watch_pending_content,
                 &watch_activity,
-            );
-            // Startup sync + first backfill batch allocate bulk writer arenas;
-            // return the freed pages before settling into the resident loop.
-            throttle::release_idle_memory();
-            match watch::run(
-                watch_index,
-                watch_content_index,
-                watch::WatchScope {
-                    roots: &start.roots,
-                    dirs: start.dirs,
-                    watch_list: start.watch_list,
-                    started: start.started,
-                    fingerprint: start.fingerprint,
-                },
-                start.state,
-                watch::WatchRuntime::new(
-                    watch_paused,
-                    watch_activity,
-                    watch_pending_content,
-                    watch_unwatched_dirs,
-                ),
-                inotify,
-                rx,
-                watch_history,
-            ) {
+            )
+            .and_then(|start| {
+                // Startup sync + first backfill batch allocate bulk writer arenas;
+                // return the freed pages before settling into the resident loop.
+                throttle::release_idle_memory();
+                watch::run(
+                    watch_index,
+                    watch_content_index,
+                    watch::WatchScope {
+                        roots: &start.roots,
+                        dirs: start.dirs,
+                        watch_list: start.watch_list,
+                        started: start.started,
+                        fingerprint: start.fingerprint,
+                    },
+                    start.state,
+                    watch::WatchRuntime::new(
+                        watch_paused,
+                        watch_activity,
+                        watch_pending_content,
+                        watch_unwatched_dirs,
+                    ),
+                    inotify,
+                    rx,
+                    watch_history,
+                )
+            });
+            match watched {
                 Ok(status) => {
                     log::info!("stopped; exiting with status {status}");
                     #[expect(
@@ -530,19 +567,18 @@ struct StartupSync {
 
 /// Find the folders to watch: the list the last run saved when it still
 /// applies, else a walk that reconciles the catalogue with the disk, prunes
-/// stale content and extracts the first content batch. Exits the process when
-/// the walk keeps failing.
+/// stale content and extracts the first content batch.
 fn startup_sync(
     available: &[&settings::Source],
     index: &tantivy::Index,
     content_index: &tantivy::Index,
     pending_content: &std::sync::atomic::AtomicU64,
     activity: &std::sync::atomic::AtomicU8,
-) -> StartupSync {
+) -> Result<StartupSync> {
     let started = std::time::SystemTime::now();
     let roots: Vec<PathBuf> = available.iter().map(|s| s.path.clone()).collect();
     log::debug!("scan sources: {roots:?}");
-    let fingerprint = run_fingerprint(&roots);
+    let fingerprint = run_fingerprint(&roots)?;
     // A removable disk or a network folder changes on other machines, where
     // folder times need not move (FAT and exFAT written by Windows). The scope
     // is compiled after run_fingerprint writes the rules it reads.
@@ -566,20 +602,18 @@ fn startup_sync(
         && let Some((dirs, last_started)) = trusted_saved_list(&watch_list, fingerprint, started)
     {
         log::info!("watching {} saved folders; no startup walk", dirs.len());
-        return StartupSync {
+        return Ok(StartupSync {
             roots,
             state,
             dirs: watch::StartDirs::Saved(dirs, last_started),
             watch_list,
             started,
             fingerprint,
-        };
+        });
     }
     // A start cut short during the walk must walk again, so a record that
     // cannot be dropped must not outlive this start.
-    if let Err(e) = watch::forget_saved_run(&watch_list) {
-        exit_for_restart(&e.context("forget the saved folders"));
-    }
+    watch::forget_saved_run(&watch_list).context("forget the saved folders")?;
     watch_list.clear();
     let (initial_watch_dirs, unread) = walk_at_start(
         index,
@@ -588,26 +622,28 @@ fn startup_sync(
         &mut state,
         pending_content,
         activity,
-    );
-    StartupSync {
+    )?;
+    Ok(StartupSync {
         roots,
         state,
         dirs: watch::StartDirs::Walked(initial_watch_dirs, unread),
         watch_list,
         started,
         fingerprint,
-    }
+    })
 }
 
 /// The fingerprint a run is recorded under: the sources, the effective ignore
 /// rules and the global git ignore file the walker honors too. `None` when the
 /// rules could not be written, and then the run records nothing.
-fn run_fingerprint(roots: &[PathBuf]) -> Option<i64> {
+fn run_fingerprint(roots: &[PathBuf]) -> Result<Option<i64>> {
     let rules = match scan::write_effective_ignore() {
         Ok(rules) => rules,
+        // With no rules written before, a walk would index what they exclude.
+        Err(e) if !config::effective_ignore().exists() => return Err(e.context("ignore rules")),
         Err(e) => {
             log::warn!("ignore file: {e:#}");
-            return None;
+            return Ok(None);
         }
     };
     let git_excludes = match ignore::gitignore::gitconfig_excludes_path() {
@@ -616,12 +652,12 @@ fn run_fingerprint(roots: &[PathBuf]) -> Option<i64> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => {
                 log::warn!("{}: {e}", path.display());
-                return None;
+                return Ok(None);
             }
         },
         None => Vec::new(),
     };
-    Some(watch::fingerprint(roots, &rules, &git_excludes))
+    Ok(Some(watch::fingerprint(roots, &rules, &git_excludes)))
 }
 
 /// The startup walk: reconcile the catalogue with the disk, prune stale
@@ -634,13 +670,10 @@ fn walk_at_start(
     state: &mut catalogue::State,
     pending_content: &std::sync::atomic::AtomicU64,
     activity: &std::sync::atomic::AtomicU8,
-) -> (Vec<PathBuf>, bool) {
-    let sync_outcome = match sync_with_retry(index, roots, state) {
-        Ok(sync_outcome) => sync_outcome,
-        // The index may be missing most of the catalogue: serving it silently
-        // is worse than a visible failure and a fresh attempt.
-        Err(e) => exit_for_restart(&e.context("sync failed after retries")),
-    };
+) -> Result<(Vec<PathBuf>, bool)> {
+    // The index may be missing most of the catalogue: going on from it silently
+    // is worse than a visible failure and a fresh attempt.
+    let sync_outcome = sync_with_retry(index, roots, state).context("sync failed after retries")?;
     log::debug!(
         "sync: {} changed files may need content",
         sync_outcome.content_candidates
@@ -654,7 +687,7 @@ fn walk_at_start(
     if let Err(e) = state.persist() {
         log::warn!("save the catalogue after the first content batch: {e:#}");
     }
-    (sync_outcome.visible_dirs, sync_outcome.unread)
+    Ok((sync_outcome.visible_dirs, sync_outcome.unread))
 }
 
 /// The saved folders and when their run started, when the record matches
@@ -669,16 +702,6 @@ fn trusted_saved_list(
         return None;
     }
     Some((saved_watch_dirs(watch_list)?, last_started))
-}
-
-/// End a start that cannot go on safely; systemd restarts the unit.
-fn exit_for_restart(error: &anyhow::Error) -> ! {
-    log::error!("{error:#}; exiting for restart");
-    #[expect(
-        clippy::exit,
-        reason = "systemd restarts the unit; nothing above owns a cleanup"
-    )]
-    std::process::exit(1)
 }
 
 /// Every folder of the saved list with its inode, in path order, or None when
@@ -717,6 +740,9 @@ fn startup_name_state(empty: bool, content_index: &tantivy::Index) -> catalogue:
     // the walk.
     if let Err(e) = ensure_content_state_matches_index(content_index) {
         log::warn!("check content index state: {e:#}");
+    }
+    if let Err(e) = content::mark_older_readings_stale() {
+        log::warn!("mark documents to read again: {e:#}");
     }
     let mut state = catalogue::State::load(
         &crate::config::state_db_path(),
@@ -813,17 +839,30 @@ fn open_query_readers() -> Result<(tantivy::IndexReader, tantivy::IndexReader)> 
     Ok((name_reader, content_reader))
 }
 
-struct WatcherExitGuard;
+/// Ends the daemon when its watcher thread does, a start or a panic that
+/// failed included, once searches were answered for [`watch::failure_wait`].
+struct WatcherExitGuard {
+    activity: std::sync::Arc<std::sync::atomic::AtomicU8>,
+}
 
 impl Drop for WatcherExitGuard {
     fn drop(&mut self) {
-        log::error!("watcher thread exited; terminating daemon");
+        let wait = watch::failure_wait();
+        log::error!("watcher thread exited; the daemon exits for restart in {wait:?}");
+        self.activity
+            .store(watch::ACTIVITY_FAILED, std::sync::atomic::Ordering::Relaxed);
         // The batch it failed on may be lost: the next start walks.
-        let watch_list =
-            catalogue::State::load(&config::state_db_path(), catalogue::WATCH_NAMESPACE);
-        if let Err(e) = watch::forget_saved_run(&watch_list) {
-            log::error!("forget the saved folders: {e:#}");
-        }
+        let forget_run = || {
+            let watch_list =
+                catalogue::State::load(&config::state_db_path(), catalogue::WATCH_NAMESPACE);
+            if let Err(e) = watch::forget_saved_run(&watch_list) {
+                log::error!("forget the saved folders: {e:#}");
+            }
+        };
+        forget_run();
+        std::thread::sleep(wait);
+        // Again: a disk full at the failure may have refused it.
+        forget_run();
         std::process::exit(1);
     }
 }

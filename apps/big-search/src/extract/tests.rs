@@ -1,3 +1,4 @@
+use super::epub::{MAX_EPUB_PARTS, epub_spine};
 use super::*;
 use std::io::Write;
 
@@ -32,7 +33,7 @@ fn readers_pass_over_fifo() {
             .unwrap();
         assert_eq!(text, "beta", "{}", opened.display());
     }
-    assert!(open_regular_with(&link, libc::O_NOFOLLOW).is_err());
+    assert!(open_regular_with(&link, libc::O_NOFOLLOW, OnLease::Fail).is_err());
     assert!(open_regular(&dir).is_none());
 }
 
@@ -110,6 +111,37 @@ fn html_page_indexed_as_text() {
     assert!(page.text.contains("Relatório"));
 }
 
+/// Expected values from the HTML standard: tag open state, comments and the
+/// numeric character reference table.
+#[test]
+fn html_comments_dropped_text_kept() {
+    for (html, text) in [
+        ("if a < b then <b>c</b>", "if a < b then c"),
+        ("1<2", "1<2"),
+        ("end <", "end <"),
+        ("x<!-- old <p>secret</p> text -->y", "xy"),
+        ("x<!-->y", "xy"),
+        ("x<!--->y", "xy"),
+        ("x<!-- never closed <p>y</p>", "x"),
+        ("don&#146;t &#x80;5 &#129;", "don\u{2019}t \u{20ac}5 \u{81}"),
+        ("a<!-- x --!>b", "ab"),
+        (
+            "<title>Using <!-- in HTML</title><p>body<!-- note -->",
+            "\nUsing <!-- in HTML\n\nbody",
+        ),
+        ("<textarea><!--</textarea>c", " <!-- c"),
+        ("<title/>a<!-- note -->b", "\nab"),
+        (
+            "&#0;&#xD800;&#x110000;&#99999999999;",
+            "\u{fffd}\u{fffd}\u{fffd}\u{fffd}",
+        ),
+        ("&#+65; &#x; &#;", "&#+65; &#x; &#;"),
+        ("&#159;&#160;&#127;", "\u{178}\u{a0}\u{7f}"),
+    ] {
+        assert_eq!(html_text(html), text, "{html}");
+    }
+}
+
 #[test]
 fn unclosed_script_hides_the_rest() {
     assert_eq!(html_text("<p>kept<script>a<script>b<style>c"), "\nkept");
@@ -156,9 +188,7 @@ fn text_file_and_binary_reject() {
 
 #[test]
 fn office_skips_oversized_input() {
-    let _lock = crate::test_env::ENV_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _lock = crate::test_env::env_lock();
     let dir = temporary_extract_dir("cap");
     let path = dir.join("huge.docx");
     let _cap = crate::test_env::EnvVarGuard::set("BIG_SEARCH_CONTENT_MAX_MB", "1");
@@ -170,9 +200,7 @@ fn office_skips_oversized_input() {
 
 #[test]
 fn text_skips_oversized_input() {
-    let _lock = crate::test_env::ENV_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _lock = crate::test_env::env_lock();
     let dir = temporary_extract_dir("textcap");
     let path = dir.join("huge.txt");
     let _cap = crate::test_env::EnvVarGuard::set("BIG_SEARCH_TEXT_MAX_MB", "1");
@@ -184,15 +212,34 @@ fn text_skips_oversized_input() {
 }
 
 /// An office archive in memory holding `parts`.
-fn office_zip(parts: &[(&str, &str)]) -> std::io::Cursor<Vec<u8>> {
+fn office_zip(parts: &[(&str, impl AsRef<[u8]>)]) -> std::io::Cursor<Vec<u8>> {
     let mut zw = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     for (name, body) in parts {
         zw.start_file(*name, stored_zip_options()).unwrap();
-        zw.write_all(body.as_bytes()).unwrap();
+        zw.write_all(body.as_ref()).unwrap();
     }
     let mut zip = zw.finish().unwrap();
     zip.set_position(0);
     zip
+}
+
+/// `zip` with every entry of `size` bytes declared as a deflate stream of them
+/// that inflates to nothing (the header fields of APPNOTE 4.3.7 and 4.3.12).
+fn declared_deflate(zip: std::io::Cursor<Vec<u8>>, size: u32) -> std::io::Cursor<Vec<u8>> {
+    let mut bytes = zip.into_inner();
+    for (signature, method_at) in [(b"PK\x03\x04", 8), (b"PK\x01\x02", 10)] {
+        let headers: Vec<usize> = memchr::memmem::find_iter(&bytes, signature).collect();
+        for header in headers {
+            let method = header + method_at;
+            let sizes = method + 10;
+            if bytes[sizes..sizes + 4] == size.to_le_bytes() {
+                bytes[method] = 8;
+                bytes[method + 6..method + 10].fill(0);
+                bytes[sizes + 4..sizes + 8].fill(0);
+            }
+        }
+    }
+    std::io::Cursor::new(bytes)
 }
 
 /// What the index reads from an office file, per ECMA-376: the runs of a
@@ -315,9 +362,7 @@ fn zip_entry_cap_refuses_one_more() {
 /// spent: a part past it is not read.
 #[test]
 fn archive_markup_budget_stops_reading() {
-    let _lock = crate::test_env::ENV_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _lock = crate::test_env::env_lock();
     let _cap = crate::test_env::EnvVarGuard::set("BIG_SEARCH_EXTRACT_MAX_MB", "1");
     let empty_rows = format!("<worksheet>{}</worksheet>", "<row/>".repeat(1 << 18));
     let last = r#"<worksheet><row><c t="inlineStr"><is><t>fim</t></is></c></row></worksheet>"#;
@@ -334,6 +379,20 @@ fn archive_markup_budget_stops_reading() {
         Some("fim\n")
     );
     assert_eq!(office_text_from_reader(office_zip(&parts), "xlsx"), None);
+
+    // Empty stored blocks, then an empty final one (RFC 1951): a part that
+    // yields nothing costs the budget its compressed size.
+    let mut nothing = [0, 0, 0, 0xff, 0xff].repeat((1 << 20) / 5);
+    nothing.extend_from_slice(&[3, 0]);
+    let size = u32::try_from(nothing.len()).unwrap();
+    let mut parts: Vec<(&str, &[u8])> = names[..5]
+        .iter()
+        .map(|n| (n.as_str(), nothing.as_slice()))
+        .collect();
+    parts.push((names[5].as_str(), last.as_bytes()));
+    let read = |parts| office_text_from_reader(declared_deflate(office_zip(parts), size), "xlsx");
+    assert_eq!(read(&parts[4..]).as_deref(), Some("fim\n"));
+    assert_eq!(read(&parts), None);
 }
 
 #[test]
@@ -405,6 +464,72 @@ fn epub_reads_spine_in_order() {
         first < second && text.contains("Uma noite destas…"),
         "{text:?}"
     );
+}
+
+/// A web page exported as a Word file, as web applications do.
+#[test]
+fn html_in_doc_reads_as_page() {
+    let dir = temporary_extract_dir("htmldoc");
+    let path = dir.join("relatorio.doc");
+    std::fs::write(
+        &path,
+        "\n<HTML xmlns:o=\"x\"><title>Notas</title><p>segredo</p></HTML>",
+    )
+    .unwrap();
+    let Described {
+        text,
+        declared_title,
+        ..
+    } = described(&path).unwrap();
+    assert_eq!(declared_title.as_deref(), Some("Notas"));
+    assert!(
+        text.contains("segredo") && !text.contains("xmlns"),
+        "{text:?}"
+    );
+}
+
+/// Programs save the zip formats under the old extensions, and downloads mix
+/// them: the parts tell the format.
+#[test]
+fn misnamed_office_document_read() {
+    let dir = temporary_extract_dir("misnamed-office");
+    let word = [("word/document.xml", "<w:p><w:t>segredo</w:t></w:p>")];
+    let sheet = [
+        ("xl/workbook.xml", "<workbook/>"),
+        ("xl/sharedStrings.xml", "<sst><si><t>segredo</t></si></sst>"),
+    ];
+    let writer = [("content.xml", "<text:p>segredo</text:p>")];
+    for (name, parts) in [
+        ("word.doc", &word[..]),
+        ("word.rtf", &word),
+        ("word.odt", &word),
+        ("sheet.docx", &sheet),
+        ("writer.doc", &writer),
+        ("writer.docx", &writer),
+    ] {
+        let path = dir.join(name);
+        std::fs::write(&path, office_zip(parts).into_inner()).unwrap();
+        assert_eq!(content(&path).as_deref(), Some("segredo\n"), "{name}");
+    }
+}
+
+/// Guards: bound: a spine naming one long file over and over costs that file
+/// once, and an endless one stops at the limit.
+#[test]
+fn epub_spine_is_bounded() {
+    let long = "a".repeat(10_000);
+    let repeated = "<itemref idref=\"c\"/>".repeat(5_000);
+    let package =
+        format!(r#"<package><item id="c" href="{long}"/><spine>{repeated}</spine></package>"#);
+    assert_eq!(epub_spine(package.as_bytes()).1, [long]);
+
+    let (mut items, mut refs) = (String::new(), String::new());
+    for i in 0..=MAX_EPUB_PARTS {
+        items.push_str(&format!(r#"<item id="c{i}" href="{i}.xhtml"/>"#));
+        refs.push_str(&format!(r#"<itemref idref="c{i}"/>"#));
+    }
+    let package = format!("<package>{items}<spine>{refs}</spine></package>");
+    assert_eq!(epub_spine(package.as_bytes()).1.len(), MAX_EPUB_PARTS);
 }
 
 #[test]
@@ -489,4 +614,27 @@ fn zip_entries_match_stored_bytes() {
     assert!(zip.by_name("Çü.xml").is_ok());
     assert!(zip_entry(&mut zip, "Çü.xml").is_err());
     assert!(zip_entry(&mut zip, "plain.xml").is_ok());
+}
+
+/// Bytes before the header do not make a document its own source.
+#[test]
+fn late_header_is_no_text() {
+    let dir = temporary_extract_dir("late-header");
+    let pdf = dir.join("scan.pdf");
+    std::fs::write(&pdf, "\n%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n").unwrap();
+    assert_eq!(content(&pdf), None);
+    let rtf = dir.join("letter.rtf");
+    std::fs::write(&rtf, "\n{\\rtf1 segredo}").unwrap();
+    assert_eq!(content(&rtf).as_deref().map(str::trim), Some("segredo"));
+}
+
+/// Guards: bound: looking for a repeated name compares it with every one before
+/// it, minutes of a CPU for a crafted element.
+#[test]
+fn repeated_attributes_read_plainly() {
+    let element = quick_xml::events::BytesStart::from_content(r#"c a="1" a="2" t="str""#, 1);
+    let names: Vec<_> = attributes(&element)
+        .map(|attribute| attribute.key.as_ref().to_owned())
+        .collect();
+    assert_eq!(names, ["a", "a", "t"]);
 }

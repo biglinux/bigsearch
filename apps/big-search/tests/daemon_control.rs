@@ -1,5 +1,5 @@
 //! Lifecycle commands over the v2 protocol: pause flips the reported state, resume
-//! clears it, rebuild walks the disk again.
+//! clears it, rebuild walks the disk again and is refused while paused.
 #![cfg(not(miri))]
 #![expect(
     clippy::unwrap_used,
@@ -64,23 +64,29 @@ fn pause_resume_rebuild_cycle() {
         "rescan ran on a paused daemon"
     );
     assert!(await_paused(&sock, true), "daemon did not report paused");
-    let rescan = env_cmd(&["rescan"], &home, &xdg_storage_home, &run)
+    for command in ["rescan", "rebuild"] {
+        let output = env_cmd(&[command], &home, &xdg_storage_home, &run)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{command} ran on a paused daemon");
+    }
+    // README: a pause stops indexing; searches still answer.
+    let search = env_cmd(&["conf"], &home, &xdg_storage_home, &run)
         .output()
         .unwrap();
-    assert!(!rescan.status.success(), "rescan ran on a paused daemon");
+    assert!(String::from_utf8_lossy(&search.stdout).contains("conf.txt"));
 
-    // A file written while paused produces no indexing; only the rebuild's
-    // walk can catalogue it.
+    // A file written while paused is catalogued by the walk of the resume.
     std::fs::write(home.join("docs/added.txt"), "beta").unwrap();
-    assert!(command_accepted(&sock, "rebuild"));
-    assert!(
-        await_indexed(&sock, before + 1),
-        "rebuild did not catalogue the file written while paused"
-    );
-
-    // Resume → status reports running again.
     assert!(command_accepted(&sock, "resume"));
     assert!(await_paused(&sock, false), "daemon did not report resumed");
+    assert!(
+        await_indexed(&sock, before + 1),
+        "resume did not catalogue the file written while paused"
+    );
+
+    assert!(command_accepted(&sock, "rebuild"));
+    assert!(await_indexed(&sock, before + 1), "rebuild lost a file");
 }
 
 /// Debug builds only: a release binary ignores the batch size this test sets.
@@ -419,14 +425,35 @@ impl PathMatrix {
         version_ids(&self.sock, &self.file(folder))
     }
 
+    /// Whether a version of `path` is kept, the state on disk included, which
+    /// the daemon does not list.
+    fn has_version(&self, path: &Path) -> bool {
+        rusqlite::Connection::open(self.data.join("big-search/history.sqlite"))
+            .and_then(|store| {
+                store.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM files f JOIN versions v ON v.file_id = f.id
+                      WHERE f.current_path = ?1)",
+                    [path.to_str().unwrap()],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap()
+    }
+
     /// Whether this disk keeps versions, said on stderr when it does not.
     fn keeps_versions(&self) -> bool {
         let saved = self.reply("save_version", &self.file("alias"));
         if saved["kind"] == "ok" {
             return true;
         }
-        let unavailable = self.reply("versions", &self.file("alias"))["unavailable"].clone();
-        assert_ne!(unavailable, "", "{saved}");
+        let listed = self.reply("versions", &self.file("alias"));
+        let unavailable = listed["unavailable"].as_str().unwrap_or_default();
+        assert!(!unavailable.is_empty(), "{saved} {listed}");
+        assert!(
+            std::env::var_os("HISTORY_TESTS_REQUIRED").is_none(),
+            "HISTORY_TESTS_REQUIRED is set and this disk keeps no versions: {}",
+            unavailable
+        );
         eprintln!("this disk keeps no versions ({unavailable}); test declared unsupported");
         false
     }
@@ -514,6 +541,57 @@ fn save_before_stop_kept() {
         kept.iter().all(|id| listed.contains(id)),
         "listed {kept:?} before the stop, {listed:?} after"
     );
+    let newest: String = rusqlite::Connection::open(matrix.data.join("big-search/history.sqlite"))
+        .unwrap()
+        .query_row(
+            "SELECT object FROM versions ORDER BY id DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let object = matrix.data.join("big-search/history/objects").join(newest);
+    assert_eq!(std::fs::read_to_string(object).unwrap(), "real saved");
+}
+
+/// Guards: disk use: a document in a work tree is left to git, and with
+/// `skip_git_repositories = false` only what its `.gitignore` names is.
+#[test]
+fn work_tree_documents_left_to_git() {
+    let mut matrix = PathMatrix::start("left-to-git");
+    if !matrix.keeps_versions() {
+        return;
+    }
+    let repo = matrix.docs.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(repo.join(".gitignore"), "draft.txt\n").unwrap();
+    // Saves are heard once the new folder is watched, and the worker takes them
+    // in order: the last one kept has passed the others.
+    let turn = Duration::from_secs(2);
+    std::thread::sleep(turn);
+    std::fs::write(repo.join("draft.txt"), "draft").unwrap();
+    std::fs::write(repo.join("code.txt"), "committed").unwrap();
+    std::thread::sleep(turn);
+    let plain = matrix.docs.join("plain.txt");
+    std::fs::write(&plain, "plain").unwrap();
+    assert!(settles(|| matrix.has_version(&plain)));
+    assert!(!matrix.has_version(&repo.join("draft.txt")));
+    assert!(!matrix.has_version(&repo.join("code.txt")));
+    // A restore overwrites the document, so its state is kept even there.
+    matrix.reply("save_version", &repo.join("code.txt"));
+    assert!(matrix.has_version(&repo.join("code.txt")));
+
+    std::fs::write(
+        matrix.data.join("cfg/big-search/config.toml"),
+        "[history]\nskip_git_repositories = false\nrespect_gitignore = true\n",
+    )
+    .unwrap();
+    matrix.restart();
+    std::thread::sleep(turn);
+    std::fs::write(repo.join("draft.txt"), "draft again").unwrap();
+    std::thread::sleep(turn);
+    std::fs::write(repo.join("later.txt"), "not committed").unwrap();
+    assert!(settles(|| matrix.has_version(&repo.join("later.txt"))));
+    assert!(!matrix.has_version(&repo.join("draft.txt")));
 }
 
 /// Guards: the person's CPU: the thread reading the sources' inotify
@@ -553,13 +631,18 @@ fn inotify_reader_runs_idle() {
     );
     let data_folder = xdg_storage_home.join("big-search");
     let index_folders = [data_folder.join("index"), data_folder.join("content-index")];
-    let readers = || sources_readers(pid, &index_folders);
+    // Asked once per try: a thread leaves the list while it handles an event.
+    let policies = || {
+        sources_readers(pid, &index_folders)
+            .into_iter()
+            .map(|tid| thread_policy(pid, tid))
+            .collect::<Vec<_>>()
+    };
     assert!(
-        settles(|| readers().len() == 1),
-        "not one thread reads the sources' watch: {:?}",
-        readers()
+        settles(|| policies() == [libc::SCHED_IDLE]),
+        "not one idle thread reads the sources' watch: {:?}",
+        policies()
     );
-    assert_eq!(thread_policy(pid, readers()[0]), libc::SCHED_IDLE);
     assert_eq!(thread_policy(pid, pid), libc::SCHED_OTHER);
 }
 

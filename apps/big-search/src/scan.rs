@@ -129,6 +129,15 @@ pub fn path_term(field: tantivy::schema::Field, path: &Path) -> Term {
     Term::from_field_text(field, &path.to_string_lossy())
 }
 
+/// Whether the index may hold a document for a path the catalogue does not, as
+/// a stop between their two commits leaves it. The writer keeps over 1 KB for
+/// each delete until its commit, so a walk of a cleared index sends none.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unrecorded {
+    MayExist,
+    Absent,
+}
+
 /// What a cache-aware reconcile actually touched. A metadata-only change (same
 /// path, new mtime/size, same day) updates the state cache and schedules
 /// content work without rewriting the name index at all: `index_changed`
@@ -257,8 +266,13 @@ pub fn visible_dirs(root: &Path) -> Vec<PathBuf> {
 /// committed.
 pub fn sync(writer: &mut IndexWriter, roots: &[PathBuf], state: &mut State) -> Result<SyncOutcome> {
     let f = crate::index::fields(writer.index())?;
+    let unrecorded = if writer.index().searchable_segment_metas()?.is_empty() {
+        Unrecorded::Absent
+    } else {
+        Unrecorded::MayExist
+    };
     let mut visible_dirs = Vec::new();
-    let outcome = reconcile_roots(writer, &f, state, roots, None, &mut |dir| {
+    let outcome = reconcile_roots(writer, &f, state, roots, None, unrecorded, &mut |dir| {
         visible_dirs.push(dir.to_path_buf())
     })?;
     state.persist()?;
@@ -278,9 +292,10 @@ pub(crate) fn reconcile_inline(
     f: &Fields,
     state: &mut State,
     roots: &[PathBuf],
+    unrecorded: Unrecorded,
     on_dir: &mut dyn FnMut(&Path),
 ) -> Result<ReconcileOutcome> {
-    reconcile_roots(writer, f, state, roots, None, on_dir)
+    reconcile_roots(writer, f, state, roots, None, unrecorded, on_dir)
 }
 
 /// The full pass limited to `folder`, a catalogued folder in scope: what left
@@ -301,7 +316,15 @@ pub(crate) fn reconcile_folder(
             .map(|source| source.path.clone())
             .filter(|source| source != folder && source.starts_with(folder)),
     );
-    reconcile_roots(writer, f, state, &roots, Some(folder), on_dir)
+    reconcile_roots(
+        writer,
+        f,
+        state,
+        &roots,
+        Some(folder),
+        Unrecorded::MayExist,
+        on_dir,
+    )
 }
 
 /// One pass over `roots`: walk the disk recording each entry's `(mtime, size)`,
@@ -310,19 +333,22 @@ pub(crate) fn reconcile_folder(
 /// `within`, only the catalogue rows below that folder are compared.
 /// `on_dir` gets every directory walked.
 ///
-/// The index is committed inside the pass, before the catalogue: a catalogue
-/// that ran ahead of the index would never report the difference again.
+/// The index is committed inside the pass, before the catalogue, also for what
+/// the caller had not saved yet: a catalogue that ran ahead of the index would
+/// never report the difference again.
 fn reconcile_roots(
     writer: &mut IndexWriter,
     f: &Fields,
     state: &mut State,
     roots: &[PathBuf],
     within: Option<&Path>,
+    unrecorded: Unrecorded,
     on_dir: &mut dyn FnMut(&Path),
 ) -> Result<ReconcileOutcome> {
     let mut outcome = ReconcileOutcome::default();
     let scope = Scope::compile();
     state.scan_pass(|state| {
+        let caller_unsaved = state.has_unsaved();
         // The comparison reads the catalogue as persisted.
         state.persist()?;
         state.begin_scan()?;
@@ -347,11 +373,11 @@ fn reconcile_roots(
                 if within.is_some_and(|folder| !path.starts_with(folder)) {
                     break 'pages;
                 }
-                apply_scan_change(writer, f, state, change, &mut outcome)?;
+                apply_scan_change(writer, f, state, change, unrecorded, &mut outcome)?;
                 persist_state_if_needed(state)?;
             }
         }
-        if outcome.index_changed {
+        if caller_unsaved || outcome.index_changed {
             writer.commit().context("commit reconcile")?;
         }
         Ok(())
@@ -434,6 +460,7 @@ fn apply_scan_change(
     f: &Fields,
     state: &mut State,
     change: ScanChange,
+    unrecorded: Unrecorded,
     outcome: &mut ReconcileOutcome,
 ) -> Result<()> {
     match change {
@@ -448,7 +475,10 @@ fn apply_scan_change(
                 // its name. Otherwise only content work is scheduled.
                 // The walk kept no metadata; only changed paths get here.
                 let md = std::fs::symlink_metadata(&path).ok();
-                upsert_path(writer, f, &path, md.as_ref())?;
+                if recorded.is_some() || unrecorded == Unrecorded::MayExist {
+                    delete_path(writer, f, &path);
+                }
+                add_name_only(writer, f, &path, md.as_ref())?;
                 outcome.index_changed = true;
             }
             state.set(&path, mtime, size);
@@ -469,7 +499,7 @@ fn apply_scan_change(
     Ok(())
 }
 
-fn retained_offline_roots() -> Vec<PathBuf> {
+pub(crate) fn retained_offline_roots() -> Vec<PathBuf> {
     crate::settings::sources()
         .all()
         .iter()
@@ -490,7 +520,7 @@ fn persist_state_if_needed(state: &mut State) -> Result<()> {
 mod tests {
     use super::*;
     use crate::index::{fields, open_or_create};
-    use crate::test_env::{ENV_LOCK, EnvVarGuard, scratch_dir};
+    use crate::test_env::{EnvVarGuard, env_lock, scratch_dir};
 
     fn name_hits(index: &tantivy::Index, query: &str) -> usize {
         let filter = big_indexd_client::Filter::default();
@@ -543,6 +573,66 @@ mod tests {
         delete_path(&writer, &f, &tree.join("sub/nested.md"));
         writer.commit().unwrap();
         assert_eq!(name_hits(&index, "nested"), 0);
+    }
+
+    /// Guards: persisted data: a pass that finds nothing of its own still
+    /// commits the name document behind a catalogue row it saves.
+    #[test]
+    fn pass_commits_callers_names() {
+        let base = scratch_dir("lsearch-scan-caller");
+        let tree = base.join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        let elsewhere = base.join("elsewhere.md");
+        std::fs::write(&elsewhere, b"x").unwrap();
+        let index = open_or_create(&base.join("idx")).unwrap();
+        let f = fields(&index).unwrap();
+        let mut writer = index.writer(15_000_000).unwrap();
+        let mut state =
+            State::empty(&base.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
+        upsert_path(&writer, &f, &elsewhere, None).unwrap();
+        state.set(&elsewhere, 1, 1);
+
+        let outcome = reconcile_folder(&mut writer, &f, &mut state, &tree, &mut |_| {}).unwrap();
+        assert!(!outcome.any());
+        drop(writer); // what a stop before the caller's own commit leaves
+        assert_eq!(name_hits(&index, "elsewhere"), 1);
+    }
+
+    /// Guards: recovery: a stop between the index commit and the catalogue's
+    /// leaves documents without rows, which the next walk writes again.
+    #[test]
+    fn walk_replaces_unrecorded_documents() {
+        let base = scratch_dir("lsearch-scan-unrecorded");
+        let tree = base.join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(tree.join("report.md"), b"x").unwrap();
+        let index = open_or_create(&base.join("idx")).unwrap();
+        for database in ["first.sqlite", "second.sqlite"] {
+            let mut writer = index.writer(15_000_000).unwrap();
+            let mut state =
+                State::empty(&base.join(database), crate::catalogue::NAME_NAMESPACE).unwrap();
+            sync(&mut writer, std::slice::from_ref(&tree), &mut state).unwrap();
+            let names = crate::index::document_count(&index.reader().unwrap());
+            assert_eq!(names, 1, "{database}");
+        }
+    }
+
+    /// Guards: persisted data: a rebuild clears what its writer had pending.
+    #[test]
+    fn clear_covers_uncommitted_documents() {
+        let base = scratch_dir("lsearch-scan-clear");
+        let index = open_or_create(&base.join("idx")).unwrap();
+        let f = fields(&index).unwrap();
+        let mut writer = index.writer(15_000_000).unwrap();
+        upsert_path(&writer, &f, Path::new("/committed.md"), None).unwrap();
+        writer.commit().unwrap();
+        upsert_path(&writer, &f, Path::new("/pending.md"), None).unwrap();
+        crate::index::delete_all_except(&writer, f.path, &[]).unwrap();
+        upsert_path(&writer, &f, Path::new("/after.md"), None).unwrap();
+        writer.commit().unwrap();
+        assert_eq!(name_hits(&index, "committed"), 0);
+        assert_eq!(name_hits(&index, "pending"), 0);
+        assert_eq!(name_hits(&index, "after"), 1);
     }
 
     #[test]
@@ -618,6 +708,89 @@ mod tests {
         assert!(report, "a file in an ignored folder came back");
         assert!(secret, "the worktree skipped the shared exclude file");
         assert!(!plain);
+    }
+
+    /// An unpacked archive can hold both files; a plain open of the FIFO waits
+    /// for a writer.
+    #[test]
+    fn fifo_commondir_passed_over() {
+        let base = scratch_dir("lsearch-scan-fifo-commondir");
+        std::fs::create_dir_all(base.join("g")).unwrap();
+        std::fs::write(base.join(".git"), "gitdir: g\n").unwrap();
+        crate::test_env::make_fifo(&base.join("g/commondir"));
+        let (answer, answered) = std::sync::mpsc::channel();
+        let file = base.join("notes.txt");
+        std::thread::spawn(move || answer.send(repo_ignored(&file, false)));
+        assert_eq!(
+            answered.recv_timeout(std::time::Duration::from_secs(20)),
+            Ok(false)
+        );
+    }
+
+    /// Git matches bytes, so a line in another encoding leaves the others in
+    /// force.
+    #[test]
+    fn ignore_file_bytes_and_size_bounded() {
+        let base = scratch_dir("lsearch-scan-ignore-bytes");
+        std::fs::create_dir(base.join(".git")).unwrap();
+        std::fs::write(base.join(".gitignore"), b"# n\xe3o\n*.key\r\n").unwrap();
+        assert!(repo_ignored(&base.join("a.key"), false));
+
+        // The rules before the limit apply; the line it cuts does not.
+        let mut long = b"*.key\n".to_vec();
+        long.extend(b"#\n".repeat(128 * 1024 - 4));
+        long.extend(b"*.txt\n");
+        std::fs::write(base.join(".gitignore"), long).unwrap();
+        assert!(repo_ignored(&base.join("a.key"), false));
+        assert!(!repo_ignored(&base.join("a.t"), false));
+        assert!(!repo_ignored(&base.join("a.txt"), false));
+        // The limit is for the whole path: a folder below adds nothing to it.
+        std::fs::create_dir(base.join("sub")).unwrap();
+        std::fs::write(base.join("sub/.gitignore"), "*.txt\n").unwrap();
+        assert!(!repo_ignored(&base.join("sub/a.txt"), false));
+        // Nor does another file of the same folder.
+        std::fs::create_dir(base.join(".git/info")).unwrap();
+        std::fs::write(base.join(".git/info/exclude"), "*.log\n").unwrap();
+        assert!(!repo_ignored(&base.join("a.log"), false));
+        // A clone inside owes nothing to the rules it does not follow.
+        std::fs::create_dir_all(base.join("clone/.git")).unwrap();
+        std::fs::write(base.join("clone/.gitignore"), "*.txt\n").unwrap();
+        assert!(repo_ignored(&base.join("clone/a.txt"), false));
+        std::fs::write(base.join(".gitignore"), "*.key\n").unwrap();
+        assert!(repo_ignored(&base.join("sub/a.txt"), false));
+    }
+
+    /// Guards: privacy: what an ignore file leaves out stays out while another
+    /// process holds a write lease on it.
+    #[test]
+    fn leased_gitignore_waited_for() {
+        let base = scratch_dir("lsearch-scan-leased-gitignore");
+        std::fs::create_dir(base.join(".git")).unwrap();
+        let rules = base.join(".gitignore");
+        std::fs::write(&rules, "*.key\n").unwrap();
+        let mut holder = crate::test_env::hold_write_lease(&rules);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            holder.kill().unwrap();
+            holder.wait().unwrap();
+        });
+        assert!(repo_ignored(&base.join("a.key"), false));
+        release.join().unwrap();
+    }
+
+    /// gitignore(5): git does not follow a link when it reads a `.gitignore`.
+    #[test]
+    fn linked_gitignore_left_unread() {
+        let base = scratch_dir("lsearch-scan-linked-gitignore");
+        std::fs::create_dir_all(base.join(".git")).unwrap();
+        std::fs::write(base.join("rules"), "\u{feff}*.txt\n*.md\n").unwrap();
+        std::os::unix::fs::symlink("rules", base.join(".gitignore")).unwrap();
+        assert!(!repo_ignored(&base.join("notes.txt"), false));
+        std::fs::remove_file(base.join(".gitignore")).unwrap();
+        std::fs::rename(base.join("rules"), base.join(".gitignore")).unwrap();
+        // A byte order mark is no part of the first rule.
+        assert!(repo_ignored(&base.join("notes.txt"), false));
+        assert!(repo_ignored(&base.join("notes.md"), false));
     }
 
     /// A Jujutsu repository with no `.git` is a work tree, as the `ignore`
@@ -788,7 +961,7 @@ mod tests {
 
     #[test]
     fn user_ignore_seed_keeps_edits() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = env_lock();
         let base = crate::test_env::scratch_dir("lsearch-ignore");
         let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.to_str().unwrap());
 
@@ -811,7 +984,7 @@ mod tests {
 
     #[test]
     fn default_ignore_prunes_build_dirs() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = env_lock();
         let base = scratch_dir("lsearch-default-ignore");
         let home = base.join("home");
         let config = base.join("config");
@@ -842,6 +1015,34 @@ mod tests {
             !paths.iter().any(|path| path.contains("/build/")),
             "build directories should be pruned: {paths:?}"
         );
+
+        // One `!` line of the user's brings a folder back with what it holds, a
+        // byte that is not UTF-8 spoils only its own line, and a byte order mark
+        // is no part of the first one.
+        std::fs::create_dir_all(home.join("Private/diary")).unwrap();
+        let user = crate::config::user_ignore();
+        std::fs::create_dir_all(user.parent().unwrap()).unwrap();
+        std::fs::write(
+            &user,
+            b"\xEF\xBB\xBFPrivate/\n# n\xe3o indexar\n!node_modules/\n",
+        )
+        .unwrap();
+        write_effective_ignore().unwrap();
+        let paths = visible_dirs(&home);
+        assert!(paths.contains(&home.join("project/node_modules/pkg")));
+        assert!(!paths.contains(&home.join("Private")), "{paths:?}");
+        assert!(
+            !paths.contains(&home.join("project/app/build")),
+            "{paths:?}"
+        );
+
+        // Rules that cannot be read are an error, never an empty list.
+        std::fs::remove_file(&user).unwrap();
+        std::fs::create_dir(&user).unwrap();
+        assert!(write_effective_ignore().is_err());
+        std::fs::remove_dir(&user).unwrap();
+        std::os::unix::fs::symlink("/nonexistent/ignore", &user).unwrap();
+        assert!(write_effective_ignore().is_err());
     }
 
     /// Guards: performance: makepkg's sources and staged package stay out of
@@ -849,7 +1050,7 @@ mod tests {
     /// and `!src/` in the personal rules brings one back.
     #[test]
     fn makepkg_build_dirs_left_out() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = env_lock();
         let base = scratch_dir("lsearch-makepkg");
         let home = base.join("home");
         let config = base.join("config");

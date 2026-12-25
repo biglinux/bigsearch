@@ -16,7 +16,6 @@ mod scratch;
 
 use daemon::*;
 use std::path::Path;
-use std::thread::sleep;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// A restart watches the saved folders without walking: a file rewritten in
@@ -358,6 +357,58 @@ fn removable_source_walks_at_start() {
     let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
+/// Guards: persisted data: a rebuild keeps what is recorded of an unplugged
+/// source, which no walk can read again until it is back.
+#[test]
+fn rebuild_keeps_unplugged_source() {
+    let sandbox = Sandbox::new("bs-rebuild-unplugged");
+    // Below the home source, and a neighbor whose name sorts right after it.
+    let disk = sandbox.home.join("disk");
+    let neighbor = sandbox.home.join("disk0");
+    std::fs::create_dir_all(disk.join("sub")).unwrap();
+    std::fs::create_dir_all(&neighbor).unwrap();
+    std::fs::write(disk.join("sub/onusb.txt"), "zebra").unwrap();
+    std::fs::write(neighbor.join("stale.txt"), "giraffe").unwrap();
+    let config = sandbox.data.join("cfg/big-search/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "[defaults]\ncontent_cooldown_secs = 0\n\n[[source]]\npath = \"{}\"\n\n[[source]]\npath = \"{}\"\nremovable = true\n",
+            sandbox.home.display(),
+            disk.display()
+        ),
+    )
+    .unwrap();
+    let content_hits = |word: &str| query_paths(&sandbox.sock, "content", word, &sandbox.home).0;
+    let daemon = sandbox.start();
+    assert!(
+        settles(|| content_hits("zebra") == 1 && content_hits("giraffe") == 1),
+        "first start did not read the files"
+    );
+    sandbox.stop(daemon);
+
+    std::fs::rename(disk.join("sub"), sandbox.base.join("unplugged")).unwrap();
+    // Of the same size and time, so only a rebuild reads it.
+    let stale = neighbor.join("stale.txt");
+    let recorded = std::fs::metadata(&stale).unwrap().modified().unwrap();
+    std::fs::write(&stale, "buffalo").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&stale)
+        .unwrap()
+        .set_modified(recorded)
+        .unwrap();
+    let _daemon = sandbox.start();
+    assert!(sandbox.await_idle());
+    assert_eq!(content_hits("buffalo"), 0);
+    assert!(command_accepted(&sandbox.sock, "rebuild"));
+    assert!(settles(|| content_hits("buffalo") == 1));
+    assert_eq!(sandbox.name_hits("onusb"), 1);
+    assert_eq!(sandbox.name_hits("stale"), 1);
+    assert_eq!(content_hits("zebra"), 1);
+}
+
 /// A source removed from the settings leaves the index and the saved folder
 /// list at the next start.
 #[test]
@@ -420,40 +471,6 @@ fn catch_up_skips_watched_subtrees() {
     sandbox.await_docs_watched();
     assert_eq!(sandbox.name_hits("added"), 1);
     assert_eq!(sandbox.catalogued_size(&inner), Some(5));
-    let _ = std::fs::remove_dir_all(&sandbox.base);
-}
-
-/// A rebuild while paused records no run: events are dropped while paused, so
-/// the next start walks.
-#[test]
-fn rebuild_while_paused_records_nothing() {
-    let sandbox = Sandbox::new("bs-paused-rebuild");
-    // Out of `docs`, whose time the restart's catch-up must find unchanged.
-    let side = sandbox.home.join("side");
-    std::fs::create_dir(&side).unwrap();
-    sandbox.age_folders();
-    let first = sandbox.docs.join("first.txt");
-    let daemon = sandbox.start();
-    assert!(settles(|| sandbox.run_recorded()), "the run never recorded");
-    assert!(command_accepted(&sandbox.sock, "pause"));
-    let during = side.join("during.txt");
-    std::fs::write(&during, "beta").unwrap();
-    assert!(command_accepted(&sandbox.sock, "rebuild"));
-    assert!(
-        settles(|| sandbox.catalogued_size(&during).is_some()),
-        "the rebuild did not finish"
-    );
-    // The rebuild records its run, when it does, right after the catalogue.
-    sleep(Duration::from_millis(300));
-    std::fs::write(&first, "alphabet").unwrap();
-    drop(daemon);
-    let _ = std::fs::remove_file(&sandbox.sock);
-
-    let _daemon = sandbox.start();
-    assert!(
-        settles(|| sandbox.catalogued_size(&first) == Some(8)),
-        "the start after a paused rebuild did not walk"
-    );
     let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 

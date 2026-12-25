@@ -1,11 +1,11 @@
 //! Background content pass: extract text from eligible files with a small throttled
 //! worker pool, then enrich the (already name-indexed) docs with a `body` field.
 //! Workers run extraction concurrently; a single writer applies the results.
-use crate::content_dedupe::{ContentClaim, ContentSignatures};
 use crate::index::{ContentFields, content_fields};
 use crate::{catalogue, extract, throttle};
 use anyhow::{Context, Result};
 use std::collections::BTreeSet;
+use std::io::ErrorKind::{NotADirectory, NotFound};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -77,9 +77,10 @@ pub type CatalogCursor = Option<String>;
 ///
 /// [`prune_orphaned_content`] cannot find these: it is driven by content state
 /// rows, and [`clear_content_state`] (called among others by the daemon's own
-/// startup when the name index is empty) wipes every row while leaving the
-/// documents in place. From then on nothing references them, no bookkeeping can
-/// see them, and they answer content searches with files that are gone.
+/// startup when the name index is empty) drops the rows outside the folders it
+/// keeps while leaving the documents in place. From then on nothing references
+/// them, no bookkeeping can see them, and they answer content searches with
+/// files that are gone.
 ///
 /// Walks every live document, so this is a startup repair, not a per-pass step.
 ///
@@ -356,21 +357,15 @@ pub(crate) fn index_content_limited_with_writer(
     }
 
     let queue = Arc::new(Mutex::new(files.into_iter()));
-    let signatures = dedupe_content_enabled().then(|| {
-        Arc::new(Mutex::new(ContentSignatures::load(
-            crate::config::content_signature_path(),
-        )))
-    });
     // Bounded channel: workers block when the writer falls behind, so extracted
     // bodies never pile up unboundedly in memory (backpressure).
     let (tx, rx) = mpsc::sync_channel::<ContentResult>(content_channel_capacity());
     let mut workers = Vec::new();
     for _ in 0..default_workers() {
         let queue = queue.clone();
-        let signatures = signatures.clone();
         let tx = tx.clone();
         workers.push(std::thread::spawn(move || {
-            run_extraction_worker(&queue, signatures.as_deref(), &tx)
+            run_extraction_worker(&queue, &tx)
         }));
     }
     drop(tx); // close channel once all workers finish
@@ -382,15 +377,6 @@ pub(crate) fn index_content_limited_with_writer(
         // its list with it, as it already took the file it was reading.
         busy.extend(w.join().unwrap_or_default());
     }
-    if let Some(signatures) = signatures {
-        let mut signatures = signatures.lock().expect("signature lock");
-        // Copies of text their representative has lost: forgotten, so
-        // the next pass reads them.
-        for path in signatures.take_released() {
-            content_state.remove(&path);
-        }
-        signatures.persist()?;
-    }
     content_state.persist()?;
     Ok(BatchRead { indexed, busy })
 }
@@ -400,7 +386,6 @@ pub(crate) fn index_content_limited_with_writer(
 /// busy; returns the files it found busy.
 fn run_extraction_worker(
     queue: &Mutex<std::vec::IntoIter<PathBuf>>,
-    signatures: Option<&Mutex<ContentSignatures>>,
     tx: &mpsc::SyncSender<ContentResult>,
 ) -> Vec<PathBuf> {
     throttle::lower_priority();
@@ -416,34 +401,30 @@ fn run_extraction_worker(
             continue;
         };
         let (mtime, size) = catalogue::meta_pair(&metadata);
+        let mut unreadable = false;
         // Only a regular file is read: a link would duplicate its target's body.
         // The descriptor is held through the extraction: while it is open no
         // other process can take a write lease, so no reader below skips the file.
-        let body = match extract::open_regular_with(&path, libc::O_NOFOLLOW) {
-            Ok(_lease_bar) => {
-                let duplicate = signatures.is_some_and(|signatures| {
-                    matches!(
-                        signatures
-                            .lock()
-                            .expect("signature lock")
-                            .claim(&path, size),
-                        ContentClaim::Duplicate
-                    )
-                });
-                if duplicate { None } else { extract_body(&path) }
-            }
+        let body = match extract::open_regular_with(&path, libc::O_NOFOLLOW, extract::OnLease::Fail)
+        {
+            Ok(_lease_bar) => extract_body(&path),
             // No result: the file stays pending and a later pass reads it.
             Err(extract::Unopened::Busy) => {
                 busy.push(path);
                 continue;
             }
-            Err(extract::Unopened::Refused) => None,
+            Err(extract::Unopened::NotAFile) => None,
+            Err(extract::Unopened::Unreadable) => {
+                unreadable = true;
+                None
+            }
         };
         let _ = tx.send(ContentResult {
             path,
             mtime,
             size,
             body,
+            unreadable,
         });
     }
     busy
@@ -496,6 +477,11 @@ fn write_content_results(
             upsert_with_body(writer, f, &result.path, &body)?;
             indexed += 1;
             uncommitted = true;
+        } else if !result.unreadable {
+            // What it held before must not answer for it. Without a row there
+            // was most likely no document, and the delete waits for a commit.
+            writer.delete_term(crate::scan::path_term(f.path, &result.path));
+            uncommitted |= content_state.contains(&result.path);
         }
         content_state.set(&result.path, result.mtime, result.size);
         since_checkpoint += 1;
@@ -512,10 +498,6 @@ fn write_content_results(
         writer.commit().context("commit content")?;
     }
     Ok(indexed)
-}
-
-fn dedupe_content_enabled() -> bool {
-    crate::settings::env_bool("BIG_SEARCH_DEDUP_CONTENT").unwrap_or(false)
 }
 
 /// One pending backfill batch selected from the complete name catalogue without
@@ -672,12 +654,58 @@ pub(crate) fn mark_content_stale(path: &Path) -> Result<()> {
     content_state.persist()
 }
 
-/// Forgets every content state row, so every file is extracted again.
+/// Raised when the readers find text in documents of [`REREAD_EXTENSIONS`] that
+/// they missed before, so that a start reads those again, once.
+const READERS_VERSION: i64 = 1;
+const READERS_VERSION_KEY: &str = "content_readers_version";
+const REREAD_EXTENSIONS: [&str; 13] = [
+    "doc", "docx", "eml", "epub", "htm", "html", "odp", "ods", "odt", "pptx", "rtf", "xhtml",
+    "xlsx",
+];
+
+/// Marks the documents an older version's readers may have read badly, for the
+/// content pass to read again. Each keeps answering searches with the text it
+/// has until then.
+///
+/// # Errors
+///
+/// Returns an error when the content state cannot be read or written.
+pub fn mark_older_readings_stale() -> Result<()> {
+    const PAGE: usize = 2048;
+    let mut content_state = catalogue::State::open(
+        &crate::config::state_db_path(),
+        crate::catalogue::CONTENT_NAMESPACE,
+    )?;
+    if content_state.meta(READERS_VERSION_KEY)? == Some(READERS_VERSION) {
+        return Ok(());
+    }
+    let (stale_mtime, stale_size) = STALE_CONTENT;
+    let mut after = None;
+    loop {
+        let page = content_state.entries_after(after.as_deref(), PAGE)?;
+        for (path, _, _) in &page {
+            if extract::ext_of(path).is_some_and(|ext| REREAD_EXTENSIONS.contains(&ext.as_str())) {
+                content_state.set(path, stale_mtime, stale_size);
+            }
+        }
+        content_state.persist()?;
+        match page.last() {
+            Some((last, _, _)) if page.len() == PAGE => {
+                after = Some(last.to_string_lossy().into_owned());
+            }
+            _ => break,
+        }
+    }
+    content_state.set_meta(READERS_VERSION_KEY, Some(READERS_VERSION))
+}
+
+/// Forgets every content state row but those of the folders `kept` and below,
+/// so every other file is extracted again.
 ///
 /// # Errors
 ///
 /// Returns an error when the content state cannot be cleared.
-pub fn clear_content_state() -> Result<()> {
+pub fn clear_content_state(kept: &[PathBuf]) -> Result<()> {
     // These rows are the only thing referencing the content documents, so
     // dropping them is exactly what strands documents. Re-arm the sweep.
     crate::index::clear_unreferenced_pruned(&crate::config::content_index_dir());
@@ -685,11 +713,8 @@ pub fn clear_content_state() -> Result<()> {
         &crate::config::state_db_path(),
         crate::catalogue::CONTENT_NAMESPACE,
     );
-    content_state.clear();
-    content_state.persist()?;
-    let mut signatures = ContentSignatures::load(crate::config::content_signature_path());
-    signatures.clear();
-    signatures.persist()
+    content_state.clear_except(kept);
+    content_state.persist()
 }
 
 pub fn daemon_batch_limit() -> usize {
@@ -766,9 +791,18 @@ struct CatalogSelection {
     deferred: Vec<PathBuf>,
     soonest_retry_secs: Option<i64>,
     non_candidates: Vec<(PathBuf, i64, u64)>,
+    /// Unplugged sources, read at the first path that is not there.
+    offline: std::cell::OnceCell<Vec<PathBuf>>,
 }
 
 impl CatalogSelection {
+    fn is_offline(&self, path: &Path) -> bool {
+        self.offline
+            .get_or_init(crate::scan::retained_offline_roots)
+            .iter()
+            .any(|root| path.starts_with(root))
+    }
+
     fn new(limit: usize, byte_limit: u64, after: CatalogCursor, min_change_age: Duration) -> Self {
         let now_epoch_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -786,6 +820,7 @@ impl CatalogSelection {
             deferred: Vec::new(),
             soonest_retry_secs: None,
             non_candidates: Vec::new(),
+            offline: std::cell::OnceCell::new(),
         }
     }
 
@@ -811,8 +846,15 @@ impl CatalogSelection {
         // does, so `$HOME` itself would sit inside the edit cooldown; a FIFO
         // blocks the worker that opens it, and with it the whole pass.
         let settled = match std::fs::symlink_metadata(&path) {
-            Err(_) => true, // gone before the pass reached it
             Ok(md) => !md.is_file(),
+            Err(e) if matches!(e.kind(), NotFound | NotADirectory) && !self.is_offline(&path) => {
+                true // gone before the pass reached it
+            }
+            // Out of reach, not gone: a row would say it was read.
+            Err(_) => {
+                self.after = Some(path_key);
+                return true;
+            }
         };
         if !is_extraction_candidate(&path) || settled {
             self.after = Some(path_key);
@@ -933,7 +975,7 @@ fn estimated_read_bytes(path: &Path, size: u64) -> u64 {
     }
 }
 
-fn is_extraction_candidate(path: &Path) -> bool {
+pub(crate) fn is_extraction_candidate(path: &Path) -> bool {
     let (do_content, do_metadata) = crate::settings::policy_for(path);
     (do_content && extract::is_content_path(path))
         || (do_metadata && crate::meta::is_meta_candidate(path))
@@ -944,6 +986,9 @@ struct ContentResult {
     mtime: i64,
     size: u64,
     body: Option<String>,
+    /// It could not be opened, which says nothing of its text: what was read
+    /// before stays.
+    unreadable: bool,
 }
 
 /// Replace a content doc with one carrying path + body.

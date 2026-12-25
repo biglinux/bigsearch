@@ -7,7 +7,6 @@ use big_search::{
 };
 
 use anyhow::{Context, Result};
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Instant;
@@ -228,13 +227,22 @@ fn main() -> Result<()> {
         Some("register-copy") => cmd_register_copy(&args[1..]),
         Some("register-move") => cmd_register_move(&args[1..]),
         Some("register-derived") => cmd_register_derived(&args[1..]),
-        Some("daemon") => cmd_daemon(),
-        Some("status") => cmd_status(),
-        Some("capabilities") => cmd_capabilities(),
-        Some("pause") => cmd_lifecycle("pause"),
-        Some("resume") => cmd_lifecycle("resume"),
-        Some("rescan") => cmd_lifecycle("rescan"),
-        Some("rebuild") => cmd_lifecycle("rebuild"),
+        Some(
+            command @ ("daemon" | "status" | "capabilities" | "pause" | "resume" | "rescan"
+            | "rebuild"),
+        ) => match &args[1..] {
+            [] => match command {
+                "daemon" => cmd_daemon(),
+                "status" => cmd_status(),
+                "capabilities" => cmd_capabilities(),
+                lifecycle => cmd_lifecycle(lifecycle),
+            },
+            [help] if help == "-h" || help == "--help" => {
+                print_usage();
+                Ok(())
+            }
+            [extra, ..] => anyhow::bail!("`big-search {command}` takes no argument: {extra}"),
+        },
         Some("content") => cmd_search(&args[1..], "content"),
         Some("both") => cmd_search(&args[1..], "both"),
         _ => cmd_search(&args, "name"),
@@ -251,7 +259,8 @@ struct Search {
     query: String,
 }
 
-fn parse_query(tokens: &[String]) -> Search {
+/// The search flags in `tokens`; an error for one without the value it needs.
+fn parse_query(tokens: &[String]) -> Result<Search> {
     let mut limit = 100_000usize; // effectively uncapped; -n N to cap
     let mut pages = false;
     let mut include_origin = false;
@@ -262,18 +271,23 @@ fn parse_query(tokens: &[String]) -> Search {
     while let Some(t) = it.next() {
         match t.as_str() {
             "-n" | "--limit" => {
-                if let Some(n) = it.next().and_then(|v| v.parse().ok()) {
-                    limit = n;
-                }
+                let value = it.next().with_context(|| format!("{t} needs a number"))?;
+                limit = value
+                    .parse()
+                    .with_context(|| format!("{t} needs a number, not {value}"))?;
             }
             "-a" | "--all" => limit = 100_000,
             "-p" | "--pages" => pages = true,
             "--origin" => include_origin = true,
-            "--under" => under = it.next().map(|dir| folder_from_cwd(dir)),
+            "--under" => {
+                let dir = it.next().context("--under needs a folder")?;
+                under = Some(folder_from_cwd(dir));
+            }
             "--ext" | "-e" => {
-                if let Some(e) = it.next() {
-                    ext.push(e.trim_start_matches('.').to_ascii_lowercase());
-                }
+                let e = it
+                    .next()
+                    .with_context(|| format!("{t} needs an extension"))?;
+                ext.push(e.trim_start_matches('.').to_ascii_lowercase());
             }
             "--" => {
                 // Everything after `--` is the literal query (safe for terms
@@ -284,14 +298,14 @@ fn parse_query(tokens: &[String]) -> Search {
             other => parts.push(other),
         }
     }
-    Search {
+    Ok(Search {
         limit,
         pages,
         include_origin,
         under,
         ext,
         query: parts.join(" "),
-    }
+    })
 }
 
 /// `dir` as an absolute folder, relative ones read against the working
@@ -317,9 +331,19 @@ fn folder_from_cwd(dir: &str) -> String {
         .unwrap_or_else(|_| dir.to_owned())
 }
 
+/// `path` as an absolute one, relative ones read against the working directory:
+/// the daemon has a folder of its own. A `..` stays, for the daemon to refuse.
+fn path_from_cwd(path: &str) -> String {
+    std::path::absolute(path)
+        .ok()
+        .and_then(|absolute| absolute.into_os_string().into_string().ok())
+        // No working directory, or one whose name is not UTF-8: as typed.
+        .unwrap_or_else(|| path.to_owned())
+}
+
 /// `count`: print how many files are cataloged. `--under DIR` scopes the tally.
 fn cmd_count(tokens: &[String]) -> Result<()> {
-    let s = parse_query(tokens);
+    let s = parse_query(tokens)?;
     let index = index::open_read_only(&config::index_dir())?;
     let n = match s.under.as_deref() {
         None => query::count(&index.reader()?),
@@ -340,7 +364,7 @@ use index_cmd::{cmd_daemon, cmd_reindex};
 /// `list`: print every cataloged file path (sorted). `--under DIR` scopes,
 /// `-n N` caps. Reads the index read-only (works with or without the daemon).
 fn cmd_list(tokens: &[String]) -> Result<()> {
-    let s = parse_query(tokens);
+    let s = parse_query(tokens)?;
     let index = index::open_read_only(&config::index_dir())?;
     for path in query::list_paths(&index.reader()?, s.limit, s.under.as_deref())? {
         println!("{}", terminal_text(&path));
@@ -365,6 +389,14 @@ fn cmd_status() -> Result<()> {
     match client.status() {
         Ok(s) => {
             println!("{} {} · {}", bold("indexed"), s.indexed, s.activity);
+            if s.activity == "failed" {
+                println!(
+                    "{}",
+                    yellow(
+                        "indexing failed and is tried again within 5 minutes; `systemctl --user restart big-search` tries now"
+                    )
+                );
+            }
             let total_index_bytes = s.name_index_bytes.saturating_add(s.content_index_bytes);
             println!(
                 "{} {} documents · {} {} (names {} + content {})",
@@ -420,10 +452,11 @@ fn cmd_origin(tokens: &[String]) -> Result<()> {
         return Ok(());
     };
     let client = daemon_client()?;
-    let origin = match client.origin(path) {
+    let asked = path_from_cwd(path);
+    let origin = match client.origin(&asked) {
         Ok(origin) => origin,
         Err(big_indexd_client::ClientError::Io(_)) => {
-            origin::OriginReader::new(config::origin_db_path()).origin(Path::new(path))
+            origin::OriginReader::new(config::origin_db_path()).origin(Path::new(&asked))
         }
         Err(e) => return Err(anyhow::anyhow!(e.to_string())),
     };
@@ -442,7 +475,7 @@ fn cmd_versions(tokens: &[String]) -> Result<()> {
         return Ok(());
     };
     let client = daemon_client()?;
-    let answer = match client.versions(path) {
+    let answer = match client.versions(&path_from_cwd(path)) {
         Ok(answer) => answer,
         Err(big_indexd_client::ClientError::Io(_)) => return Err(no_daemon()),
         Err(e) => return Err(anyhow::anyhow!(e.to_string())),
@@ -477,7 +510,7 @@ fn cmd_forget_versions(tokens: &[String]) -> Result<()> {
         return Ok(());
     };
     let client = daemon_client()?;
-    match client.forget_versions(path) {
+    match client.forget_versions(&path_from_cwd(path)) {
         Ok(()) => {}
         Err(big_indexd_client::ClientError::Io(_)) => return Err(no_daemon()),
         Err(e) => return Err(anyhow::anyhow!(e.to_string())),
@@ -522,23 +555,29 @@ fn how_long_ago(saved_at: i64) -> String {
 
 fn cmd_register_created(tokens: &[String]) -> Result<()> {
     let (path, app_id) = path_and_optional_app(tokens, "register-created PATH [APP_ID]")?;
-    register_with_daemon(|client| client.register_created(path, app_id))
+    register_with_daemon(|client| client.register_created(&path_from_cwd(path), app_id))
 }
 
 fn cmd_register_copy(tokens: &[String]) -> Result<()> {
     let (src, dst, app_id) = two_paths_and_optional_app(tokens, "register-copy SRC DST [APP_ID]")?;
-    register_with_daemon(|client| client.register_copy(src, dst, app_id))
+    register_with_daemon(|client| {
+        client.register_copy(&path_from_cwd(src), &path_from_cwd(dst), app_id)
+    })
 }
 
 fn cmd_register_move(tokens: &[String]) -> Result<()> {
     let (src, dst, app_id) = two_paths_and_optional_app(tokens, "register-move SRC DST [APP_ID]")?;
-    register_with_daemon(|client| client.register_move(src, dst, app_id))
+    register_with_daemon(|client| {
+        client.register_move(&path_from_cwd(src), &path_from_cwd(dst), app_id)
+    })
 }
 
 fn cmd_register_derived(tokens: &[String]) -> Result<()> {
     let (src, dst, app_id) =
         two_paths_and_optional_app(tokens, "register-derived SRC DST [APP_ID]")?;
-    register_with_daemon(|client| client.register_derived(src, dst, app_id))
+    register_with_daemon(|client| {
+        client.register_derived(&path_from_cwd(src), &path_from_cwd(dst), app_id)
+    })
 }
 
 fn register_with_daemon(
@@ -649,7 +688,7 @@ fn no_daemon() -> anyhow::Error {
 const PAGES_SCAN_CAP: usize = 200;
 
 fn cmd_search(tokens: &[String], mode: &str) -> Result<()> {
-    let s = parse_query(tokens);
+    let s = parse_query(tokens)?;
     if s.query.is_empty() {
         print_usage();
         return Ok(());
@@ -665,17 +704,21 @@ fn cmd_search(tokens: &[String], mode: &str) -> Result<()> {
         limit: s.limit,
     };
 
-    // Prefer the warm daemon; open the index read-only when none is listening.
-    let client = daemon_client()?;
-    let daemon_query = if s.include_origin {
-        client.query_with_origin(&s.query, mode, filter.clone(), page.clone())
-    } else {
-        client.query(&s.query, mode, filter.clone(), page.clone())
-    };
+    // Prefer the warm daemon; open the index read-only when none is listening,
+    // as in a session without a runtime directory (cron, `su`).
+    let client = config::socket_path().map(big_indexd_client::Client::new);
+    let daemon_query = client.as_ref().map(|client| {
+        let outcome = if s.include_origin {
+            client.query_with_origin(&s.query, mode, filter.clone(), page.clone())
+        } else {
+            client.query(&s.query, mode, filter.clone(), page.clone())
+        };
+        (client, outcome)
+    });
     // A running daemon searches with the profile it started with, which may
     // differ from the configuration on disk now.
     let (outcome, content_on) = match daemon_query {
-        Ok(outcome) => {
+        Some((client, Ok(outcome))) => {
             // A status that fails after the query answered leaves the note out.
             let content_on = mode == "name"
                 || !client.status().is_ok_and(|status| {
@@ -686,11 +729,11 @@ fn cmd_search(tokens: &[String], mode: &str) -> Result<()> {
                 });
             (outcome, content_on)
         }
-        Err(big_indexd_client::ClientError::Io(_)) => (
+        None | Some((_, Err(big_indexd_client::ClientError::Io(_)))) => (
             query_without_daemon(&s, mode, &filter, &page)?,
             settings::content_index_enabled(),
         ),
-        Err(e) => return Err(anyhow::anyhow!(e.to_string())),
+        Some((_, Err(e))) => return Err(anyhow::anyhow!(e.to_string())),
     };
 
     print_hits(&s, &outcome);

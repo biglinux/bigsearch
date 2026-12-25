@@ -201,6 +201,31 @@ fn renamed_file_found_by_identity() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
+/// Forgetting reaches the disk while another connection stays open, as the
+/// watcher's does.
+#[test]
+fn forgotten_origins_leave_the_files() {
+    let db = temporary_origin_path("forgotten");
+    let watcher = open_writer(&db).unwrap();
+    let arrived = OriginRecord::arrived(
+        Path::new("/home/me/segredo.pdf"),
+        OriginKind::WebDownload,
+        OriginConfidence::High,
+        1,
+    );
+    upsert_record(&watcher, &arrived).unwrap();
+    forget_all(&db).unwrap();
+    for entry in std::fs::read_dir(db.parent().unwrap()).unwrap() {
+        let path = entry.unwrap().path();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(
+            memchr::memmem::find(&bytes, b"segredo.pdf").is_none(),
+            "{}",
+            path.display()
+        );
+    }
+}
+
 /// The store as it was while rows recorded `st_dev`.
 const STORE_RECORDING_DEVICES: &str = "
     CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -305,4 +330,84 @@ fn store_recording_devices_migrated() {
         .unwrap();
     assert_eq!(rows, 1);
     let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// Records an origin labeled `label` at `updated_at` for the file at `path`,
+/// `born` then on an inode every file here had in turn.
+fn record(conn: &Connection, path: &Path, born: i64, label: &str, updated_at: i64) {
+    conn.execute(
+        "INSERT INTO file_origin(path, fs, ino, born, kind, confidence, label, first_seen_at, updated_at)
+         VALUES (?1, 1, 1, ?2, 'downloaded', 1, ?3, 0, ?4)",
+        params![path.to_str(), born, label, updated_at],
+    )
+    .unwrap();
+}
+
+/// Guards: persisted data: a record follows a rename whose two halves were
+/// heard apart, gives way to that of a file that arrived at the new name since,
+/// and waits anew when its file is deleted again.
+#[test]
+fn departures_settle_by_what_followed() {
+    let db = temporary_origin_path("departures");
+    let folder = db.parent().unwrap().to_path_buf();
+    let at = |name: &str| folder.join(name);
+    let writer = OriginWriter::open(db.clone()).unwrap();
+    let conn = Connection::open(&db).unwrap();
+    for (born, name) in (1..).zip(["a", "c", "old", "reused", "twice"]) {
+        record(&conn, &at(name), born, name, 0);
+    }
+    let mut departures = Departures::default();
+    let mut note = |from: &str, to: Option<&str>| {
+        let departure = Departure::new(at(from), to.map(at));
+        departures.note(&writer, departure).unwrap();
+    };
+    note("twice", None);
+    note("a", None);
+    note("c", None);
+    note("a", Some("b"));
+    note("old", Some("new"));
+    record(&conn, &at("b"), 1, "a observed again", now_secs() + 1);
+    record(&conn, &at("new"), 9, "arrived", now_secs() + 1);
+    note("reused", Some("first"));
+    conn.execute(
+        "UPDATE file_origin SET label = 'second', updated_at = ?2 WHERE path = ?1",
+        params![at("reused").to_str(), now_secs() + 1],
+    )
+    .unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    note("twice", None);
+    note("reused", Some("other"));
+    let left = || -> Vec<(String, String)> {
+        conn.prepare("SELECT path, label FROM file_origin ORDER BY path")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    let key = |name: &str| at(name).to_str().unwrap().to_string();
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    departures.settle(&writer).unwrap();
+    assert_eq!(
+        left(),
+        [
+            (key("b"), "a".to_string()),
+            (key("new"), "arrived".to_string()),
+            (key("reused"), "second".to_string()),
+            (key("twice"), "twice".to_string()),
+        ]
+    );
+    while let Some(wait) = departures.wait() {
+        std::thread::sleep(wait);
+        departures.settle(&writer).unwrap();
+    }
+    assert_eq!(
+        left(),
+        [
+            (key("b"), "a".to_string()),
+            (key("new"), "arrived".to_string()),
+            (key("other"), "second".to_string()),
+        ]
+    );
+    let _ = std::fs::remove_dir_all(folder);
 }

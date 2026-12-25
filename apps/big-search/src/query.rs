@@ -159,7 +159,9 @@ fn ranked(
 ) -> Result<(Vec<Hit>, usize, bool)> {
     let (paged, fetch) = candidates_to_read(mode, filter, page);
     let (base, counted) = search_by_mode(indexes, q, mode, filter, paged, fetch)?;
-    let truncated = base.len() >= CANDIDATE_CEILING;
+    // "both" counts what it merged, from candidates it stopped at the ceiling.
+    let merged = if mode == "both" { counted } else { None };
+    let truncated = merged.unwrap_or(base.len()) >= CANDIDATE_CEILING;
     let mut kept = keep_path_matches(base, filter);
     keep_type_matches(&mut kept, filter, names, name_fields);
     keep_stat_matches(&mut kept, filter);
@@ -184,7 +186,17 @@ fn search_by_mode(
     };
     let base = match mode {
         "content" => search_content(content_reader()?, q, fetch)?,
-        "both" => search_both(indexes.name, content_reader()?, q, filter, fetch)?,
+        "both" => {
+            let (hits, total) = search_both(
+                indexes.name,
+                content_reader()?,
+                q,
+                filter,
+                CANDIDATE_CEILING,
+                fetch,
+            )?;
+            return Ok((hits, paged.then_some(total)));
+        }
         // Everything the index holds, for a caller that is narrowing by
         // filter rather than by words: "every PDF under my home folder" has
         // no text to search for, and the name search finds nothing without a
@@ -212,32 +224,46 @@ fn search_by_mode(
 ///
 /// Only what the page needs is read when the index can answer every filter
 /// itself: the date and size filters need a `stat` of each candidate, and the
-/// content index knows no folder, extension or type. Otherwise every
-/// candidate up to the ceiling is read. Reading every stored candidate for
-/// one page would be most of a query's cost, and on a cold disk thousands
-/// of scattered reads.
-///
-/// "both" always reads to the ceiling: a file is ranked first when it
-/// matches by name and by content, and a page that reads fewer candidates
-/// may see only one of the two, so its order would change with the offset.
+/// content index, which "both" reads too, knows no folder, extension or type.
+/// Otherwise every candidate up to the ceiling is read. Reading every stored
+/// candidate for one page would be most of a query's cost, and on a cold disk
+/// thousands of scattered reads.
 fn candidates_to_read(mode: &str, filter: &Filter, page: &Page) -> (bool, usize) {
     let stat_filters = filter.mtime.is_some() || filter.size.is_some();
     let path_filters = filter.under.is_some()
         || !filter.ext.is_empty()
         || !filter.mime.is_empty()
         || filter.kind.is_some();
-    let paged = !matches!(mode, "list" | "largest" | "both")
+    let paged = !matches!(mode, "list" | "largest")
         && !stat_filters
-        && !(mode == "content" && path_filters);
+        && !(matches!(mode, "content" | "both") && path_filters);
     let fetch = if paged {
-        // Room for names the post-filter turns away and files gone since.
+        // Room for names the post-filter turns away and files gone since. A
+        // page of no hits still counts, and Tantivy refuses to collect none.
         page.offset
             .saturating_add(page.limit.saturating_mul(2))
-            .min(CANDIDATE_CEILING)
+            .clamp(1, CANDIDATE_CEILING)
     } else {
         CANDIDATE_CEILING
     };
     (paged, fetch)
+}
+
+/// The stored documents at `addresses`, in that order, read in the store's
+/// own: the store is compressed in blocks, and thousands of hits read by rank
+/// would decompress the same block again and again, or seek for it.
+fn stored_documents(
+    searcher: &tantivy::Searcher,
+    addresses: &[tantivy::DocAddress],
+) -> Vec<tantivy::Result<tantivy::TantivyDocument>> {
+    let mut by_address: Vec<usize> = (0..addresses.len()).collect();
+    by_address.sort_unstable_by_key(|&rank| addresses[rank]);
+    let mut read: Vec<_> = by_address
+        .into_iter()
+        .map(|rank| (rank, searcher.doc(addresses[rank])))
+        .collect();
+    read.sort_unstable_by_key(|(rank, _)| *rank);
+    read.into_iter().map(|(_, document)| document).collect()
 }
 
 /// The hits inside `filter.under` with one of `filter.ext`. Cheap, path-only
@@ -316,12 +342,17 @@ fn enrich_page(hits: &mut Vec<Hit>, names: &tantivy::Searcher, name_fields: &cra
     let mut offline_sources = OfflineSources::default();
     hits.retain_mut(|h| {
         h.ext = crate::extract::ext_of(Path::new(&h.path)).unwrap_or_default();
+        let metadata = std::fs::symlink_metadata(&h.path).ok();
         if h.mime.is_empty() {
-            h.mime = indexed_mime(names, name_fields, &h.path);
+            // The index takes three reads on a cold disk; the name nearly
+            // always says the same.
+            h.mime = metadata
+                .as_ref()
+                .and_then(|metadata| crate::mime::of_name(Path::new(&h.path), metadata))
+                .unwrap_or_else(|| indexed_mime(names, name_fields, &h.path));
         }
-        if let Some((mt, sz)) = crate::catalogue::meta(Path::new(&h.path)) {
-            h.mtime = mt;
-            h.size = sz;
+        if let Some(metadata) = metadata {
+            (h.mtime, h.size) = crate::catalogue::meta_pair(&metadata);
             h.available = true;
             return true;
         }

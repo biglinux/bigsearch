@@ -72,6 +72,9 @@ const GROUP_START: Group = Group {
 /// The text of an RTF document and its declared title, or `None` when the bytes
 /// are not RTF.
 pub(crate) fn read_rtf(bytes: &[u8]) -> Option<(String, Option<String>)> {
+    let bytes = bytes
+        .trim_prefix(b"\xEF\xBB\xBF".as_slice())
+        .trim_ascii_start();
     if !bytes.starts_with(b"{\\rtf") {
         return None;
     }
@@ -230,6 +233,11 @@ impl RtfReader {
             j += 1; // the space that ends a control word is not text
         }
         match word {
+            // Raw bytes, a picture's as a rule, where a brace is no group's.
+            "bin" => {
+                let length = number.and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+                j = j.saturating_add(length).min(rest.len());
+            }
             "par" | "line" | "sect" | "page" | "row" => self.push('\n'),
             "tab" | "cell" => self.push('\t'),
             "endash" => self.push('–'),
@@ -286,6 +294,24 @@ Aos onze dias, \u8220?reuni\u227?o\u8221? \endash  pauta\tab item\par
         assert!(read_rtf(b"not rtf").is_none());
     }
 
+    /// Bytes counted by `\\bin` are no markup, and a count past the end takes the
+    /// rest.
+    #[test]
+    fn rtf_binary_skipped() {
+        for (rtf, text) in [
+            (
+                &br"{\rtf1 before{\pict\bin6 }}{{\\}after}"[..],
+                "beforeafter",
+            ),
+            (br"{\rtf1 before\bin99999 {after}", "before"),
+            (br"{\rtf1 before\bin-3 after}", "beforeafter"),
+            (b"\xEF\xBB\xBF{\\rtf1 marked}", "marked"),
+        ] {
+            let (read, _) = read_rtf(rtf).unwrap();
+            assert_eq!(read, text);
+        }
+    }
+
     /// Nesting past the cap is read as its parent's text, and the groups
     /// around it close where they should.
     #[test]
@@ -299,6 +325,20 @@ Aos onze dias, \u8220?reuni\u227?o\u8221? \endash  pauta\tab item\par
         let (text, title) = read_rtf(&rtf).expect("text");
         assert_eq!(title.as_deref(), Some("T"));
         assert_eq!(text, "deep\nafter");
+    }
+
+    /// Guards: bound: each level kept apart costs memory, so a hundred thousand
+    /// are not: that deep, a skipped destination skips the rest of its parent.
+    #[test]
+    fn rtf_nesting_is_capped() {
+        const DEPTH: usize = 100_000;
+        let mut rtf = br"{\rtf1 ".to_vec();
+        rtf.extend(std::iter::repeat_n(b'{', DEPTH));
+        rtf.extend_from_slice(br"{\*\ignored hidden}parent");
+        rtf.extend(std::iter::repeat_n(b'}', DEPTH));
+        rtf.extend_from_slice(br"after}");
+        let (text, _) = read_rtf(&rtf).expect("text");
+        assert_eq!(text, "after");
     }
 
     /// A skipped destination opened past the cap hides only its own text.

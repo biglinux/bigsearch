@@ -41,16 +41,25 @@ const HISTORY_PASS_TICK: Duration = Duration::from_millis(750);
 pub const ACTIVITY_IDLE: u8 = 0;
 pub const ACTIVITY_INDEXING: u8 = 1;
 pub const ACTIVITY_BACKFILLING: u8 = 2;
+/// Indexing failed; the daemon answers searches until [`failure_wait`] ends.
+pub const ACTIVITY_FAILED: u8 = 3;
+
+/// How long after a failure the daemon goes on answering searches before it
+/// exits for a new start, which walks every source: a failure that lasts, such
+/// as a full disk, must not cost a walk every few seconds.
+pub fn failure_wait() -> Duration {
+    crate::settings::test_seam("BIG_SEARCH_FAILURE_WAIT_MS")
+        .and_then(|value| value.parse::<u64>().ok())
+        .map_or(Duration::from_secs(5 * 60), Duration::from_millis)
+}
 
 pub fn activity_label(paused: bool, activity: u8) -> &'static str {
-    if paused {
-        "paused"
-    } else {
-        match activity {
-            ACTIVITY_INDEXING => "indexing",
-            ACTIVITY_BACKFILLING => "backfilling",
-            _ => "idle",
-        }
+    match activity {
+        ACTIVITY_FAILED => "failed",
+        _ if paused => "paused",
+        ACTIVITY_INDEXING => "indexing",
+        ACTIVITY_BACKFILLING => "backfilling",
+        _ => "idle",
     }
 }
 
@@ -110,6 +119,7 @@ pub enum WatchControlCommand {
     Resume,
     /// Walk the sources against the catalogue; refused while paused.
     Rescan,
+    /// Clear the indexes and read every source again; refused while paused.
     Rebuild,
     /// Reindex one path whose size and mtime did not change, e.g. after a tag
     /// (extended attribute) write. Requested explicitly by the tagging program,
@@ -171,7 +181,12 @@ pub fn run(
     // uses, so the two cannot disagree about what belongs in the index.
     let path_scope = scan::Scope::compile();
 
-    let (history_tx, history_worker) = spawn_history_worker(&history);
+    let history_has_room = Arc::new(AtomicBool::new(true));
+    let (history_tx, history_worker) = spawn_history_worker(
+        &history,
+        Arc::clone(&history_has_room),
+        Arc::clone(&inotify.heard),
+    );
     let mut watches = Watches::new(
         inotify.watcher,
         &runtime,
@@ -203,10 +218,13 @@ pub fn run(
     let status = WatchLoop {
         content_backfill,
         stop_status: None,
+        rebuild_on_resume: false,
         history_pass_done: !walked,
         history_cursor: None,
+        history_has_room,
         history_tx,
         origin_writer,
+        origin_departures: origin::Departures::default(),
         watches,
         heard: inotify.heard,
         path_scope,
@@ -221,7 +239,7 @@ pub fn run(
         content_index,
         index,
     }
-    .run_until_stopped()?;
+    .run_until_stopped();
     // The loop took the worker's queue with it: the worker notes each change
     // still queued, then returns.
     if let Some(worker) = history_worker
@@ -286,6 +304,8 @@ fn open_origin_writer() -> origin::OriginWriter {
 /// dropped and the queue drained.
 fn spawn_history_worker(
     history: &crate::history::SharedHistory,
+    has_room: Arc<AtomicBool>,
+    heard: Arc<Heard>,
 ) -> (
     Option<Sender<crate::history::HistoryEvent>>,
     Option<std::thread::JoinHandle<()>>,
@@ -307,7 +327,11 @@ fn spawn_history_worker(
     let history_store = history.clone();
     let spawned = std::thread::Builder::new()
         .name("history".into())
-        .spawn(move || crate::history::run_worker(&history_store, history_rx));
+        .spawn(move || {
+            crate::history::run_worker(&history_store, history_rx, &has_room, || {
+                heard.offer_history_again();
+            });
+        });
     let worker = match spawned {
         Ok(worker) => Some(worker),
         Err(e) => {
@@ -323,14 +347,20 @@ struct WatchLoop<'a> {
     content_backfill: ContentBackfill,
     /// The exit status of the [`WatchMessage::Stop`] taken, which ends the loop.
     stop_status: Option<i32>,
+    /// A rebuild was accepted, then a pause came before it ran.
+    rebuild_on_resume: bool,
     history_pass_done: bool,
     /// Where the pass over the catalogue has got to. It covers what no event
     /// could: the bursts that overflowed the kernel's queue, the saves a pause
     /// dropped, and those made while the service was not running, which a
     /// walking start or a rescan offers.
     history_cursor: Option<String>,
+    /// Lowered with each page sent to the versions worker, raised by it once it
+    /// can take another.
+    history_has_room: Arc<AtomicBool>,
     history_tx: Option<Sender<crate::history::HistoryEvent>>,
     origin_writer: origin::OriginWriter,
+    origin_departures: origin::Departures,
     watches: Watches,
     heard: Arc<Heard>,
     path_scope: scan::Scope,
@@ -347,30 +377,121 @@ struct WatchLoop<'a> {
 }
 
 impl WatchLoop<'_> {
-    fn run_until_stopped(mut self) -> Result<i32> {
+    /// The exit status of the stop that ended the loop, or 1 after a failure.
+    fn run_until_stopped(mut self) -> i32 {
         loop {
-            let message = self.next_message()?;
-            self.handle(message)?;
+            let handled = self.next_message().and_then(|message| self.handle(message));
+            if let Err(error) = handled {
+                log::error!("indexing failed: {error:#}");
+                return match self.stop_status {
+                    Some(status) => {
+                        self.pass_on_saves();
+                        self.forget_failed_run();
+                        status
+                    }
+                    None => self.outlast_failure(),
+                };
+            }
             if let Some(status) = self.stop_status {
-                return Ok(status);
+                return status;
             }
         }
+    }
+
+    /// Wait out [`failure_wait`] without indexing, or less when a stop or a
+    /// rescan asks for the new start. Saves still reach the versions worker:
+    /// the next start parks the rows of documents replaced while nothing
+    /// listened. Origins still follow their files.
+    fn outlast_failure(mut self) -> i32 {
+        self.forget_failed_run();
+        self.writer = None;
+        self.content_writer = None;
+        self.runtime
+            .activity
+            .store(ACTIVITY_FAILED, Ordering::Relaxed);
+        let deadline = Instant::now() + failure_wait();
+        let mut status = 1;
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            self.pass_on_saves();
+            self.settle_origins();
+            let wait = self
+                .origin_departures
+                .wait()
+                .map_or(remaining, |settles| settles.min(remaining));
+            match self.rx.recv_timeout(wait) {
+                Ok(WatchMessage::Stop(asked)) => {
+                    status = asked;
+                    let last_burst = Instant::now() + DEBOUNCE;
+                    while self.wait_out_burst(last_burst).is_some() {}
+                    break;
+                }
+                // Accepted before the failure: the next start's first pass
+                // reads it.
+                Ok(WatchMessage::ControlCommand(WatchControlCommand::ReindexPath(path))) => {
+                    if let Err(error) = content::mark_content_stale(&path) {
+                        log::error!("mark a file to read again: {error:#}");
+                    }
+                }
+                Ok(WatchMessage::ControlCommand(WatchControlCommand::Rescan))
+                | Err(RecvTimeoutError::Disconnected) => break,
+                Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+        self.pass_on_saves();
+        // Again: a disk full at the failure may have refused it.
+        self.forget_failed_run();
+        // The versions worker is still to be joined: a second stop waits for it.
+        self.runtime
+            .activity
+            .store(ACTIVITY_IDLE, Ordering::Relaxed);
+        status
+    }
+
+    fn forget_failed_run(&mut self) {
+        if let Err(error) = self.watches.forget_run() {
+            log::error!("forget the saved folders: {error:#}");
+        }
+    }
+
+    /// Hand what was heard to the versions worker and the origin store without
+    /// indexing it.
+    fn pass_on_saves(&mut self) {
+        if let Some(mut batch) = self.heard.take() {
+            self.pass_on_origins(&mut batch);
+            self.send_history(batch.history_events, batch.history_missed);
+        }
+    }
+
+    fn settle_origins(&mut self) {
+        if let Err(error) = self.origin_departures.settle(&self.origin_writer) {
+            log::warn!("could not update the origin of a file that left: {error:#}");
+        }
+    }
+
+    fn pass_on_origins(&mut self, batch: &mut WatchBatch) {
+        for departure in batch.origin_departures.drain(..) {
+            if let Err(error) = self.origin_departures.note(&self.origin_writer, departure) {
+                log::warn!("could not look up the origin of a file that left: {error:#}");
+            }
+        }
+        observe_origin_batch(&self.origin_writer, batch);
     }
 
     /// Wait for the next message, doing idle work (a content backfill batch,
     /// a page of the versions pass) each time the wait runs out.
     fn next_message(&mut self) -> Result<WatchMessage> {
         loop {
+            self.settle_origins();
+            // The pass over the catalogue also runs when there is no indexing
+            // left to do, which is most of the time, or none before a cooldown
+            // ends: a document must not wait for that to get its first version.
+            // Paused stops it too; Resume picks it up.
+            let history_page =
+                !self.history_pass_done && !self.runtime.paused.load(Ordering::Relaxed);
             let backfill = self
                 .content_backfill
-                .should_run_when_idle(&self.runtime.paused);
-            // The pass over the catalogue also runs when there is no indexing
-            // left to do, which is most of the time: blocking on the channel
-            // would make the first version of anything wait for the next file
-            // to change. Paused stops it too; Resume picks it up.
-            let history_page = !backfill
-                && !self.history_pass_done
-                && !self.runtime.paused.load(Ordering::Relaxed);
+                .should_run_when_idle(&self.runtime.paused)
+                && !(history_page && self.content_backfill.sleeps_past(HISTORY_PASS_TICK));
             let idle_wait = if backfill {
                 Some(self.content_backfill.wait_before_batch())
             } else if history_page {
@@ -378,7 +499,11 @@ impl WatchLoop<'_> {
             } else {
                 None
             };
-            let received = match idle_wait {
+            let settle_wait = self
+                .origin_departures
+                .wait()
+                .filter(|wait| idle_wait.is_none_or(|idle_wait| *wait < idle_wait));
+            let received = match settle_wait.or(idle_wait) {
                 Some(wait) => self.rx.recv_timeout(wait),
                 None => self.rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
@@ -387,9 +512,10 @@ impl WatchLoop<'_> {
                 Err(RecvTimeoutError::Disconnected) => {
                     anyhow::bail!("every sender of the watcher's messages is gone")
                 }
+                Err(RecvTimeoutError::Timeout) if settle_wait.is_some() => {}
                 Err(RecvTimeoutError::Timeout) if backfill => self.idle_backfill_turn(),
                 Err(RecvTimeoutError::Timeout) if history_page => {
-                    self.history_pass_done = self.history_page();
+                    self.offer_history_page();
                 }
                 Err(RecvTimeoutError::Timeout) => {}
             }
@@ -403,17 +529,6 @@ impl WatchLoop<'_> {
         self.history_cursor = None;
     }
 
-    /// One page of the versions pass; true when it is over, which is also the
-    /// answer when no versions are kept.
-    fn history_page(&mut self) -> bool {
-        match &self.history_tx {
-            Some(history_tx) => {
-                send_history_page(&self.state, history_tx, &mut self.history_cursor)
-            }
-            None => true,
-        }
-    }
-
     /// Nothing arrived before the next backfill batch was due: one page of the
     /// versions pass, one content batch, and compaction once a pass is done.
     fn idle_backfill_turn(&mut self) {
@@ -422,7 +537,7 @@ impl WatchLoop<'_> {
         // One page of the catalogue per idle turn, and only while
         // the machine has nothing better to do.
         if !self.history_pass_done {
-            self.history_pass_done = self.history_page();
+            self.offer_history_page();
         }
         self.runtime
             .activity
@@ -471,19 +586,26 @@ impl WatchLoop<'_> {
                 if self.runtime.paused.load(Ordering::Relaxed) {
                     return Ok(());
                 }
+                if std::mem::take(&mut self.rebuild_on_resume) {
+                    return self.apply_control(WatchControlCommand::Rebuild);
+                }
                 log::info!("indexing resumed: reconciling the sources with the catalogue");
                 // A pause dropped the saves it heard.
                 self.begin_versions_pass();
                 return self.walk_sources();
             }
+            // The socket refuses both while paused; this guards the queue. A
+            // paused watcher drops events, so no walk may record its run as
+            // covered, and reads no text, so nothing would fill the content index
+            // a rebuild clears: `resume` runs either.
+            WatchMessage::ControlCommand(
+                command @ (WatchControlCommand::Rescan | WatchControlCommand::Rebuild),
+            ) if self.runtime.paused.load(Ordering::Relaxed) => {
+                self.rebuild_on_resume |= matches!(command, WatchControlCommand::Rebuild);
+                log::info!("walk of the sources put off: indexing is paused");
+                return Ok(());
+            }
             WatchMessage::ControlCommand(WatchControlCommand::Rescan) => {
-                // The socket refuses it while paused; this guards the queue. A
-                // paused watcher drops events, so no walk may record its run
-                // as covered: `resume` walks.
-                if self.runtime.paused.load(Ordering::Relaxed) {
-                    log::warn!("rescan refused: indexing is paused");
-                    return Ok(());
-                }
                 log::info!("rescan requested: reconciling the sources with the catalogue");
                 // The recovery a person asks for: every document is offered to
                 // the versions worker, and every file's content is checked.
@@ -510,10 +632,8 @@ impl WatchLoop<'_> {
         if self.runtime.paused.load(Ordering::Relaxed) {
             // Resume reconciles what the index missed; saves and renames still
             // reach the versions worker, or the next start parks the rows of
-            // documents saved while paused.
-            if let Some(batch) = self.heard.take() {
-                self.send_history(batch.history_renames, batch.history_paths);
-            }
+            // documents saved while paused. Origins too, which no walk reads.
+            self.pass_on_saves();
             return Ok(());
         }
         self.index_burst()
@@ -525,14 +645,14 @@ impl WatchLoop<'_> {
     fn apply_last_burst(&mut self) -> Result<()> {
         let deadline = Instant::now() + DEBOUNCE;
         while self.wait_out_burst(deadline).is_some() {}
-        let Some(batch) = self.heard.take() else {
-            return Ok(());
-        };
         if self.runtime.paused.load(Ordering::Relaxed) {
-            self.send_history(batch.history_renames, batch.history_paths);
+            self.pass_on_saves();
             return Ok(());
         }
-        self.apply_batch(batch)
+        match self.heard.take() {
+            Some(batch) => self.apply_batch(batch),
+            None => Ok(()),
+        }
     }
 
     fn reindex_path(&mut self, path: PathBuf) -> Result<()> {
@@ -588,6 +708,11 @@ impl WatchLoop<'_> {
     }
 
     fn apply_control(&mut self, command: WatchControlCommand) -> Result<()> {
+        if matches!(command, WatchControlCommand::Rebuild) {
+            // It may run in place of the walk of a resume, which finds the saves
+            // dropped during the pause through this pass.
+            self.begin_versions_pass();
+        }
         if apply_control_command(
             command,
             active_index_writer(&mut self.writer),
@@ -618,6 +743,10 @@ impl WatchLoop<'_> {
             .activity
             .store(ACTIVITY_INDEXING, Ordering::Relaxed);
         let deferred = self.wait_out_burst(Instant::now() + DEBOUNCE);
+        if let Some(WatchMessage::Stop(status)) = deferred {
+            // Known before the batch: its failure must not outlast the stop.
+            self.stop_status = Some(status);
+        }
         if let Some(batch) = self.heard.take() {
             self.apply_batch(batch)?;
         }
@@ -646,31 +775,16 @@ impl WatchLoop<'_> {
     /// Reconcile one batch, commit the name index and persist the catalogue
     /// when they changed, and hand the saves it saw to the versions worker.
     fn apply_batch(&mut self, mut batch: WatchBatch) -> Result<()> {
-        observe_origin_batch(&self.origin_writer, &batch);
-        // Reconciled first, history second: only a file that reached a coherent
-        // state is worth a version, and the search never waits on this.
-        let history_paths = std::mem::take(&mut batch.history_paths);
-        let history_renames = std::mem::take(&mut batch.history_renames);
-        let mut outcome = reconcile_batch(
-            active_index_writer(&mut self.writer),
-            &self.f,
-            &mut self.watches,
-            &mut self.state,
-            &self.path_scope,
-            batch.paths,
-            None,
-        )?;
-        for folder in &batch.folders {
-            outcome.absorb(reconcile_forced(
-                active_index_writer(&mut self.writer),
-                &self.f,
-                &mut self.watches,
-                &mut self.state,
-                &self.path_scope,
-                folder,
-            )?);
+        self.pass_on_origins(&mut batch);
+        // Reconciled first, history second: the search never waits on this. The
+        // worker is told of the saves even when the index failed on them.
+        let history_events = std::mem::take(&mut batch.history_events);
+        let reconciled = self.reconcile_heard(batch.paths, &batch.folders);
+        self.send_history(history_events, batch.history_missed);
+        let mut outcome = reconciled?;
+        if batch.history_overflow {
+            self.begin_versions_pass();
         }
-        self.send_history(history_renames, history_paths);
         let walk_started = if let Some(cause) = batch.rescan {
             match cause {
                 Rescan::Overflowed => log::warn!("inotify overflow: full rescan"),
@@ -687,19 +801,43 @@ impl WatchLoop<'_> {
         self.finish_batch(outcome, walk_started)
     }
 
-    fn send_history(
-        &self,
-        renames: Vec<(PathBuf, PathBuf)>,
-        saves: std::collections::HashSet<PathBuf>,
-    ) {
+    fn reconcile_heard(
+        &mut self,
+        paths: std::collections::HashSet<PathBuf>,
+        folders: &std::collections::BTreeSet<PathBuf>,
+    ) -> Result<scan::ReconcileOutcome> {
+        let mut outcome = reconcile_batch(
+            active_index_writer(&mut self.writer),
+            &self.f,
+            &mut self.watches,
+            &mut self.state,
+            &self.path_scope,
+            paths,
+            None,
+        )?;
+        for folder in folders {
+            outcome.absorb(reconcile_forced(
+                active_index_writer(&mut self.writer),
+                &self.f,
+                &mut self.watches,
+                &mut self.state,
+                &self.path_scope,
+                folder,
+            )?);
+        }
+        Ok(outcome)
+    }
+
+    fn send_history(&self, events: Vec<crate::history::HistoryEvent>, missed: bool) {
         let Some(history_tx) = &self.history_tx else {
             return;
         };
-        for (from, to) in renames {
-            let _ = history_tx.send(crate::history::HistoryEvent::Renamed(from, to));
+        for event in events {
+            let _ = history_tx.send(event);
         }
-        for path in saves {
-            let _ = history_tx.send(crate::history::HistoryEvent::Changed(path));
+        // Last: a document whose rename was heard is found at its new path.
+        if missed {
+            let _ = history_tx.send(crate::history::HistoryEvent::Missed);
         }
     }
 
@@ -717,6 +855,23 @@ impl WatchLoop<'_> {
         Ok(())
     }
 
+    /// Send the versions worker one page of the catalogue, if it can take it.
+    /// With no worker the pass is over.
+    fn offer_history_page(&mut self) {
+        let Some(history_tx) = &self.history_tx else {
+            self.history_pass_done = true;
+            return;
+        };
+        if self.history_has_room.load(Ordering::Relaxed) {
+            self.history_pass_done = send_history_page(
+                &self.state,
+                history_tx,
+                &self.history_has_room,
+                &mut self.history_cursor,
+            );
+        }
+    }
+
     /// Walk every source against the catalogue into `outcome`: after events
     /// were dropped, or on request. Returns when the walk began.
     fn rescan_sources(&mut self, outcome: &mut scan::ReconcileOutcome) -> Result<SystemTime> {
@@ -731,6 +886,7 @@ impl WatchLoop<'_> {
                     &self.f,
                     &mut self.state,
                     roots,
+                    scan::Unrecorded::MayExist,
                     &mut |dir| {
                         watches.watch(dir);
                     },
@@ -817,13 +973,14 @@ fn apply_control_command(
 ) -> Result<bool> {
     match command {
         WatchControlCommand::Pause => {
+            // Events are dropped while paused, so the next start must walk,
+            // also when a stop comes before the walk of a queued resume.
+            watches.forget_run()?;
             // The flag was set when the command was accepted; cleared again,
             // a resume accepted after this pause is waiting in the queue.
             if !runtime.paused.load(Ordering::Relaxed) {
                 return Ok(false);
             }
-            // Events are dropped while paused, so the next start must walk.
-            watches.forget_run()?;
             runtime.activity.store(ACTIVITY_IDLE, Ordering::Relaxed);
             log::info!("indexing paused");
             Ok(false)
@@ -839,7 +996,8 @@ fn apply_control_command(
 }
 
 /// Wipe the name index, the content index and both catalogues, re-index names
-/// from scratch and commit, even when the walk found nothing.
+/// from scratch and commit, even when the walk found nothing. An unplugged
+/// source keeps what is recorded of it: no walk can read it again now.
 fn rebuild(
     writer: &mut IndexWriter,
     content: ContentIndexWrite<'_>,
@@ -853,22 +1011,34 @@ fn rebuild(
     watches.walk_begins()?;
     runtime.activity.store(ACTIVITY_INDEXING, Ordering::Relaxed);
     log::info!("rebuild requested: clearing index and re-indexing");
-    writer
-        .delete_all_documents()
-        .context("rebuild clear index")?;
-    open_content_writer(content.index, content.writer)?
-        .delete_all_documents()
-        .context("rebuild clear content index")?;
+    let offline = scan::retained_offline_roots();
+    crate::index::delete_all_except(writer, f.path, &offline).context("rebuild clear index")?;
+    let content_path = content_fields(content.index)?.path;
+    crate::index::delete_all_except(
+        open_content_writer(content.index, content.writer)?,
+        content_path,
+        &offline,
+    )
+    .context("rebuild clear content index")?;
+    // Before the commit: a stop between the two leaves documents to read again,
+    // where rows without documents would say there is nothing to read.
+    content::clear_content_state(&offline).context("clear content state for rebuild")?;
     active_index_writer(content.writer)
         .commit()
         .context("commit content index rebuild clear")?;
     close_index_writer(content.writer).context("close content writer after rebuild clear")?;
-    state.clear();
-    content::clear_content_state().context("clear content state for rebuild")?;
+    state.clear_except(&offline);
     let walked = watches.relist(roots.iter().map(PathBuf::as_path), |watches| {
-        scan::reconcile_inline(writer, f, state, roots, &mut |dir| {
-            watches.watch(dir);
-        })
+        scan::reconcile_inline(
+            writer,
+            f,
+            state,
+            roots,
+            scan::Unrecorded::Absent,
+            &mut |dir| {
+                watches.watch(dir);
+            },
+        )
     })?;
     watches.missed |= walked.unread;
     // The clear above must reach disk even when the walk found nothing.
@@ -890,6 +1060,7 @@ fn rebuild(
 fn send_history_page(
     state: &State,
     history: &Sender<crate::history::HistoryEvent>,
+    has_room: &AtomicBool,
     cursor: &mut Option<String>,
 ) -> bool {
     const PAGE: usize = 256;
@@ -915,7 +1086,14 @@ fn send_history_page(
         .filter(|(path, _, _)| crate::history::may_be_a_document(path))
         .collect();
     if !documents.is_empty() {
-        let _ = history.send(crate::history::HistoryEvent::Catalogued(documents));
+        // Before the page: the worker raises it once it has taken this one.
+        has_room.store(false, Ordering::Relaxed);
+        let page = crate::history::HistoryEvent::Catalogued(documents);
+        if history.send(page).is_err() {
+            // No worker, so nobody to wait for.
+            has_room.store(true, Ordering::Relaxed);
+            return true;
+        }
     }
     done
 }

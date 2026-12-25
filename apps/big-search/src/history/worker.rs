@@ -7,11 +7,12 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
 
-use super::disk::{clone_file, disk_capacity, low_disk_threshold, recovered_disk_target};
+use super::disk::{disk_capacity, low_disk_threshold, recovered_disk_target, shortfall};
 use super::store::{Kept, all_rows, kept_at, now_secs, park};
 use super::{Reason, SharedHistory};
 
@@ -53,7 +54,7 @@ pub fn check_kept_paths(history: &SharedHistory) -> Result<()> {
                     super::born(&metadata).is_some_and(|born| born < started_at)
                         && !(kept.records(&metadata) && is_real(path, &mut real_folders))
                 });
-                (path.exists(), unwatched)
+                (!is_gone(path), unwatched)
             });
             (path, kept, found)
         })
@@ -74,6 +75,15 @@ pub fn check_kept_paths(history: &SharedHistory) -> Result<()> {
         }
     }
     store.erase_rows(conn, &expired)
+}
+
+/// Whether nothing is at `path`. A file that cannot be asked about, below a
+/// folder without permission or on a failing disk, is not gone.
+fn is_gone(path: &Path) -> bool {
+    match path.try_exists() {
+        Ok(exists) => !exists,
+        Err(error) => error.kind() == std::io::ErrorKind::NotADirectory,
+    }
 }
 
 /// Whether `path`'s folder is a real path, as its key was when kept:
@@ -143,6 +153,8 @@ fn note_presence(
 /// What the worker is waiting to save, and until when.
 pub struct Pending {
     deadlines: HashMap<PathBuf, std::time::Instant>,
+    /// A file found no place and is not waiting.
+    refused: bool,
     limit: usize,
 }
 
@@ -154,6 +166,7 @@ impl Pending {
     pub fn new() -> Self {
         Self {
             deadlines: HashMap::new(),
+            refused: false,
             limit: Self::LIMIT,
         }
     }
@@ -165,10 +178,24 @@ impl Pending {
     /// the file has been quiet.
     pub fn note(&mut self, path: PathBuf, wait: std::time::Duration) {
         if self.deadlines.len() >= self.limit && !self.deadlines.contains_key(&path) {
+            self.refused = true;
             return;
         }
         self.deadlines
             .insert(path, std::time::Instant::now() + wait);
+    }
+
+    /// Drop what waits at `left`, a document, or below it, a folder: a file there
+    /// by the deadline would be another one that arrived since.
+    fn forget(&mut self, left: &Path) {
+        if self.deadlines.remove(left).is_none() && !super::may_be_a_document(left) {
+            self.deadlines.retain(|path, _| !path.starts_with(left));
+        }
+    }
+
+    /// Whether a page of the catalogue fits beside the saves heard meanwhile.
+    fn has_room(&self) -> bool {
+        self.deadlines.len() < self.limit / 2
     }
 
     /// Ready paths, oldest first, removed only when consumed by the worker.
@@ -194,6 +221,14 @@ impl Pending {
         })
     }
 
+    /// Everything still waiting, latest deadline first: the saves just heard
+    /// come before what the pass over the catalogue queued.
+    fn into_latest_first(self) -> impl Iterator<Item = PathBuf> {
+        let mut waiting: Vec<_> = self.deadlines.into_iter().collect();
+        waiting.sort_unstable_by_key(|(_, deadline)| std::cmp::Reverse(*deadline));
+        waiting.into_iter().map(|(path, _)| path)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.deadlines.is_empty()
     }
@@ -211,6 +246,11 @@ pub enum HistoryEvent {
     Changed(PathBuf),
     /// The kernel reported both names of a rename in one event.
     Renamed(PathBuf, PathBuf),
+    /// What was at this path, a document or a folder of them, was deleted or
+    /// moved out of the watched folders, heard at this time.
+    Gone(PathBuf, std::time::Instant),
+    /// Renames or deletions went unheard.
+    Missed,
     /// A page of the catalogue's documents with the `(mtime, size)` it holds,
     /// for the pass that covers what no event did.
     Catalogued(Vec<(PathBuf, i64, u64)>),
@@ -299,26 +339,22 @@ fn watch_free_space(history: &SharedHistory) -> Result<()> {
     }
     history.lock().paused_for_space = true;
     log::info!("little disk space left: giving kept versions back");
-    let (available, target) = give_space_back(history, capacity.available_bytes, cost)?;
-    if available >= target {
+    if give_space_back(history, capacity.available_bytes, cost)? {
         history.lock().paused_for_space = false;
     }
     Ok(())
 }
 
 /// Drop the oldest versions until the disk is back at the recovered target,
-/// or nothing more comes back. Returns the free space and the target it ended
-/// at.
-fn give_space_back(history: &SharedHistory, mut available: u64, cost: u64) -> Result<(u64, u64)> {
-    let mut target = recovered_disk_target(cost);
-    while available < target {
+/// or nothing more comes back. Returns whether it got there.
+fn give_space_back(history: &SharedHistory, mut available: u64, cost: u64) -> Result<bool> {
+    let mut missing = shortfall(available, cost);
+    while missing > 0 {
         // Asked for the shortfall, not for one version: but the disk is
         // measured again after each batch, because a version only frees the
         // blocks it does *not* share with the live file. Its size is a
         // ceiling on what comes back, never the amount.
-        let dropped = history
-            .lock()
-            .oldest_versions_totaling(target - available)?;
+        let dropped = history.lock().oldest_versions_totaling(missing)?;
         if dropped.is_empty() {
             break;
         }
@@ -330,17 +366,26 @@ fn give_space_back(history: &SharedHistory, mut available: u64, cost: u64) -> Re
             break; // nothing came back; stop rather than spin
         }
         available = now.available_bytes;
-        // Fewer versions lower what they need left free.
-        target = recovered_disk_target(history.lock().total_bytes()?);
+        missing = shortfall(available, history.lock().total_bytes()?);
     }
-    Ok((available, target))
+    Ok(missing == 0)
 }
 
-/// Run the versions worker until the sender goes away.
+/// Run the versions worker until the sender goes away, then save what still
+/// waits, for at most `WORK_BUDGET`: no later start would find a document
+/// saved within `QUIET_PERIOD` of a stop.
 ///
 /// Its own thread on purpose: the search must never wait for a version, and a
 /// failure here must never be able to stop the watcher.
-pub fn run_worker(history: &SharedHistory, events: std::sync::mpsc::Receiver<HistoryEvent>) {
+///
+/// `has_room` is raised while the worker can take a page of the catalogue, and
+/// `offer_again` called, once it can, after a file it had no place for.
+pub fn run_worker(
+    history: &SharedHistory,
+    events: std::sync::mpsc::Receiver<HistoryEvent>,
+    has_room: &AtomicBool,
+    offer_again: impl Fn(),
+) {
     crate::throttle::lower_priority();
     run_step(|| tidy_store(history));
     let mut pending = Pending::new();
@@ -358,13 +403,13 @@ pub fn run_worker(history: &SharedHistory, events: std::sync::mpsc::Receiver<His
         let event = match received {
             Ok(event) => Some(event),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         };
         run_step(|| {
             if let Some(event) = event {
                 queue_event(history, &mut pending, event);
             }
-            if save_due_versions(history, &mut pending) {
+            if save_versions(history, pending.due()) {
                 housekeeping_owed = true;
             }
             if housekeeping_owed && std::time::Instant::now() >= next_housekeeping {
@@ -373,7 +418,16 @@ pub fn run_worker(history: &SharedHistory, events: std::sync::mpsc::Receiver<His
                 keep_house(history, &mut next_missing_sweep);
             }
         });
+        if pending.has_room() {
+            has_room.store(true, Ordering::Relaxed);
+            if std::mem::take(&mut pending.refused) {
+                offer_again();
+            }
+        }
     }
+    run_step(|| {
+        save_versions(history, pending.into_latest_first());
+    });
 }
 
 /// Run one step of the worker. A panic costs that step, not the versions of
@@ -424,13 +478,27 @@ fn queue_event(history: &SharedHistory, pending: &mut Pending, event: HistoryEve
             pending.note(path, QUIET_PERIOD);
         }
         HistoryEvent::Renamed(from, to) => {
-            let noted = history.lock().note_rename(&from, &to);
+            pending.forget(&from);
+            let noted = history.note_rename(&from, &to);
             if let Err(error) = noted {
                 log::debug!("could not follow a rename: {error:#}");
             }
-            note_change(history, &to);
-            pending.note(to, QUIET_PERIOD);
+            if super::may_be_a_document(&to) {
+                note_change(history, &to);
+                pending.note(to, QUIET_PERIOD);
+            }
         }
+        HistoryEvent::Gone(path, heard) => {
+            pending.forget(&path);
+            let noted = history.lock().note_gone(&path, heard);
+            if let Err(error) = noted {
+                log::warn!(
+                    "could not note the deletion of {}: {error:#}",
+                    path.display()
+                );
+            }
+        }
+        HistoryEvent::Missed => sweep_missing(history),
         // The pass that covers what no event could: the queue overflowed, a
         // pause dropped the saves, or somebody saved while the service was not
         // running and a walking start or a rescan found it. A document whose
@@ -445,25 +513,24 @@ fn queue_event(history: &SharedHistory, pending: &mut Pending, event: HistoryEve
     }
 }
 
-/// [`super::History::note_change`] at once, not when the version is due: a
+/// [`SharedHistory::note_change`] at once, not when the version is due: a
 /// stop before then would leave the row recording a file the next start
 /// takes for one that arrived while nothing watched.
 fn note_change(history: &SharedHistory, path: &Path) {
-    let noted = history.lock().note_change(path);
+    let noted = history.note_change(path);
     if let Err(error) = noted {
         log::warn!("could not note a change of {}: {error:#}", path.display());
     }
 }
 
-/// Save the versions that are due, for at most [`WORK_BUDGET`]. True when at
+/// Save a version of each document, for at most `WORK_BUDGET`. True when at
 /// least one was kept.
-fn save_due_versions(history: &SharedHistory, pending: &mut Pending) -> bool {
+fn save_versions(history: &SharedHistory, mut documents: impl Iterator<Item = PathBuf>) -> bool {
     let mut kept_any = false;
     let until = std::time::Instant::now() + WORK_BUDGET;
-    let mut due = pending.due();
     while std::time::Instant::now() < until {
-        let Some(path) = due.next() else { break };
-        match save_version_unlocked(history, &path) {
+        let Some(path) = documents.next() else { break };
+        match history.save_version(&path, Reason::Saved) {
             Ok(true) => {
                 log::debug!("kept a version of {}", path.display());
                 kept_any = true;
@@ -473,21 +540,6 @@ fn save_due_versions(history: &SharedHistory, pending: &mut Pending) -> bool {
         }
     }
     kept_any
-}
-
-/// [`super::History::save_version`] with the copy taken outside the lock: at
-/// idle priority it can wait a long time for the disk, and the file manager's
-/// request before a restore must not wait with it.
-fn save_version_unlocked(history: &SharedHistory, path: &Path) -> Result<bool> {
-    let prepared = history.lock().prepare_version(path, Reason::Saved);
-    match prepared {
-        Ok(Some(version)) => {
-            let copied = clone_file(path, &version.object);
-            history.lock().finish_version(version, copied)
-        }
-        Ok(None) => Ok(false),
-        Err(error) => Err(error),
-    }
 }
 
 /// One housekeeping turn: free space, the budget, and, once per
@@ -506,9 +558,13 @@ fn keep_house(history: &SharedHistory, next_missing_sweep: &mut std::time::Insta
     }
     if std::time::Instant::now() >= *next_missing_sweep {
         *next_missing_sweep = std::time::Instant::now() + MISSING_SWEEP;
-        if let Err(error) = check_kept_paths(history) {
-            log::warn!("could not check the kept documents: {error:#}");
-        }
+        sweep_missing(history);
+    }
+}
+
+fn sweep_missing(history: &SharedHistory) {
+    if let Err(error) = check_kept_paths(history) {
+        log::warn!("could not check the kept documents: {error:#}");
     }
 }
 
@@ -519,6 +575,30 @@ mod tests {
     use super::*;
     use crate::history::store::open_store;
     use crate::history::tests::store_with;
+
+    /// Guards: persisted data: a save still due when its document left is not
+    /// made of the file that took the name since, whose own rename is heard next.
+    #[test]
+    fn departure_drops_due_saves() {
+        let history = SharedHistory::new(crate::history::History::open(
+            &big_search_config::FileHistory {
+                enabled: false,
+                ..Default::default()
+            },
+        ));
+        let mut pending = Pending::new();
+        for path in ["/d/a.odt", "/d/folder/b.odt", "/d/c.odt", "/d/kept.odt"] {
+            pending.note(PathBuf::from(path), std::time::Duration::ZERO);
+        }
+        for left in ["/d/a.odt", "/d/folder"] {
+            let event = HistoryEvent::Gone(PathBuf::from(left), std::time::Instant::now());
+            queue_event(&history, &mut pending, event);
+        }
+        let renamed = HistoryEvent::Renamed("/d/c.odt".into(), "/d/.c.odt-delete-1".into());
+        queue_event(&history, &mut pending, renamed);
+        let due: Vec<_> = pending.due().collect();
+        assert_eq!(due, [PathBuf::from("/d/kept.odt")]);
+    }
 
     /// A document gone past the grace period is forgotten; one that came back
     /// stops counting as missing; one just gone starts its grace period. A
@@ -638,6 +718,23 @@ mod tests {
         );
     }
 
+    /// Guards: persisted data: a document below a folder without permission is
+    /// not taken for a deleted one, whose versions are erased.
+    #[test]
+    fn unreadable_document_kept() {
+        let dir = crate::test_env::scratch_dir("bs-history-unreadable");
+        let file = dir.join("a.odt");
+        std::fs::write(&file, "a").unwrap();
+        assert!(!is_gone(&file));
+        assert!(is_gone(&dir.join("b.odt")));
+        assert!(is_gone(&file.join("below")));
+        let mode = |mode| std::os::unix::fs::PermissionsExt::from_mode(mode);
+        std::fs::set_permissions(&dir, mode(0o000)).unwrap();
+        let gone = is_gone(&file);
+        std::fs::set_permissions(&dir, mode(0o700)).unwrap();
+        assert!(!gone);
+    }
+
     /// A file born during the run is left to the change the watcher hears.
     #[test]
     fn kept_paths_born_during_run() {
@@ -669,13 +766,7 @@ mod tests {
         .join();
         assert!(panicked.is_err());
         check_kept_paths(&history).unwrap();
-        assert!(
-            history
-                .lock()
-                .versions(&[dir.join("a.odt")])
-                .unwrap()
-                .is_empty()
-        );
+        assert!(history.versions(&[dir.join("a.odt")]).unwrap().is_empty());
     }
 
     /// Guards: recovery: a step that panics holding the store costs that step
@@ -695,6 +786,61 @@ mod tests {
             swept = true;
         });
         assert!(swept);
+    }
+
+    /// A file past what may wait is asked for again once there is room.
+    #[test]
+    fn refused_file_offered_again() {
+        let _lock = crate::test_env::env_lock();
+        // An idle-priority test waits for every other process of a busy host.
+        let _priority = crate::test_env::EnvVarGuard::set("BIG_SEARCH_KEEP_PRIORITY", "1");
+        let dir = crate::test_env::scratch_dir("bs-history-full-queue");
+        let conn = open_store(&dir.join("history.sqlite")).unwrap();
+        let history = SharedHistory::new(store_with(conn, &dir));
+        for (files, offers) in [(Pending::LIMIT, 0), (Pending::LIMIT + 1, 1)] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let page = (0..files).map(|n| (dir.join(format!("{n}.odt")), 1, 1));
+            tx.send(HistoryEvent::Catalogued(page.collect())).unwrap();
+            let has_room = AtomicBool::new(false);
+            let offered = std::cell::Cell::new(0);
+            // The worker ends with its sender, so only once it is done.
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    while !has_room.load(Ordering::Relaxed) {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    std::thread::sleep(BACKLOG_PAUSE);
+                    drop(tx);
+                });
+                run_worker(&history, rx, &has_room, || offered.set(offered.get() + 1));
+            });
+            assert_eq!(offered.get(), offers, "{files} files");
+        }
+    }
+
+    /// Guards: concurrency: a request gets the store while the worker waits for
+    /// a program to let go of an ignore file.
+    #[test]
+    fn leased_gitignore_leaves_store_free() {
+        let dir = crate::test_env::scratch_dir("bs-history-leased-gitignore");
+        std::fs::create_dir(dir.join(".git")).unwrap();
+        let (rules, note) = (dir.join(".gitignore"), dir.join("a.odt"));
+        std::fs::write(&rules, "*.odt\n").unwrap();
+        std::fs::write(&note, "draft").unwrap();
+        let mut store = store_with(open_store(&dir.join("history.sqlite")).unwrap(), &dir);
+        store.git.respect_gitignore = true;
+        let history = SharedHistory::new(store);
+        let mut holder = crate::test_env::hold_write_lease(&rules);
+        std::thread::scope(|scope| {
+            let saving = scope.spawn(|| history.save_version(&note, Reason::Saved));
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let store_free = history.0.try_lock().is_ok();
+            let waiting = !saving.is_finished();
+            holder.kill().unwrap();
+            holder.wait().unwrap();
+            assert!(!saving.join().unwrap().unwrap(), "git looks after it");
+            assert!(store_free && waiting);
+        });
     }
 
     #[test]

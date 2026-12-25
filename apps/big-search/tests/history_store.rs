@@ -4,7 +4,8 @@
 //! can share blocks. On a disk that cannot (ext4, tmpfs, a container's
 //! overlay) it declares itself unsupported and passes, because the suite has
 //! to be green on every machine this ships from, and the feature's whole answer
-//! there is "this computer keeps no versions".
+//! there is "this computer keeps no versions". `HISTORY_TESTS_REQUIRED` turns that
+//! into a failure, for a run on a disk chosen because it can.
 //!
 //! Its own process, so it can point `HOME` and `XDG_DATA_HOME` at a scratch
 //! directory: the service resolves both once into statics.
@@ -16,6 +17,7 @@
 )]
 
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use big_search::history::{History, Reason, SharedHistory, Support, Unavailable, check_kept_paths};
 
@@ -57,6 +59,9 @@ fn versions_survive_replacing_saves() {
     folder_rename_carries_the_history(&history, &home);
     forget_after_a_move_while_stopped(&history, &home);
     folder_moved_onto_a_vanished_one(&history, &home);
+    document_renamed_onto_a_deleted_one(&history, &home);
+    folder_renamed_after_a_deletion_inside(&history, &home);
+    undo_kept_before_a_move_is_heard(&history, &home);
     folder_moved_while_stopped(&mut history, &home);
     rename_chain_while_stopped(&mut history, &home);
     created_where_a_document_left(&mut history, &home);
@@ -76,9 +81,8 @@ fn restarted() -> SharedHistory {
 /// What the versions worker does with a save the watcher heard: the row at
 /// the path settled at once, the version kept once the file is quiet.
 fn heard_save(history: &SharedHistory, path: &Path) -> bool {
-    let mut store = history.lock();
-    store.note_change(path).expect("note the change");
-    store.save_version(path, Reason::Saved).expect("save")
+    history.note_change(path).expect("note the change");
+    history.save_version(path, Reason::Saved).expect("save")
 }
 
 /// Open the store in the scratch home and keep a first version of a document.
@@ -113,6 +117,11 @@ fn open_with_a_first_version(home: &Path) -> Option<(SharedHistory, PathBuf)> {
             "unexpected reason: {}",
             reason.as_str()
         );
+        assert!(
+            std::env::var_os("HISTORY_TESTS_REQUIRED").is_none(),
+            "HISTORY_TESTS_REQUIRED is set and this disk keeps no versions: {}",
+            reason.as_str()
+        );
         eprintln!(
             "this filesystem keeps no versions ({}); test declared unsupported",
             reason.as_str()
@@ -132,10 +141,7 @@ fn replacing_save_keeps_the_earlier_state(history: &SharedHistory, document: &Pa
 
     // One, not two: the state the document is in right now is not an *earlier*
     // version of it, so it is left out of the list.
-    let versions = history
-        .lock()
-        .versions(&[document])
-        .expect("read the versions");
+    let versions = history.versions(&[document]).expect("read the versions");
     assert_eq!(versions.len(), 1, "{versions:?}");
     let oldest = versions.last().expect("one earlier version");
     assert_eq!(
@@ -169,12 +175,11 @@ fn rename_carries_the_history(history: &SharedHistory, home: &Path, document: &P
     // What the watcher does with a rename pair; the next save replaces the
     // inode, so this is the only link to the document's past.
     history
-        .lock()
         .note_rename(document, &renamed)
         .expect("note the rename");
     write_by_replacing(&renamed, "versão C");
     heard_save(history, &renamed);
-    let after_rename = history.lock().versions(&[&renamed]).expect("versions");
+    let after_rename = history.versions(&[&renamed]).expect("versions");
     assert!(
         !after_rename.is_empty(),
         "the history did not follow the renamed document: {after_rename:?}"
@@ -200,13 +205,11 @@ fn state_before_a_restore_survives(history: &SharedHistory, renamed: &Path) {
     // The file manager asks for the same state again, right before writing an
     // older version over it. Nothing new to clone, and that row is the undo.
     history
-        .lock()
         .save_version(renamed, Reason::BeforeRestore)
         .expect("keep the state before going back");
     write_by_replacing(renamed, "versão A");
     heard_save(history, renamed);
     let undo = history
-        .lock()
         .versions(&[renamed])
         .expect("versions")
         .into_iter()
@@ -223,34 +226,22 @@ fn hidden_rename_and_forget(history: &SharedHistory, home: &Path, renamed: &Path
     // history must not follow, or a later "forget" could never find it.
     let on_its_way_out = home.join("Documentos/.bigfiles-delete-copy-9f2c.odt");
     history
-        .lock()
         .note_rename(renamed, &on_its_way_out)
         .expect("note the rename");
     assert!(
-        !history
-            .lock()
-            .versions(&[renamed])
-            .expect("versions")
-            .is_empty(),
+        !history.versions(&[renamed]).expect("versions").is_empty(),
         "the history followed the document out of reach"
     );
 
     // And forgetting takes the objects with it, not just the rows.
     let objects: Vec<PathBuf> = history
-        .lock()
         .versions(&[renamed])
         .expect("versions")
         .into_iter()
         .map(|version| version.object)
         .collect();
-    history.lock().forget(&[renamed], None).expect("forget");
-    assert!(
-        history
-            .lock()
-            .versions(&[renamed])
-            .expect("versions")
-            .is_empty()
-    );
+    history.forget(&[renamed], None).expect("forget");
+    assert!(history.versions(&[renamed]).expect("versions").is_empty());
     for object in objects {
         assert!(!object.exists(), "{} was left behind", object.display());
     }
@@ -263,7 +254,7 @@ fn kept_twice(history: &SharedHistory, path: &Path) {
     heard_save(history, path);
     write_by_replacing(path, "segunda");
     heard_save(history, path);
-    assert_eq!(history.lock().versions(&[path]).expect("versions").len(), 1);
+    assert_eq!(history.versions(&[path]).expect("versions").len(), 1);
 }
 
 /// Guards: privacy action: a folder renamed while the service runs takes the
@@ -279,44 +270,18 @@ fn folder_rename_carries_the_history(history: &SharedHistory, home: &Path) {
     std::fs::create_dir(docs.join("arquivo")).expect("create the archive");
     std::fs::rename(docs.join("proj"), docs.join("arquivo/proj")).expect("move the folder");
     history
-        .lock()
         .note_rename(&docs.join("proj"), &docs.join("arquivo/proj"))
         .expect("note the rename");
     std::os::unix::fs::symlink(docs.join("arquivo/proj"), docs.join("proj")).expect("link");
 
     let moved = docs.join("arquivo/proj/a.odt");
-    assert_eq!(
-        history.lock().versions(&[&moved]).expect("versions").len(),
-        1
-    );
-    assert!(
-        history
-            .lock()
-            .versions(&[&inside])
-            .expect("versions")
-            .is_empty()
-    );
+    assert_eq!(history.versions(&[&moved]).expect("versions").len(), 1);
+    assert!(history.versions(&[&inside]).expect("versions").is_empty());
     for document in &beside {
-        assert_eq!(
-            history
-                .lock()
-                .versions(&[document])
-                .expect("versions")
-                .len(),
-            1
-        );
+        assert_eq!(history.versions(&[document]).expect("versions").len(), 1);
     }
-    history
-        .lock()
-        .forget(&[&moved], Some(&moved))
-        .expect("forget");
-    assert!(
-        history
-            .lock()
-            .versions(&[&moved])
-            .expect("versions")
-            .is_empty()
-    );
+    history.forget(&[&moved], Some(&moved)).expect("forget");
+    assert!(history.versions(&[&moved]).expect("versions").is_empty());
 }
 
 /// Guards: privacy action: forgetting a document through its path erases the
@@ -328,17 +293,8 @@ fn forget_after_a_move_while_stopped(history: &SharedHistory, home: &Path) {
     kept_twice(history, &before);
     std::fs::rename(docs.join("pasta"), docs.join("arquivo/pasta")).expect("move the folder");
     let now_at = docs.join("arquivo/pasta/c.odt");
-    history
-        .lock()
-        .forget(&[&now_at], Some(&now_at))
-        .expect("forget");
-    assert!(
-        history
-            .lock()
-            .versions(&[&before])
-            .expect("versions")
-            .is_empty()
-    );
+    history.forget(&[&now_at], Some(&now_at)).expect("forget");
+    assert!(history.versions(&[&before]).expect("versions").is_empty());
 }
 
 /// Guards: persisted data: `rm -r velha; mv nova velha` offers the deleted
@@ -354,37 +310,148 @@ fn folder_moved_onto_a_vanished_one(history: &SharedHistory, home: &Path) {
         objects.extend(listed_objects(history, document));
     }
     std::fs::remove_dir_all(docs.join("velha")).expect("delete the folder");
+    heard_deletion(history, &docs.join("velha"));
     kept_twice(history, &docs.join("nova/e.odt"));
+    let arriving = listed_objects(history, &docs.join("nova/e.odt"));
     std::fs::rename(docs.join("nova"), docs.join("velha")).expect("move the folder");
     history
-        .lock()
         .note_rename(&docs.join("nova"), &docs.join("velha"))
         .expect("note the rename");
-    assert_eq!(
-        history
-            .lock()
-            .versions(&[&vanished])
-            .expect("versions")
-            .len(),
-        1
-    );
+    assert_eq!(arriving.len(), 1);
+    assert_eq!(listed_objects(history, &vanished), arriving);
     std::fs::write(&unmatched, "nova").expect("write");
     heard_save(history, &unmatched);
     assert!(
         history
-            .lock()
             .versions(&[&unmatched])
             .expect("versions")
             .is_empty()
     );
     for document in [&vanished, &unmatched] {
-        history
-            .lock()
-            .forget(&[document], Some(document))
-            .expect("forget");
+        history.forget(&[document], Some(document)).expect("forget");
     }
     for object in objects {
         assert!(!object.exists(), "{} was left behind", object.display());
+    }
+}
+
+fn heard_deletion(history: &SharedHistory, path: &Path) {
+    history
+        .lock()
+        .note_gone(path, Instant::now())
+        .expect("note the deletion");
+}
+
+/// Guards: persisted data: `rm a; mv b a` lists `b`'s versions at `a` and not
+/// the deleted document's, while a save that deletes first, with no history of
+/// its own to bring, keeps the document's.
+fn document_renamed_onto_a_deleted_one(history: &SharedHistory, home: &Path) {
+    let folder = home.join("Documentos/troca");
+    let (deleted, renamed) = (folder.join("a.odt"), folder.join("b.odt"));
+    kept_twice(history, &deleted);
+    kept_twice(history, &renamed);
+    let first = listed_objects(history, &deleted);
+    let arriving = listed_objects(history, &renamed);
+
+    std::fs::remove_file(&deleted).expect("delete");
+    heard_deletion(history, &deleted);
+    std::fs::write(&deleted, "saved after deleting").expect("write");
+    heard_save(history, &deleted);
+    let saved = listed_objects(history, &deleted);
+    assert!(first.iter().all(|object| saved.contains(object)));
+
+    std::fs::remove_file(&deleted).expect("delete");
+    heard_deletion(history, &deleted);
+    std::fs::rename(&renamed, &deleted).expect("rename");
+    history
+        .note_rename(&renamed, &deleted)
+        .expect("note the rename");
+    heard_save(history, &deleted);
+    assert_eq!(listed_objects(history, &deleted), arriving);
+}
+
+/// Guards: persisted data: `rm x/a; mv x y; mv b y/a` lists `b`'s versions at
+/// `y/a` and not the deleted document's, while the documents still in the
+/// folder take theirs along, one put back unheard included.
+fn folder_renamed_after_a_deletion_inside(history: &SharedHistory, home: &Path) {
+    let docs = home.join("Documentos/pastas");
+    let (folder, moved) = (docs.join("x"), docs.join("y"));
+    let arriving = docs.join("b.odt");
+    for name in ["a.odt", "kept.odt", "sub/back.odt"] {
+        kept_twice(history, &folder.join(name));
+    }
+    kept_twice(history, &arriving);
+    let listed = |path: &Path| listed_objects(history, path);
+    let (kept, back) = (
+        listed(&folder.join("kept.odt")),
+        listed(&folder.join("sub/back.odt")),
+    );
+    let brought = listed(&arriving);
+
+    std::fs::remove_file(folder.join("a.odt")).expect("delete");
+    heard_deletion(history, &folder.join("a.odt"));
+    heard_deletion(history, &folder.join("sub"));
+    std::fs::rename(&folder, &moved).expect("rename the folder");
+    heard_deletion(history, &folder);
+    history
+        .note_rename(&folder, &moved)
+        .expect("note the folder's rename");
+    assert_eq!(listed(&moved.join("kept.odt")), kept);
+    assert_eq!(listed(&moved.join("sub/back.odt")), back);
+
+    let arrived = moved.join("a.odt");
+    std::fs::rename(&arriving, &arrived).expect("rename");
+    history
+        .note_rename(&arriving, &arrived)
+        .expect("note the rename");
+    heard_save(history, &arrived);
+    assert_eq!(listed(&arrived), brought);
+}
+
+/// Guards: persisted data: a document restored right after `rm -r velho; mv
+/// novo velho`, before either is heard, lists the state the restore replaced.
+/// The same for a document moved alone.
+fn undo_kept_before_a_move_is_heard(history: &SharedHistory, home: &Path) {
+    for (from, to, document) in [
+        ("cedo/novo", "cedo/velho", "cedo/velho/a.odt"),
+        ("cedo/b.odt", "cedo/c.odt", "cedo/c.odt"),
+    ] {
+        let docs = home.join("Documentos");
+        let (from, to, document) = (docs.join(from), docs.join(to), docs.join(document));
+        let source = from.join(document.strip_prefix(&to).expect("below the destination"));
+        let source = if document == to { from.clone() } else { source };
+        kept_twice(history, &source);
+        kept_twice(history, &document);
+        let deleted_at = Instant::now();
+        if to.is_dir() {
+            std::fs::remove_dir_all(&to).expect("delete the folder");
+        } else {
+            std::fs::remove_file(&to).expect("delete the document");
+        }
+        std::fs::rename(&from, &to).expect("move");
+        write_by_replacing(&document, "unsaved until the restore");
+        assert!(
+            history
+                .save_version(&document, Reason::BeforeRestore)
+                .expect("keep the undo")
+        );
+        write_by_replacing(&document, "restored");
+        history
+            .lock()
+            .note_gone(&to, deleted_at)
+            .expect("note the deletion");
+        history.note_rename(&from, &to).expect("note the rename");
+        heard_save(history, &document);
+        assert!(
+            listed_objects(history, &document)
+                .iter()
+                .any(
+                    |object| std::fs::read_to_string(object).expect("read a version")
+                        == "unsaved until the restore"
+                ),
+            "{} lost its undo",
+            document.display()
+        );
     }
 }
 
@@ -403,16 +470,12 @@ fn folder_moved_while_stopped(history: &mut SharedHistory, home: &Path) {
     std::fs::write(docs.join("origem/x.odt"), "outra").expect("write");
     std::fs::rename(docs.join("origem"), docs.join("destino")).expect("move onto the namesake");
     history
-        .lock()
         .note_rename(&docs.join("origem"), &docs.join("destino"))
         .expect("note the rename");
     heard_save(history, &document);
     assert!(listed_objects(history, &document).is_empty());
     let moved = docs.join("guardada/x.odt");
-    history
-        .lock()
-        .forget(&[&moved], Some(&moved))
-        .expect("forget");
+    history.forget(&[&moved], Some(&moved)).expect("forget");
     for object in kept {
         assert!(!object.exists(), "{} was left behind", object.display());
     }
@@ -421,7 +484,6 @@ fn folder_moved_while_stopped(history: &mut SharedHistory, home: &Path) {
 /// The objects of the versions listed for `path`.
 fn listed_objects(history: &SharedHistory, path: &Path) -> Vec<PathBuf> {
     history
-        .lock()
         .versions(&[path])
         .expect("versions")
         .into_iter()
@@ -433,10 +495,7 @@ fn listed_objects(history: &SharedHistory, path: &Path) -> Vec<PathBuf> {
 /// saved, as the watcher never heard it change.
 fn caught_up(history: &SharedHistory, documents: &[&Path]) {
     for document in documents {
-        history
-            .lock()
-            .save_version(document, Reason::Saved)
-            .expect("save");
+        history.save_version(document, Reason::Saved).expect("save");
     }
 }
 
@@ -499,7 +558,13 @@ fn parked_versions_forgotten(history: &mut SharedHistory, home: &Path) {
     *history = restarted();
     caught_up(history, &[&r, &s]);
     assert!(listed_objects(history, &s).is_empty());
-    history.lock().forget(&[&r], Some(&r)).expect("forget");
+    let at_r = listed_objects(history, &r);
+    assert!(!of_r.is_empty());
+    for object in &of_r {
+        assert!(object.exists(), "{} is already gone", object.display());
+        assert!(!at_r.contains(object), "{} is listed", object.display());
+    }
+    history.forget(&[&r], Some(&r)).expect("forget");
     for object in of_r {
         assert!(!object.exists(), "{} was left behind", object.display());
     }
@@ -518,7 +583,6 @@ fn linked_folder_never_kept(history: &SharedHistory, home: &Path) {
     assert!(!heard_save(history, &through_link));
     assert!(
         history
-            .lock()
             .versions(&[&through_link])
             .expect("versions")
             .is_empty()

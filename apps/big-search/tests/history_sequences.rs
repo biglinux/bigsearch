@@ -19,9 +19,9 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{Instant, UNIX_EPOCH};
 
-use big_search::history::{History, Reason, SharedHistory, Support, check_kept_paths};
+use big_search::history::{History, Reason, SharedHistory, Support, Unavailable, check_kept_paths};
 use big_search::settings::{normalized_client_path, sources};
 use rusqlite::{Connection, params};
 
@@ -390,13 +390,21 @@ impl World {
     /// the path settled at once, the version kept once the file is quiet.
     fn saved(&mut self, path: &Path) {
         if let Some(history) = &self.history {
-            let mut store = history.lock();
-            store.note_change(path).expect("note the change");
-            store
+            history.note_change(path).expect("note the change");
+            history
                 .save_version(path, Reason::Saved)
                 .expect("save a version");
-            drop(store);
             self.attribute(path);
+        }
+    }
+
+    /// A deletion the watcher hears while the service runs.
+    fn deleted(&mut self, path: &Path) {
+        if let Some(history) = &self.history {
+            history
+                .lock()
+                .note_gone(path, Instant::now())
+                .expect("note the deletion");
         }
     }
 
@@ -425,6 +433,7 @@ impl World {
                     self.note(&format!("rm {}", document.display()));
                     std::fs::remove_file(&document).expect("delete a document");
                     self.lineage.remove(&document);
+                    self.deleted(&document);
                 }
             }
             17 => {
@@ -432,6 +441,7 @@ impl World {
                     self.note(&format!("rm -r {}", folder.display()));
                     std::fs::remove_dir_all(&folder).expect("delete a folder");
                     self.bury(&folder);
+                    self.deleted(&folder);
                 }
             }
             18 | 19 => self.rename_document(&tree),
@@ -528,10 +538,7 @@ impl World {
         std::fs::rename(&from, &to).expect("move a folder");
         self.carry(&from, &to);
         if let Some(history) = &self.history {
-            history
-                .lock()
-                .note_rename(&from, &to)
-                .expect("follow the rename");
+            history.note_rename(&from, &to).expect("follow the rename");
             for (id, key) in &left {
                 if !parked_from(&self.store, key).contains(id) {
                     self.fail(&format!(
@@ -563,6 +570,7 @@ impl World {
         ));
         std::fs::remove_dir_all(&replaced).expect("delete the folder");
         self.bury(&replaced);
+        self.deleted(&replaced);
         std::os::unix::fs::symlink(&target, &replaced).expect("link in its place");
     }
 
@@ -616,17 +624,29 @@ impl World {
             return false;
         }
         self.note(&format!("mv {} {}", from.display(), to.display()));
+        // With nothing there, the row at the destination is a deleted
+        // document's, which no other document with a row takes over.
+        let left = row_at(&self.store, to).filter(|_| {
+            self.history.is_some()
+                && std::fs::symlink_metadata(to).is_err()
+                && row_at(&self.store, from).is_some()
+        });
         std::fs::rename(from, to).expect("rename a document");
         let lineage = self.lineage.remove(from).expect("a living document");
         self.lineage.insert(to.to_path_buf(), lineage);
         match &self.history {
-            Some(history) => history
-                .lock()
-                .note_rename(from, to)
-                .expect("follow the rename"),
+            Some(history) => history.note_rename(from, to).expect("follow the rename"),
             None => {
                 self.scattered.insert(lineage);
             }
+        }
+        if let Some(id) = left
+            && !parked_from(&self.store, to).contains(&id)
+        {
+            self.fail(&format!(
+                "the row of the document deleted at {} was not parked",
+                to.display()
+            ));
         }
         self.saved(to);
         true
@@ -652,11 +672,24 @@ impl World {
             .as_ref()
             .filter(|resolved| std::fs::symlink_metadata(resolved).is_ok())
             .map(|resolved| identity(resolved));
+        let mut asked: Vec<i64> = spellings
+            .iter()
+            .flat_map(|path| {
+                let at_path = row_at(&self.store, path);
+                parked_from(&self.store, path).into_iter().chain(at_path)
+            })
+            .collect();
+        asked.extend(file.iter().flat_map(|&file| rows_of(&self.store, file)));
+        let asked: HashSet<String> = asked
+            .into_iter()
+            .flat_map(|id| objects(&self.store, Some(id)))
+            .collect();
+        let mut others = objects(&self.store, None);
+        others.retain(|object| !asked.contains(object));
         let lineages_before = self.lineages_kept();
         self.history
             .as_ref()
             .expect("running")
-            .lock()
             .forget(&spellings, resolved.as_deref())
             .expect("forget");
         let forgotten: Vec<u32> = lineages_before
@@ -666,6 +699,10 @@ impl World {
         self.kept.retain(|lineage| !forgotten.contains(lineage));
 
         let conn = &self.store;
+        let left = objects(conn, None);
+        if let Some(lost) = others.iter().find(|object| !left.contains(object)) {
+            self.fail(&format!("the forget also erased {lost}"));
+        }
         for path in &spellings {
             if row_at(conn, path).is_some() {
                 self.fail(&format!(
@@ -719,15 +756,13 @@ impl World {
         let Some(history) = &self.history else {
             return;
         };
-        let mut store = history.lock();
         let outcome = if spelled == path {
             Ok(())
         } else {
-            store.check_restore_through(&spelled, &path)
+            history.check_restore_through(&spelled, &path)
         }
-        .and_then(|()| store.save_version(&path, Reason::BeforeRestore));
-        let oldest = store.versions(&[&path]).expect("versions").pop();
-        drop(store);
+        .and_then(|()| history.save_version(&path, Reason::BeforeRestore));
+        let oldest = history.versions(&[&path]).expect("versions").pop();
         self.note(&format!("restore {}: {outcome:?}", spelled.display()));
         if outcome.is_ok() {
             self.attribute(&path);
@@ -772,13 +807,14 @@ impl World {
                 continue;
             }
             let metadata = std::fs::metadata(&document).expect("stat");
-            let mut store = history.lock();
-            let unkept = store.unkept(vec![(document.clone(), metadata.mtime(), metadata.len())]);
+            let unkept =
+                history
+                    .lock()
+                    .unkept(vec![(document.clone(), metadata.mtime(), metadata.len())]);
             if !unkept.is_empty() {
-                store
+                history
                     .save_version(&document, Reason::Saved)
                     .expect("save a version");
-                drop(store);
                 self.attribute(&document);
             }
         }
@@ -869,7 +905,7 @@ impl World {
         let folder = big_search::config::history_dir().join("objects");
         for document in documents {
             let lineage = self.lineage[document];
-            let listed = history.lock().versions(&[document]).expect("versions");
+            let listed = history.versions(&[document]).expect("versions");
             for version in listed {
                 let name = version
                     .object
@@ -906,6 +942,19 @@ fn every_sequence_keeps_the_promises() {
     // Asked before the checks open the store, which an unsupported disk never gets.
     let support = started().lock().support();
     if let Support::Unavailable(reason) = support {
+        assert!(
+            matches!(
+                reason,
+                Unavailable::NoReflink | Unavailable::OldKernel | Unavailable::LiveSession
+            ),
+            "unexpected reason: {}",
+            reason.as_str()
+        );
+        assert!(
+            std::env::var_os("HISTORY_TESTS_REQUIRED").is_none(),
+            "HISTORY_TESTS_REQUIRED is set and this disk keeps no versions: {}",
+            reason.as_str()
+        );
         eprintln!(
             "this filesystem keeps no versions ({}); test declared unsupported",
             reason.as_str()

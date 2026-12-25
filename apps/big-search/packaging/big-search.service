@@ -52,6 +52,15 @@ ProtectHome=read-only
 # exist. A custom XDG_DATA_HOME in the service environment is not covered.
 ExecStartPre=+/usr/bin/mkdir -p -m 0700 %h/.local/share/big-search %t/biglinux
 ReadWritePaths=%h/.local/share/big-search %t/biglinux
+# Of the runtime directory it sees its own folder and GVfs's network shares: a
+# datagram socket there (an input injector's, a manager's) takes messages without
+# a connect, which the filter below refuses. A share mounted after the start
+# shows only in a folder that was there to bind, and keeps the access it was
+# mounted with, as a disk plugged in after the start does.
+ExecStartPre=-+/usr/bin/mkdir -p -m 0700 %t/gvfs
+TemporaryFileSystem=%t:ro
+BindPaths=%t/biglinux
+BindReadOnlyPaths=-%t/gvfs
 # Private writable /tmp: with ProtectSystem=strict and ProtectHome=read-only
 # every default temp dir is read-only, and SQLite cannot spill
 # (SQLITE_IOERR_GETTEMPPATH), which aborts the startup reconcile. The daemon
@@ -75,6 +84,11 @@ RestrictAddressFamilies=AF_UNIX
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @mount @reboot @swap @obsolete
+# The daemon serves its socket and connects to none. The session bus, the user
+# manager and other programs' sockets run commands for whoever asks, outside
+# this sandbox, and a read-only mount does not stop a connect; io_uring would
+# connect past the filter.
+SystemCallFilter=~connect:EPERM io_uring_setup:EPERM
 
 [Install]
 WantedBy=default.target

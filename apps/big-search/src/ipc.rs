@@ -375,8 +375,8 @@ fn dispatch(
             control.paused.store(false, Ordering::Relaxed);
             send_control_command(control, WatchControlCommand::Resume)
         }
-        RequestBody::Rescan if control.paused.load(Ordering::Relaxed) => {
-            err("indexing is paused; `big-search resume` resumes it and rescans")
+        RequestBody::Rescan | RequestBody::Rebuild if control.paused.load(Ordering::Relaxed) => {
+            err("indexing is paused; run `big-search resume` first")
         }
         RequestBody::Rescan => send_control_command(control, WatchControlCommand::Rescan),
         RequestBody::Rebuild => send_control_command(control, WatchControlCommand::Rebuild),
@@ -392,16 +392,12 @@ fn dispatch(
             let Some(spellings) = version_spellings(&request.path) else {
                 return err(format!("{} is relative or holds ..", request.path));
             };
-            // The file the path leads to now: its versions kept under a path
-            // it had before go too.
-            let resolved = settings::sources().resolved_client_path(Path::new(&request.path));
-            history_reply(history, |store| {
-                store.forget(&spellings, resolved.as_deref())
-            })
+            // The file the path leads to now, resolved once with the keys: its
+            // versions kept under a path it had before go too.
+            let resolved = spellings.get(1).map(PathBuf::as_path);
+            history_reply(history.forget(&spellings, resolved))
         }
-        RequestBody::ClearHistory => {
-            history_reply(history, crate::history::History::forget_everything)
-        }
+        RequestBody::ClearHistory => history_reply(history.lock().forget_everything()),
         RequestBody::Sources => Reply::Sources {
             v: PROTOCOL_VERSION,
             roots: indexed_roots(),
@@ -539,8 +535,7 @@ fn versions_reply(
     let Some(spellings) = version_spellings(&request.path) else {
         return err(format!("{} is relative or holds ..", request.path));
     };
-    let store = history.lock();
-    let versions = match store.versions(&spellings) {
+    let versions = match history.versions(&spellings) {
         Ok(versions) => versions,
         Err(e) => return err(format!("versions: {e:#}")),
     };
@@ -555,6 +550,7 @@ fn versions_reply(
             was_named: version.was_named,
         })
         .collect();
+    let store = history.lock();
     Reply::Versions {
         v: PROTOCOL_VERSION,
         versions,
@@ -585,14 +581,15 @@ fn save_version_reply(
         return err(format!("{} is not in a searched folder", request.path));
     };
     let spelled = settings::normalized_client_path(Path::new(&request.path));
-    history_reply(history, |store| {
-        if let Some(spelled) = spelled.filter(|spelled| *spelled != path) {
-            store.check_restore_through(&spelled, &path)?;
-        }
-        store
+    let checked = match spelled.filter(|spelled| *spelled != path) {
+        Some(spelled) => history.check_restore_through(&spelled, &path),
+        None => Ok(()),
+    };
+    history_reply(checked.and_then(|()| {
+        history
             .save_version(&path, crate::history::Reason::BeforeRestore)
             .map(|_| ())
-    })
+    }))
 }
 
 /// The catalogued directories. `content` is per source: off when `names_only`
@@ -620,8 +617,11 @@ fn flat_directory_file_bytes(dir: &Path) -> u64 {
         let Ok(entry) = entry else {
             return 0;
         };
-        let Ok(metadata) = entry.metadata() else {
-            return 0;
+        // The index deletes merged segments while it is listed.
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return 0,
         };
         if metadata.is_file() {
             total = total.saturating_add(metadata.len());
@@ -665,6 +665,14 @@ fn register_origin(f: impl FnOnce(&origin::OriginWriter) -> Result<()>) -> Reply
 }
 
 fn send_control_command(control: &Control, control_command: WatchControlCommand) -> Reply {
+    if control.activity.load(Ordering::Relaxed) == crate::watch::ACTIVITY_FAILED
+        && matches!(
+            control_command,
+            WatchControlCommand::Rebuild | WatchControlCommand::ReindexPath(_)
+        )
+    {
+        return err("indexing failed; ask again after the service starts anew");
+    }
     match control
         .commands
         .send(WatchMessage::ControlCommand(control_command))
@@ -676,13 +684,9 @@ fn send_control_command(control: &Control, control_command: WatchControlCommand)
     }
 }
 
-/// Run one change against the versions store and answer plainly.
-fn history_reply(
-    history: &crate::history::SharedHistory,
-    change: impl FnOnce(&mut crate::history::History) -> anyhow::Result<()>,
-) -> Reply {
-    let mut store = history.lock();
-    match change(&mut store) {
+/// Answer a change of the versions store plainly.
+fn history_reply(outcome: anyhow::Result<()>) -> Reply {
+    match outcome {
         Ok(()) => Reply::Ok {
             v: PROTOCOL_VERSION,
         },

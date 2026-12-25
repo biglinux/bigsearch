@@ -88,7 +88,7 @@ fn schema_avoids_position_indexing() {
 #[test]
 fn body_stays_out_of_name_index() {
     // Both schema reads below resolve the mode another test may be setting.
-    let _lock = crate::test_env::ENV_LOCK.lock().unwrap();
+    let _lock = crate::test_env::env_lock();
     let name_schema = build_name_schema();
     assert!(name_schema.get_field("body").is_err());
 
@@ -134,8 +134,8 @@ fn read_only_content_keeps_stored_profile() {
 /// limit) and a shell command (by the machine's RAM) open the same index.
 #[test]
 fn auto_keeps_stored_content_detail() {
-    use crate::test_env::{ENV_LOCK, EnvVarGuard};
-    let _lock = ENV_LOCK.lock().unwrap();
+    use crate::test_env::{EnvVarGuard, env_lock};
+    let _lock = env_lock();
     for (stored, explicit, explicit_record) in [
         (
             IndexRecordOption::Basic,
