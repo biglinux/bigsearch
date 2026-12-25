@@ -720,8 +720,10 @@ fn body_upsert_keeps_one_document() {
 
     let content_index = crate::index::open_content_or_create(&base.join("content-idx")).unwrap();
     let content_fields = crate::index::content_fields(&content_index).unwrap();
+    // One writer: a process another test is starting can hold a dropped one's
+    // lock until it runs its program.
+    let mut writer = crate::index::content_writer(&content_index).unwrap();
     for body in ["old text", "new text"] {
-        let mut writer = crate::index::content_writer(&content_index).unwrap();
         upsert_with_body(&writer, &content_fields, &path, body).unwrap();
         writer.commit().unwrap();
     }
