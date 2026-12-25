@@ -78,8 +78,9 @@ pub type CatalogCursor = Option<String>;
 /// [`prune_orphaned_content`] cannot find these: it is driven by content state
 /// rows, and [`clear_content_state`] (called among others by the daemon's own
 /// startup when the name index is empty) drops the rows outside the folders it
-/// keeps while leaving the documents in place. From then on nothing references them, no bookkeeping can
-/// see them, and they answer content searches with files that are gone.
+/// keeps while leaving the documents in place. From then on nothing references
+/// them, no bookkeeping can see them, and they answer content searches with
+/// files that are gone.
 ///
 /// Walks every live document, so this is a startup repair, not a per-pass step.
 ///
@@ -657,7 +658,10 @@ pub(crate) fn mark_content_stale(path: &Path) -> Result<()> {
 /// they missed before, so that a start reads those again, once.
 const READERS_VERSION: i64 = 1;
 const READERS_VERSION_KEY: &str = "content_readers_version";
-const REREAD_EXTENSIONS: [&str; 8] = ["doc", "docx", "odp", "ods", "odt", "pptx", "rtf", "xlsx"];
+const REREAD_EXTENSIONS: [&str; 13] = [
+    "doc", "docx", "eml", "epub", "htm", "html", "odp", "ods", "odt", "pptx", "rtf", "xhtml",
+    "xlsx",
+];
 
 /// Marks the documents an older version's readers may have read badly, for the
 /// content pass to read again. Each keeps answering searches with the text it

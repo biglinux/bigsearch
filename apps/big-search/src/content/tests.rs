@@ -645,14 +645,21 @@ fn older_readings_read_again_once() {
         .unwrap()
     };
     let (document, note) = (Path::new("/h/Old.DOC"), Path::new("/h/note.txt"));
+    let others = ["/h/page.html", "/h/book.epub", "/h/letter.eml"].map(Path::new);
     let mut rows = open();
     rows.set(document, 5, 7);
+    for other in others {
+        rows.set(other, 5, 7);
+    }
     rows.set(note, 5, 7);
     rows.persist().unwrap();
 
     mark_older_readings_stale().unwrap();
     let mut rows = open();
     assert_eq!(rows.recorded(document), Some(STALE_CONTENT));
+    for other in others {
+        assert_eq!(rows.recorded(other), Some(STALE_CONTENT), "{other:?}");
+    }
     assert_eq!(rows.recorded(note), Some((5, 7)));
 
     rows.set(document, 5, 7);
