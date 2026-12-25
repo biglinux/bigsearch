@@ -58,7 +58,7 @@ fn rename_over_a_kept_document() {
     follow_renames(
         &transaction,
         [(Path::new("/d/a.md"), Path::new("/d/b.md"))],
-        &[],
+        &HashMap::new(),
         &HashMap::new(),
     )
     .unwrap();
@@ -97,7 +97,7 @@ fn rename_with_a_missing_document() {
             (Path::new("/d/a.md"), Path::new("/d/b.md")),
             (Path::new("/d/c.md"), Path::new("/d/e.md")),
         ],
-        &[],
+        &HashMap::new(),
         &HashMap::new(),
     )
     .unwrap();
@@ -461,7 +461,7 @@ fn copy_follows_rows_changed_meanwhile() {
     follow_renames(
         &transaction,
         [(renamed.as_path(), real.as_path())],
-        &[],
+        &HashMap::new(),
         &HashMap::new(),
     )
     .unwrap();
@@ -833,7 +833,7 @@ fn rename_into_non_utf8_refused() {
         follow_renames(
             &transaction,
             [(Path::new("/d/a.md"), latin1)],
-            &[],
+            &HashMap::new(),
             &HashMap::new()
         )
         .is_err()

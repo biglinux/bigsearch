@@ -191,9 +191,9 @@ pub(super) fn parked_from(conn: &Connection, keys: &[&Path]) -> Result<Vec<i64>>
 /// Left alone, the unique path would refuse the move, and `from`'s row would
 /// expire with every version in it. A row whose document was found gone, or
 /// heard leaving (`gone`), is parked instead: at `to` it held nothing the
-/// rename overwrote. One found gone at `from` moves only with its own file,
-/// when `arrived` names the row, not with another one that arrived there. One
-/// behind a link moves with the link and stays behind it.
+/// rename overwrote. One found gone at `from` moves only when `settled` gives
+/// the `missing_since` it takes at `to`, not with another file that arrived
+/// there.
 ///
 /// # Errors
 ///
@@ -203,15 +203,15 @@ pub(super) fn parked_from(conn: &Connection, keys: &[&Path]) -> Result<Vec<i64>>
 pub(super) fn follow_renames<'a>(
     conn: &rusqlite::Transaction<'_>,
     moves: impl IntoIterator<Item = (&'a Path, &'a Path)>,
-    arrived: &[i64],
+    settled: &HashMap<i64, Option<i64>>,
     gone: &HashMap<i64, PathBuf>,
 ) -> Result<()> {
     for (from, to) in moves {
         let Some(moved) = kept_at(conn, from)? else {
             continue;
         };
-        let missing_since = moved.missing_since.filter(|_| !arrived.contains(&moved.id));
-        if missing_since.is_some_and(|since| since != BEHIND_LINK) {
+        let at_destination = settled.get(&moved.id);
+        if moved.missing_since.is_some() && at_destination.is_none() {
             park(conn, moved.id)?;
             continue;
         }
@@ -233,7 +233,7 @@ pub(super) fn follow_renames<'a>(
         }
         conn.execute(
             "UPDATE files SET current_path = ?2, missing_since = ?3 WHERE id = ?1",
-            params![from_id, key, missing_since],
+            params![from_id, key, at_destination.copied().flatten()],
         )?;
     }
     Ok(())

@@ -71,13 +71,7 @@ pub fn check_kept_paths(history: &SharedHistory) -> Result<()> {
         .collect();
 
     let now = now_secs();
-    let mut store = history.lock();
-    // Where a link took the place of what left, its rows follow the link.
-    for (_, kept, found) in &checked {
-        if matches!(found, AtKey::Link) {
-            store.gone.remove(&kept.id);
-        }
-    }
+    let store = history.lock();
     let Some(conn) = &store.conn else {
         return Ok(());
     };
@@ -134,7 +128,7 @@ fn is_gone(path: &Path) -> bool {
 /// Whether a folder on the way to `path` is a link, one leading nowhere
 /// included: asked once per folder. A key was a real path when kept, so the
 /// link took the folder's place later.
-fn is_below_link(path: &Path, linked_folders: &mut HashMap<PathBuf, bool>) -> bool {
+pub(super) fn is_below_link(path: &Path, linked_folders: &mut HashMap<PathBuf, bool>) -> bool {
     let Some(folder) = path.parent() else {
         return false;
     };

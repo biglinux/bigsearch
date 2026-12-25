@@ -5,6 +5,7 @@
 //! A step that writes what the filesystem said reads the document's row first
 //! and starts over when another thread changed that row meanwhile.
 
+use std::collections::HashMap;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -14,6 +15,8 @@ use anyhow::{Context, Result};
 
 use super::disk::{FileIdentity, clone_file, identity};
 use super::eligibility::eligible_metadata;
+use super::store::BEHIND_LINK;
+use super::worker::is_below_link;
 use super::{History, Reason, Version, not_kept_error, state_of};
 
 /// The one versions store, as everything that touches it holds it.
@@ -192,15 +195,23 @@ impl SharedHistory {
     ///
     /// Returns an error when the versions database cannot be written.
     pub fn note_rename(&self, from: &Path, to: &Path) -> Result<()> {
-        let vacant = self.lock().vacant_rows_moved(from, to)?;
-        let arrived: Vec<i64> = vacant
-            .into_iter()
-            .filter(|(kept, moved)| {
-                std::fs::symlink_metadata(moved).is_ok_and(|metadata| kept.records(&metadata))
-            })
-            .map(|(kept, _)| kept.id)
-            .collect();
-        self.lock().note_rename(from, to, &arrived)
+        let rows = self.lock().rows_met_by_rename(from, to)?;
+        // What arrived at `to` may have been renamed again, which is heard next.
+        let left_again = std::fs::symlink_metadata(to).is_err();
+        let mut linked_folders = HashMap::new();
+        let mut settled = HashMap::new();
+        for (kept, path) in rows {
+            let metadata = std::fs::symlink_metadata(&path);
+            if metadata.as_ref().is_ok_and(std::fs::Metadata::is_symlink)
+                || is_below_link(&path, &mut linked_folders)
+                || (left_again && kept.missing_since == Some(BEHIND_LINK))
+            {
+                settled.insert(kept.id, Some(BEHIND_LINK));
+            } else if metadata.is_ok_and(|metadata| kept.records(&metadata)) {
+                settled.insert(kept.id, None);
+            }
+        }
+        self.lock().note_rename(from, to, &settled)
     }
 
     /// Settle the row at `path` once the watcher heard a change there, before

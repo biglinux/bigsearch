@@ -67,6 +67,7 @@ fn versions_survive_replacing_saves() {
     created_where_a_document_left(&mut history, &home);
     parked_versions_forgotten(&mut history, &home);
     renamed_link_keeps_versions(&history, &home);
+    file_in_place_of_link(&history, &home);
     linked_folder_never_kept(&history, &home);
     non_documents_never_kept(&history, &home);
 }
@@ -409,35 +410,104 @@ fn folder_renamed_after_a_deletion_inside(history: &SharedHistory, home: &Path) 
     assert_eq!(listed(&arrived), brought);
 }
 
-/// Guards: persisted data: renaming the folder of a link, left where a folder
-/// moved to another disk was, keeps the versions behind it; a file that takes
-/// the link's place gets none of them.
+/// A folder of a document with versions, deleted as a move to another disk
+/// leaves it, with the versions listed at the document's path.
+fn moved_to_another_disk(history: &SharedHistory, folder: &Path) -> Vec<PathBuf> {
+    let document = folder.join("a.odt");
+    kept_twice(history, &document);
+    std::fs::remove_dir_all(folder).expect("move the folder away");
+    heard_deletion(history, &document);
+    heard_deletion(history, folder);
+    let kept = listed_objects(history, &document);
+    assert!(!kept.is_empty());
+    kept
+}
+
+/// Rename `from` to `to` and have the store hear it.
+fn heard_rename(history: &SharedHistory, from: &Path, to: &Path) {
+    std::fs::rename(from, to).expect("rename");
+    history.note_rename(from, to).expect("note the rename");
+}
+
+/// Guards: persisted data: the versions behind a link left where a folder moved
+/// to another disk was stay listed when the link, or a folder above it, is
+/// renamed, checked before or not, and when a link is renamed into its place.
 fn renamed_link_keeps_versions(history: &SharedHistory, home: &Path) {
+    use std::os::unix::fs::symlink;
     let docs = home.join("Documentos");
-    let (before, after) = (docs.join("com-link"), docs.join("com-link-novo"));
-    let folder = before.join("pasta");
+    let (disk, other_disk) = (home.join("unplugged"), home.join("plugged"));
+    let kept_at = |folder: &Path, kept: &[PathBuf]| {
+        let document = folder.join("a.odt");
+        assert_eq!(listed_objects(history, &document), kept);
+        check_kept_paths(history).expect("check the kept paths");
+        assert_eq!(listed_objects(history, &document), kept);
+    };
+
+    let above = docs.join("com-link");
+    let kept = moved_to_another_disk(history, &above.join("pasta"));
+    symlink(&disk, above.join("pasta")).expect("link");
+    let moved = docs.join("com-link-novo");
+    heard_rename(history, &above, &moved);
+    kept_at(&moved.join("pasta"), &kept);
+
+    // `ln -sfn` renames a new link over the old one.
+    let new_link = moved.join("novo-destino");
+    symlink(&other_disk, &new_link).expect("link");
+    heard_rename(history, &new_link, &moved.join("pasta"));
+    kept_at(&moved.join("pasta"), &kept);
+
+    // Renamed twice before the first rename is heard.
+    let (first, second) = (moved.join("primeiro"), moved.join("segundo"));
+    std::fs::rename(moved.join("pasta"), &first).expect("rename");
+    std::fs::rename(&first, &second).expect("rename");
+    for (from, to) in [(&moved.join("pasta"), &first), (&first, &second)] {
+        history.note_rename(from, to).expect("note the rename");
+    }
+    kept_at(&second, &kept);
+
+    let folder = docs.join("link-renomeado");
+    let kept = moved_to_another_disk(history, &folder);
+    symlink(&disk, &new_link).expect("link");
+    heard_rename(history, &new_link, &folder);
+    kept_at(&folder, &kept);
+}
+
+/// Guards: persisted data: a file that takes the place of a link gets none of
+/// the versions behind it, its folder renamed since or not, the link's folder
+/// on another disk or not.
+fn file_in_place_of_link(history: &SharedHistory, home: &Path) {
+    let docs = home.join("Documentos");
+    for (name, renamed) in [("troca", false), ("troca-renomeada", true)] {
+        let folder = docs.join(name);
+        moved_to_another_disk(history, &folder);
+        std::os::unix::fs::symlink(home.join("unplugged"), &folder).expect("link");
+        check_kept_paths(history).expect("check the kept paths");
+        std::fs::remove_file(&folder).expect("remove the link");
+        std::fs::create_dir(&folder).expect("create a folder");
+        std::fs::write(folder.join("a.odt"), "outra").expect("write");
+        let now_at = if renamed {
+            let now_at = docs.join("troca-nova");
+            heard_rename(history, &folder, &now_at);
+            now_at
+        } else {
+            check_kept_paths(history).expect("check the kept paths");
+            folder
+        };
+        assert!(listed_objects(history, &now_at.join("a.odt")).is_empty());
+    }
+
+    let (folder, away) = (docs.join("mesmo-disco"), home.join("fora"));
     kept_twice(history, &folder.join("a.odt"));
-    std::fs::remove_dir_all(&folder).expect("move the folder away");
+    std::fs::rename(&folder, &away).expect("move the folder");
     heard_deletion(history, &folder);
-    std::os::unix::fs::symlink(home.join("unplugged"), &folder).expect("link");
-    check_kept_paths(history).expect("check the kept paths");
-    let kept = listed_objects(history, &folder.join("a.odt"));
-    assert_eq!(kept.len(), 2);
-
-    std::fs::rename(&before, &after).expect("rename the link's folder");
-    history
-        .note_rename(&before, &after)
-        .expect("note the rename");
-    let (link, document) = (after.join("pasta"), after.join("pasta/a.odt"));
-    assert_eq!(listed_objects(history, &document), kept);
-    check_kept_paths(history).expect("check the kept paths");
-    assert_eq!(listed_objects(history, &document), kept);
-
+    std::os::unix::fs::symlink(&away, &folder).expect("link");
+    let link = docs.join("mesmo-disco-novo");
+    heard_rename(history, &folder, &link);
     std::fs::remove_file(&link).expect("remove the link");
     std::fs::create_dir(&link).expect("create a folder");
-    std::fs::write(&document, "outra").expect("write");
-    check_kept_paths(history).expect("check the kept paths");
-    assert!(listed_objects(history, &document).is_empty());
+    std::fs::write(link.join("a.odt"), "outra").expect("write");
+    heard_save(history, &link.join("a.odt"));
+    assert!(listed_objects(history, &link.join("a.odt")).is_empty());
 }
 
 /// Guards: persisted data: a document restored right after `rm -r velho; mv
