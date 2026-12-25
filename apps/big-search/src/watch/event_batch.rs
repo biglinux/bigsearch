@@ -188,7 +188,8 @@ impl WatchBatch {
         if let EventKind::Modify(ModifyKind::Name(RenameMode::Both)) = kind
             && let (Some(from), Some(to)) = (paths.first(), paths.get(1))
         {
-            // The pair comes right after its two halves.
+            // The pair repeats its two halves. Another event may stand between
+            // the first one and it: `History::note_rename` allows for that.
             self.history_events
                 .pop_if(|last| matches!(last, HistoryEvent::Changed(path) if path == to));
             self.history_events

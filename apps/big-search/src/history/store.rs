@@ -249,21 +249,15 @@ pub(super) fn join_rows(conn: &Connection, into: i64, rows: &[i64]) -> Result<()
     Ok(())
 }
 
-/// The rows below the folder `folder`, with their keys.
-pub(super) fn rows_under(conn: &Connection, folder: &Path) -> Result<Vec<(i64, PathBuf)>> {
-    let Some(key) = folder.to_str() else {
-        return Ok(Vec::new());
-    };
-    // `0` follows `/` in byte order, so the range is every key starting
-    // `folder/`, read from the unique index on the key.
-    conn.prepare(
-        "SELECT id, current_path FROM files WHERE current_path > ?1 AND current_path < ?2",
-    )?
-    .query_map(params![format!("{key}/"), format!("{key}0")], |row| {
-        Ok((row.get(0)?, PathBuf::from(row.get::<_, String>(1)?)))
-    })?
-    .collect::<rusqlite::Result<_>>()
-    .map_err(Into::into)
+/// Where `path`, at `from` or below it, is once `from` is renamed to `to`.
+pub(super) fn path_after_rename(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+    let below = path.strip_prefix(from).ok()?;
+    // Joining an empty path would ask for a folder: `to/`.
+    Some(if below.as_os_str().is_empty() {
+        to.to_path_buf()
+    } else {
+        to.join(below)
+    })
 }
 
 /// The rows at `path` or below it, with their keys.
@@ -271,7 +265,8 @@ pub(super) fn kept_under(conn: &Connection, path: &Path) -> Result<Vec<(PathBuf,
     let Some(key) = path.to_str() else {
         return Ok(Vec::new());
     };
-    // The key range is the one of `rows_under`.
+    // `0` follows `/` in byte order, so the range is every key starting
+    // `path/`, read from the unique index on the key.
     conn.prepare(
         "SELECT id, current_path, ino, born, missing_since FROM files
           WHERE current_path = ?1 OR (current_path > ?2 AND current_path < ?3)",

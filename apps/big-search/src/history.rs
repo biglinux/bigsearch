@@ -54,7 +54,8 @@ use disk::{FileIdentity, born, disk_capacity};
 use eligibility::{eligible_name, work_tree};
 use store::{
     Kept, file_id_for_path, first_stored, follow_renames, is_live_session, kept_at, kept_under,
-    now_secs, object_name, open_store, park, parked_from, prepare_store, rows_of_file, rows_under,
+    now_secs, object_name, open_store, park, parked_from, path_after_rename, prepare_store,
+    rows_of_file,
 };
 
 /// Why a version was written.
@@ -407,16 +408,7 @@ impl History {
         Ok(kept_under(conn, from)?
             .into_iter()
             .filter(|(_, kept)| kept.missing_since.is_some() || self.left_before(kept.id, from))
-            .filter_map(|(path, kept)| {
-                let below = path.strip_prefix(from).ok()?;
-                // Joining an empty path would ask for a folder: `to/`.
-                let moved = if below.as_os_str().is_empty() {
-                    to.to_path_buf()
-                } else {
-                    to.join(below)
-                };
-                Some((kept, moved))
-            })
+            .filter_map(|(path, kept)| Some((kept, path_after_rename(&path, from, to)?)))
             .collect())
     }
 
@@ -431,9 +423,7 @@ impl History {
         let Some(conn) = &self.conn else {
             return Ok(());
         };
-        let below = rows_under(conn, path)?.into_iter().map(|(id, _)| id);
-        let left = file_id_for_path(conn, path)?.into_iter().chain(below);
-        for id in left {
+        for (_, Kept { id, .. }) in kept_under(conn, path)? {
             let arrived_since = self
                 .restored
                 .get(&id)
@@ -451,23 +441,20 @@ impl History {
         let Some(conn) = &self.conn else {
             return Ok(());
         };
-        let mut moves: Vec<(i64, PathBuf, PathBuf)> = rows_under(conn, from)?
+        let mut moves: Vec<(i64, PathBuf, PathBuf)> = kept_under(conn, from)?
             .into_iter()
-            .filter_map(|(id, kept)| {
-                let moved = to.join(kept.strip_prefix(from).ok()?);
-                Some((id, kept, moved))
+            .filter_map(|(path, kept)| {
+                let moved = path_after_rename(&path, from, to)?;
+                Some((kept.id, path, moved))
             })
             .collect();
-        if let Some(id) = file_id_for_path(conn, from)? {
-            moves.push((id, from.to_path_buf(), to.to_path_buf()));
-        }
         // One deleted before its folder moved is not in the folder that arrived.
         moves.retain(|(id, _, _)| arrived.contains(id) || !self.left_before(*id, from));
         // Only to a place the versions could be asked for again. A document
         // renamed into a hidden name is on its way out: a file manager deletes
         // for good with one rename to `.something-delete-...` and then an
-        // unlink, and following it there would file the history
-        // under a name nobody can type, out of reach of the request to forget it.
+        // unlink, and following it there would file the history under a name
+        // nobody can type, out of reach of the request to forget it.
         for (id, _, moved) in &moves {
             if eligible_name(moved).is_ok() {
                 self.gone.remove(id);
@@ -481,11 +468,10 @@ impl History {
         // one arriving there, or that of a document that arrived with the
         // folder and was restored before the rename was heard here.
         let transaction = conn.unchecked_transaction()?;
-        for (file_id, kept) in rows_under(&transaction, to)? {
-            let missing =
-                kept_at(&transaction, &kept)?.is_some_and(|row| row.missing_since.is_some());
-            if missing || self.gone.contains_key(&file_id) {
-                park(&transaction, file_id)?;
+        for (path, kept) in kept_under(&transaction, to)? {
+            let vacant = kept.missing_since.is_some() || self.gone.contains_key(&kept.id);
+            if vacant && path != to {
+                park(&transaction, kept.id)?;
             }
         }
         follow_renames(

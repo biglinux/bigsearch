@@ -345,7 +345,7 @@ fn alias_fixture(name: &str) -> (crate::test_env::ScratchDir, History, PathBuf, 
 }
 
 /// Row `id` under `path`, with `file`'s identity and one version `object-{id}`.
-fn kept_under(conn: &Connection, path: &Path, id: i64, file: &Path) {
+fn insert_kept(conn: &Connection, path: &Path, id: i64, file: &Path) {
     let (fs, ino, born) = identity(file, &std::fs::symlink_metadata(file).unwrap()).unwrap();
     conn.execute(
         "INSERT INTO files(id, current_path, fs, ino, born, created_at)
@@ -367,7 +367,7 @@ fn kept_under(conn: &Connection, path: &Path, id: i64, file: &Path) {
 #[test]
 fn restore_through_kept_spelling() {
     let (dir, store, real, alias) = alias_fixture("bs-history-restore-spelling");
-    kept_under(store.conn.as_ref().unwrap(), &alias, 1, &real);
+    insert_kept(store.conn.as_ref().unwrap(), &alias, 1, &real);
     let history = SharedHistory::new(store);
     let refusal = history
         .check_restore_through(&alias, &real)
@@ -409,8 +409,8 @@ fn copy_follows_rows_changed_meanwhile() {
     let renamed = dir.join("real/b.txt");
     {
         let conn = store.conn.as_ref().unwrap();
-        kept_under(conn, &renamed, 1, &real);
-        kept_under(conn, &real, 2, &real);
+        insert_kept(conn, &renamed, 1, &real);
+        insert_kept(conn, &real, 2, &real);
     }
     let version = copy_in_flight(&mut store, &dir, &real, "ff/renamed");
     let transaction = store
@@ -451,7 +451,7 @@ fn copy_follows_rows_changed_meanwhile() {
     let object = version.object.clone();
     let other = dir.join("real/other.txt");
     std::fs::write(&other, "another document").unwrap();
-    kept_under(store.conn.as_ref().unwrap(), &real, 3, &other);
+    insert_kept(store.conn.as_ref().unwrap(), &real, 3, &other);
     assert!(!store.finish_version(version, Ok(())).unwrap());
     assert!(!object.exists());
     assert_eq!(kept_objects(&store), ["object-3"]);
@@ -463,7 +463,7 @@ fn copy_follows_rows_changed_meanwhile() {
 fn unrecorded_copy_removed() {
     let (dir, mut store, real, _) = alias_fixture("bs-history-unrecorded");
     let conn = store.conn.as_ref().unwrap();
-    kept_under(conn, &real, 1, &real);
+    insert_kept(conn, &real, 1, &real);
     conn.execute_batch(
         "CREATE TRIGGER refuse BEFORE INSERT ON versions
          BEGIN SELECT RAISE(ABORT, 'refused'); END",
@@ -483,7 +483,7 @@ fn version_kept_when_thinning_fails() {
     let (dir, mut store, real, _) = alias_fixture("bs-history-thinning-fails");
     {
         let conn = store.conn.as_ref().unwrap();
-        kept_under(conn, &real, 1, &real);
+        insert_kept(conn, &real, 1, &real);
         conn.execute("UPDATE versions SET object = X'00'", [])
             .unwrap();
     }
@@ -642,7 +642,7 @@ fn restore_keeps_the_chosen_version() {
     store.keep_versions = 10;
     let now = store::now_secs();
     let conn = store.conn.as_ref().unwrap();
-    kept_under(conn, &real, 1, &real);
+    insert_kept(conn, &real, 1, &real);
     conn.execute("UPDATE versions SET saved_at = ?1", params![now - 7200])
         .unwrap();
     conn.execute(
@@ -665,7 +665,7 @@ fn forget_erases_the_name() {
     let file = dir.join("divorce-letter.txt");
     std::fs::write(&file, "kept").unwrap();
     let mut store = store_with(open_store(&dir.join("history.sqlite")).unwrap(), &dir);
-    kept_under(store.conn.as_ref().unwrap(), &file, 1, &file);
+    insert_kept(store.conn.as_ref().unwrap(), &file, 1, &file);
     let holds_name = || {
         ["history.sqlite", "history.sqlite-wal"].iter().any(|name| {
             let bytes = std::fs::read(dir.join(name)).unwrap_or_default();
@@ -679,7 +679,7 @@ fn forget_erases_the_name() {
     assert!(!holds_name());
 
     // One that could not erase is finished by the next, which finds no row.
-    kept_under(store.conn.as_ref().unwrap(), &file, 1, &file);
+    insert_kept(store.conn.as_ref().unwrap(), &file, 1, &file);
     let other = Connection::open(dir.join("history.sqlite")).unwrap();
     other
         .execute_batch("BEGIN; SELECT count(*) FROM files;")
@@ -708,8 +708,8 @@ fn undeletable_copy_reported() {
     let other = dir.join("real/other.txt");
     std::fs::write(&other, "another document").unwrap();
     let conn = store.conn.as_ref().unwrap();
-    kept_under(conn, &real, 1, &real);
-    kept_under(conn, &other, 2, &other);
+    insert_kept(conn, &real, 1, &real);
+    insert_kept(conn, &other, 2, &other);
     assert!(
         store
             .forget(&[&real], Some(&real), identity_at(&real).unwrap())
@@ -745,7 +745,7 @@ fn forget_reaches_the_file_rows() {
         conn.execute_batch("DELETE FROM versions; DELETE FROM files;")
             .unwrap();
         for (key, id, file) in rows {
-            kept_under(conn, key, *id, file);
+            insert_kept(conn, key, *id, file);
         }
         store
             .forget(spellings, Some(&real), identity_at(&real).unwrap())
@@ -769,7 +769,7 @@ fn forget_reaches_the_file_rows() {
     let conn = store.conn.as_ref().unwrap();
     conn.execute_batch("DELETE FROM versions; DELETE FROM files;")
         .unwrap();
-    kept_under(conn, &real, 1, &other);
+    insert_kept(conn, &real, 1, &other);
     park(conn, 1).unwrap();
     store
         .forget(&[&alias, &real], Some(&real), identity_at(&real).unwrap())
