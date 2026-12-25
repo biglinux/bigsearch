@@ -56,7 +56,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      CARGO_TARGET_DIR: /mnt/reflinks/target
       HISTORY_TESTS_REQUIRED: "1"
     steps:
       - name: Install system packages
@@ -65,25 +64,27 @@ jobs:
           sudo apt-get install --yes --no-install-recommends \
             btrfs-progs gettext libsqlite3-dev pkg-config poppler-utils shared-mime-info
 
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
       - name: Mount a disk that shares blocks
         run: |
           truncate --size=12G "$RUNNER_TEMP/reflinks.img"
           mkfs.btrfs --quiet "$RUNNER_TEMP/reflinks.img"
           sudo mkdir /mnt/reflinks
           sudo mount -o loop "$RUNNER_TEMP/reflinks.img" /mnt/reflinks
-          sudo install --directory --owner="$USER" /mnt/reflinks/target
-          # The daemon tests write below /tmp.
+          # The tests write below the checkout and below /tmp.
+          sudo install --directory --owner="$USER" /mnt/reflinks/checkout
+          sudo mount --bind /mnt/reflinks/checkout "$GITHUB_WORKSPACE"
           sudo install --directory --mode=1777 /mnt/reflinks/tmp
           sudo mount --bind /mnt/reflinks/tmp /tmp
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install the toolchain from rust-toolchain.toml
         run: rustup toolchain install
 
       - name: Test
-        run: >
-          cargo test --locked -p big-search --all-features
-          --test history_store --test history_sequences --test daemon_control
+        run: |
+          cargo test --locked -p big-search --all-features --lib history::
+          cargo test --locked -p big-search --all-features \
+            --test history_store --test history_sequences --test daemon_control

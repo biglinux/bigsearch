@@ -280,6 +280,10 @@ mod tests {
         let judged = std::fs::symlink_metadata(&source).unwrap();
         if let Err(Refusal::Device(_)) = clone_file(&source, &judged, &dir.join("probe")) {
             let _ = std::fs::remove_dir_all(&dir);
+            assert!(
+                std::env::var_os("HISTORY_TESTS_REQUIRED").is_none(),
+                "HISTORY_TESTS_REQUIRED is set and this disk cannot clone files"
+            );
             eprintln!("skipped: this filesystem cannot clone files");
             return;
         }
