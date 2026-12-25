@@ -157,9 +157,9 @@ more, its small segments are joined into one (`watch::compact_when_worth_it`,
 joining at three segments wrote less than the default policy (334 against 355
 MB) and left at most 2 segments instead of 4: cold queries took 124 to 374 ms
 instead of 335 to 655 ms, and 55 to 213 ms right after a full merge. At five,
-up to four segments wait between joins, and each join rewrites less often. On the notebook's own index a
-full merge took 61 MB to 32 MB and cold queries from 743 to 1041 ms down to 42
-to 62 ms.
+up to four segments wait between joins, and each join rewrites less often. On
+the notebook's own index a full merge took 61 MB to 32 MB and cold queries from
+743 to 1041 ms down to 42 to 62 ms.
 
 `reindex` writes both indexes without merges and merges each into one segment
 at the end (`index::merge_into_one_segment`): tantivy's policy rewrites the same
@@ -470,8 +470,8 @@ against 1.5 ms in-process.
 ### Word 97-2003 through `antiword`
 
 OLE2 is a compound binary format, not zip and XML. `antiword -m UTF-8.txt -w 0`
-runs through the same runner as `pdftotext`. Against `catdoc`, on 19 Word files and 31 saved by LibreOffice, with
-LibreOffice's text as reference: `antiword` recall 0.99 and 1.00, accented words
+runs through the same runner as `pdftotext`. Against `catdoc`, on 19 Word files
+and 31 saved by LibreOffice, with LibreOffice's text as reference: `antiword` recall 0.99 and 1.00, accented words
 243 of 246 and 10,842 of 10,858; `catdoc` 0.88 and 0.00 (empty on every
 LibreOffice file), 188 of 246, and it reads the text as Cyrillic without
 `-s cp1252`. Both take 1 to 2 ms a file. `litchi`, a native OLE2 crate, is the
@@ -745,8 +745,8 @@ or `0`, `false`, `no` or `off`, in any case; any other value is ignored.
 
 Debug builds and tests also read `BIG_SEARCH_CATALOG_CONTENT_BATCH`,
 `BIG_SEARCH_DAEMON_CONTENT_BATCH`, `BIG_SEARCH_DAEMON_CONTENT_BATCH_MB`,
-`BIG_SEARCH_DAEMON_CONTENT_IDLE_MS`, which shrink batches and waits,
-and `BIG_SEARCH_KEEP_PRIORITY`, which keeps the indexer at normal priority; a
+`BIG_SEARCH_DAEMON_CONTENT_IDLE_MS` and `BIG_SEARCH_FAILURE_WAIT_MS`, which
+shrink batches and waits, and `BIG_SEARCH_KEEP_PRIORITY`, which keeps the indexer at normal priority; a
 release build ignores them.
 
 ## 10. Dependencies
@@ -789,8 +789,8 @@ D-Bus. `deny.toml` admits crates.io only, and `Cargo.lock` is committed.
   learns of the move that brought the document there: that row was used after
   the deletion was heard, so it is joined, not parked. When events were lost,
   the missing sweep runs at once. A heard save keeps the row at the path.
-  Nothing hands rows to a file by its identity. A row is parked when its path holds a file it does not record
-  that the service cannot have seen arrive: one born before the run (checked
+  Nothing hands rows to a file by its identity. A row is parked when its path
+  holds a file it does not record that the service cannot have seen arrive: one born before the run (checked
   for every row at a start, before anything heard), or one arriving where
   the row's document was found gone by the missing sweep; also a row that
   reaches its file through a folder replaced by a link. A parked row has no
@@ -840,7 +840,7 @@ D-Bus. `deny.toml` admits crates.io only, and `Cargo.lock` is committed.
   subtree), `NoNewPrivileges=yes`, `RestrictAddressFamilies=AF_UNIX`,
   `SystemCallFilter=@system-service` minus `@privileged @mount @reboot @swap
   @obsolete`, `connect` and `io_uring_setup` (no reaching the session bus or
-  the user manager, which run commands outside it), `MemoryDenyWriteExecute=yes`, `RestrictNamespaces=yes`,
-  `LockPersonality=yes` and `PrivateTmp=yes`.
+  the user manager, which run commands outside it), `MemoryDenyWriteExecute=yes`,
+  `RestrictNamespaces=yes`, `LockPersonality=yes` and `PrivateTmp=yes`.
 - The daemon never writes `config.toml` or the user ignore file; the CLI seeds
   them.

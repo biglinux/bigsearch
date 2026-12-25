@@ -633,9 +633,9 @@ fn content_state_sync_marker(dir: &Path) -> std::path::PathBuf {
 ///
 /// The marker is only trustworthy because exactly one thing creates such
 /// documents ([`crate::content::clear_content_state`], which drops the rows
-/// outside the folders it keeps and leaves the documents behind) and that function clears this marker. A
-/// "done once" flag without that coupling would suppress the repair precisely
-/// when it became necessary again.
+/// outside the folders it keeps and leaves the documents behind) and that
+/// function clears this marker. A "done once" flag without that coupling would
+/// suppress the repair precisely when it became necessary again.
 pub fn is_unreferenced_pruned(dir: &Path) -> bool {
     unreferenced_prune_marker(dir).exists()
 }

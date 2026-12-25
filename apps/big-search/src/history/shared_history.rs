@@ -70,8 +70,8 @@ impl SharedHistory {
     ///
     /// # Errors
     ///
-    /// Returns an error when the versions database or store cannot be written, and before a
-    /// restore when the current state exists but cannot be kept.
+    /// Returns an error when the versions database or store cannot be written,
+    /// and before a restore when the current state exists but cannot be kept.
     pub fn save_version(&self, path: &Path, reason: Reason) -> Result<bool> {
         let before_restore = reason == Reason::BeforeRestore;
         // A restore still keeps its undo: the person is putting back a version
