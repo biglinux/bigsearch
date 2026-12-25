@@ -470,6 +470,20 @@ fn renamed_link_keeps_versions(history: &SharedHistory, home: &Path) {
     symlink(&disk, &new_link).expect("link");
     heard_rename(history, &new_link, &folder);
     kept_at(&folder, &kept);
+
+    // A link to a document renamed over another document takes its versions.
+    let (linked, live) = (docs.join("ligado.odt"), docs.join("vivo.odt"));
+    kept_twice(history, &linked);
+    kept_twice(history, &live);
+    std::fs::remove_file(&linked).expect("move the document away");
+    heard_deletion(history, &linked);
+    symlink(&disk, &linked).expect("link");
+    check_kept_paths(history).expect("check the kept paths");
+    let mut kept = listed_objects(history, &linked);
+    kept.extend(listed_objects(history, &live));
+    heard_rename(history, &linked, &live);
+    let listed = listed_objects(history, &live);
+    assert!(kept.iter().all(|object| listed.contains(object)));
 }
 
 /// Guards: persisted data: a file that takes the place of a link gets none of

@@ -478,6 +478,10 @@ impl History {
         // link it is a moved document's, which the link leads to.
         let transaction = conn.unchecked_transaction()?;
         for (path, kept) in kept_under(&transaction, to)? {
+            // A document's row, its versions join those of what arrived over it.
+            if path == to && moves.iter().any(|(_, _, moved)| moved == to) {
+                continue;
+            }
             if settled.get(&kept.id) == Some(&Some(BEHIND_LINK)) {
                 transaction.execute(
                     "UPDATE files SET missing_since = ?2 WHERE id = ?1",
