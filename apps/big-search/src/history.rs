@@ -399,19 +399,22 @@ impl History {
             .is_some_and(|left| left != folder && left.starts_with(folder))
     }
 
-    /// The rows a rename moves, each with the path its file would be at, and
+    /// The rows a rename moves, each with the path its file would be at; and
     /// those already at its destination or below it.
-    fn rows_met_by_rename(&self, from: &Path, to: &Path) -> Result<Vec<(Kept, PathBuf)>> {
+    fn rows_met_by_rename(
+        &self,
+        from: &Path,
+        to: &Path,
+    ) -> Result<(Vec<(Kept, PathBuf)>, Vec<Kept>)> {
         let Some(conn) = &self.conn else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         };
         let moved = kept_under(conn, from)?
             .into_iter()
-            .filter_map(|(path, kept)| Some((kept, path_after_rename(&path, from, to)?)));
-        let at_destination = kept_under(conn, to)?;
-        Ok(moved
-            .chain(at_destination.into_iter().map(|(path, kept)| (kept, path)))
-            .collect())
+            .filter_map(|(path, kept)| Some((kept, path_after_rename(&path, from, to)?)))
+            .collect();
+        let at_destination = kept_under(conn, to)?.into_iter().map(|(_, kept)| kept);
+        Ok((moved, at_destination.collect()))
     }
 
     /// Note that what was at `path`, a document or a folder of them, left it.

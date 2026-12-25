@@ -195,12 +195,20 @@ impl SharedHistory {
     ///
     /// Returns an error when the versions database cannot be written.
     pub fn note_rename(&self, from: &Path, to: &Path) -> Result<()> {
-        let rows = self.lock().rows_met_by_rename(from, to)?;
+        let (moved, at_destination) = self.lock().rows_met_by_rename(from, to)?;
+        let arrival = std::fs::symlink_metadata(to);
         // What arrived at `to` may have been renamed again, which is heard next.
-        let left_again = std::fs::symlink_metadata(to).is_err();
+        let left_again = arrival.is_err();
+        let link_arrived = arrival.is_ok_and(|metadata| metadata.is_symlink());
         let mut linked_folders = HashMap::new();
         let mut settled = HashMap::new();
-        for (kept, path) in rows {
+        // A link inside a folder that arrived is not in the place of theirs.
+        for kept in at_destination {
+            if link_arrived || (left_again && kept.missing_since == Some(BEHIND_LINK)) {
+                settled.insert(kept.id, Some(BEHIND_LINK));
+            }
+        }
+        for (kept, path) in moved {
             let metadata = std::fs::symlink_metadata(&path);
             if metadata.as_ref().is_ok_and(std::fs::Metadata::is_symlink)
                 || is_below_link(&path, &mut linked_folders)

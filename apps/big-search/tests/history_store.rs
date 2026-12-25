@@ -510,6 +510,15 @@ fn file_in_place_of_link(history: &SharedHistory, home: &Path) {
         assert!(listed_objects(history, &now_at.join("a.odt")).is_empty());
     }
 
+    let (folder, arriving) = (docs.join("apagada"), docs.join("chegando"));
+    moved_to_another_disk(history, &folder.join("pasta"));
+    heard_deletion(history, &folder);
+    std::fs::remove_dir(&folder).expect("delete the folder");
+    std::fs::create_dir(&arriving).expect("create a folder");
+    std::os::unix::fs::symlink(home.join("unplugged"), arriving.join("pasta")).expect("link");
+    heard_rename(history, &arriving, &folder);
+    assert!(listed_objects(history, &folder.join("pasta/a.odt")).is_empty());
+
     let (folder, away) = (docs.join("mesmo-disco"), home.join("fora"));
     kept_twice(history, &folder.join("a.odt"));
     std::fs::rename(&folder, &away).expect("move the folder");
