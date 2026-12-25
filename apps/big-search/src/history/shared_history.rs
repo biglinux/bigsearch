@@ -41,7 +41,8 @@ impl SharedHistory {
     ///
     /// The state the document is in right now is left out: the newest version
     /// is normally a clone of it, and "go back" to it would do nothing. The
-    /// document is the first of `spellings` that has a stored row.
+    /// document is the first of `spellings` that has a stored row, one counted
+    /// missing only when the others have none.
     ///
     /// # Errors
     ///
@@ -129,16 +130,22 @@ impl SharedHistory {
     }
 
     /// Refuse a restore through `spelled`, a path that leads to `resolved`
-    /// now, when versions are kept under `spelled` and a file is at
-    /// `resolved`: they were kept for what was at `spelled`, and the restore
-    /// that follows could write a version of one document over another.
+    /// now, when [`Self::versions`] answers with those kept under `spelled` and
+    /// a file is at `resolved`: they were kept for what was at `spelled`, and
+    /// the restore that follows could write a version of one document over
+    /// another.
     ///
     /// # Errors
     ///
     /// Returns an error naming both paths when refused, and when the versions
     /// database or `resolved` cannot be read.
     pub fn check_restore_through(&self, spelled: &Path, resolved: &Path) -> Result<()> {
-        if self.lock().row_at(spelled)?.is_none() {
+        let answers_for_spelled = match &self.lock().conn {
+            Some(conn) => super::store::first_stored(conn, &[spelled, resolved])?
+                .is_some_and(|(_, path)| path == spelled),
+            None => false,
+        };
+        if !answers_for_spelled {
             return Ok(());
         }
         match std::fs::symlink_metadata(resolved) {

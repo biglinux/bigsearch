@@ -362,18 +362,22 @@ pub(super) fn file_id_for_path(conn: &Connection, path: &Path) -> Result<Option<
         .optional()?)
 }
 
-/// The row of the first of `spellings` that has one, with that spelling.
+/// The row of the first of `spellings` whose document is not counted missing,
+/// else of the first that has one, with that spelling.
 pub(super) fn first_stored<'a>(
     conn: &Connection,
     spellings: &'a [impl AsRef<Path>],
 ) -> Result<Option<(i64, &'a Path)>> {
+    let mut missing = None;
     for path in spellings {
         let path = path.as_ref();
-        if let Some(file_id) = file_id_for_path(conn, path)? {
-            return Ok(Some((file_id, path)));
+        match kept_at(conn, path)? {
+            Some(kept) if kept.missing_since.is_none() => return Ok(Some((kept.id, path))),
+            Some(kept) => missing = missing.or(Some((kept.id, path))),
+            None => {}
         }
     }
-    Ok(None)
+    Ok(missing)
 }
 
 /// A name for one object: two hex characters of directory, then the rest.

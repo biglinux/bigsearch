@@ -384,6 +384,32 @@ fn restore_through_kept_spelling() {
     assert_eq!(row_ids(history.lock().conn.as_ref().unwrap()), [1]);
 }
 
+/// Guards: persisted data: once the document a folder was moved to has versions
+/// of its own, a path through the link left behind lists and restores those;
+/// until then, the ones kept before the move.
+#[test]
+fn moved_document_answers_through_link() {
+    let (_dir, store, real, alias) = alias_fixture("bs-history-moved-through-link");
+    let conn = store.conn.as_ref().unwrap();
+    insert_kept(conn, &alias, 1, &real);
+    conn.execute("UPDATE files SET missing_since = 1", [])
+        .unwrap();
+    let history = SharedHistory::new(store);
+    let spellings = [alias.clone(), real.clone()];
+    let listed = || -> Vec<i64> {
+        let versions = history.versions(&spellings).unwrap();
+        versions.iter().map(|version| version.id).collect()
+    };
+    let old = listed();
+    assert_eq!(old.len(), 1);
+    history.check_restore_through(&alias, &real).unwrap_err();
+    insert_kept(history.lock().conn.as_ref().unwrap(), &real, 2, &real);
+    let new = listed();
+    assert_eq!(new.len(), 1);
+    assert_ne!(new, old);
+    history.check_restore_through(&alias, &real).unwrap();
+}
+
 /// A copy of `real` into the object `name`, taken without the lock, as the
 /// worker takes it.
 fn copy_in_flight(store: &mut History, dir: &Path, real: &Path, name: &str) -> VersionToCopy {
