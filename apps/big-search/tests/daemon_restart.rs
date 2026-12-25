@@ -389,13 +389,21 @@ fn rebuild_keeps_unplugged_source() {
     sandbox.stop(daemon);
 
     std::fs::rename(disk.join("sub"), sandbox.base.join("unplugged")).unwrap();
+    // Of the same size and time, so only a rebuild reads it.
+    let stale = neighbor.join("stale.txt");
+    let recorded = std::fs::metadata(&stale).unwrap().modified().unwrap();
+    std::fs::write(&stale, "buffalo").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&stale)
+        .unwrap()
+        .set_modified(recorded)
+        .unwrap();
     let _daemon = sandbox.start();
     assert!(sandbox.await_idle());
-    std::fs::write(sandbox.docs.join("late.txt"), "gamma").unwrap();
+    assert_eq!(content_hits("buffalo"), 0);
     assert!(command_accepted(&sandbox.sock, "rebuild"));
-    assert!(settles(
-        || content_hits("gamma") == 1 && content_hits("giraffe") == 1
-    ));
+    assert!(settles(|| content_hits("buffalo") == 1));
     assert_eq!(sandbox.name_hits("onusb"), 1);
     assert_eq!(sandbox.name_hits("stale"), 1);
     assert_eq!(content_hits("zebra"), 1);

@@ -720,9 +720,10 @@ mod tests {
 
     #[test]
     fn hung_extractor_killed_at_deadline() {
-        let started = std::time::Instant::now();
-        let text = with_fake_pdftotext("pdfhang", "#!/bin/sh\nsleep 60\n", read_pdf);
-        let elapsed = started.elapsed();
+        let (text, elapsed) = with_fake_pdftotext("pdfhang", "#!/bin/sh\nsleep 60\n", |path| {
+            let started = std::time::Instant::now();
+            (read_pdf(path), started.elapsed())
+        });
         assert!(text.is_none(), "hung extractor must yield no text");
         assert!(
             elapsed < Duration::from_secs(30),
