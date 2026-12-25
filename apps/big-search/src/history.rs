@@ -27,7 +27,7 @@
 //! * Never delays the search. A failure here is a version that does not exist,
 //!   and nothing else.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -53,7 +53,7 @@ pub use worker::{HistoryEvent, Pending, check_kept_paths, run_worker};
 use disk::{FileIdentity, born, disk_capacity};
 use eligibility::{eligible_name, work_tree};
 use store::{
-    Kept, file_id_for_path, first_stored, follow_renames, is_live_session, kept_at, missing_under,
+    Kept, file_id_for_path, first_stored, follow_renames, is_live_session, kept_at, kept_under,
     now_secs, object_name, open_store, park, parked_from, prepare_store, rows_of_file, rows_under,
 };
 
@@ -212,9 +212,10 @@ pub struct History {
     /// while nothing watched.
     started_at: i64,
     /// Rows whose document was heard leaving its path, until a file is heard
-    /// or kept there. One that arrives with no row of its own is the same
+    /// or kept there, each with what was heard leaving: the document or a folder
+    /// above it. A file that arrives with no row of its own is the same
     /// document saved again, as an editor that deletes first saves it.
-    gone: HashSet<i64>,
+    gone: HashMap<i64, PathBuf>,
     /// When a restore last kept its undo in each row.
     restored: HashMap<i64, Instant>,
 }
@@ -241,7 +242,7 @@ impl History {
                 respect_gitignore: settings.respect_gitignore,
             },
             started_at: now_nanos(),
-            gone: HashSet::new(),
+            gone: HashMap::new(),
             restored: HashMap::new(),
         };
         let disabled = |reason| store(None, Support::Unavailable(reason), 0);
@@ -389,14 +390,23 @@ impl History {
         outcome
     }
 
-    /// The rows whose documents were found gone, among those a rename moves,
-    /// each with the path its file would be at.
-    fn missing_rows_moved(&self, from: &Path, to: &Path) -> Result<Vec<(Kept, PathBuf)>> {
+    /// Whether the document of row `id` was heard leaving a place below `folder`
+    /// before the folder itself moved.
+    fn left_before(&self, id: i64, folder: &Path) -> bool {
+        self.gone
+            .get(&id)
+            .is_some_and(|left| left != folder && left.starts_with(folder))
+    }
+
+    /// The rows whose documents were found gone or heard leaving before the
+    /// move, among those a rename moves, each with the path its file would be at.
+    fn vacant_rows_moved(&self, from: &Path, to: &Path) -> Result<Vec<(Kept, PathBuf)>> {
         let Some(conn) = &self.conn else {
             return Ok(Vec::new());
         };
-        Ok(missing_under(conn, from)?
+        Ok(kept_under(conn, from)?
             .into_iter()
+            .filter(|(_, kept)| kept.missing_since.is_some() || self.left_before(kept.id, from))
             .filter_map(|(path, kept)| {
                 let below = path.strip_prefix(from).ok()?;
                 // Joining an empty path would ask for a folder: `to/`.
@@ -423,16 +433,20 @@ impl History {
         };
         let below = rows_under(conn, path)?.into_iter().map(|(id, _)| id);
         let left = file_id_for_path(conn, path)?.into_iter().chain(below);
-        self.gone.extend(left.filter(|id| {
-            self.restored
-                .get(id)
-                .is_none_or(|restored| *restored < heard)
-        }));
+        for id in left {
+            let arrived_since = self
+                .restored
+                .get(&id)
+                .is_some_and(|restored| *restored >= heard);
+            if !arrived_since {
+                self.gone.entry(id).or_insert_with(|| path.to_path_buf());
+            }
+        }
         Ok(())
     }
 
     /// [`SharedHistory::note_rename`], given the ids of the
-    /// [`Self::missing_rows_moved`] whose own files arrived.
+    /// [`Self::vacant_rows_moved`] whose own files arrived.
     fn note_rename(&mut self, from: &Path, to: &Path, arrived: &[i64]) -> Result<()> {
         let Some(conn) = &self.conn else {
             return Ok(());
@@ -447,6 +461,8 @@ impl History {
         if let Some(id) = file_id_for_path(conn, from)? {
             moves.push((id, from.to_path_buf(), to.to_path_buf()));
         }
+        // One deleted before its folder moved is not in the folder that arrived.
+        moves.retain(|(id, _, _)| arrived.contains(id) || !self.left_before(*id, from));
         // Only to a place the versions could be asked for again. A document
         // renamed into a hidden name is on its way out: a file manager deletes
         // for good with one rename to `.something-delete-...` and then an
@@ -456,10 +472,10 @@ impl History {
             if eligible_name(moved).is_ok() {
                 self.gone.remove(id);
             } else {
-                self.gone.insert(*id);
+                self.gone.insert(*id, from.to_path_buf());
             }
         }
-        moves.retain(|(id, _, _)| !self.gone.contains(id));
+        moves.retain(|(id, _, _)| !self.gone.contains_key(id));
         // rename(2) moves a folder only onto an empty one, so a row below the
         // destination is a document's that left it, parked and never handed to
         // one arriving there, or that of a document that arrived with the
@@ -468,7 +484,7 @@ impl History {
         for (file_id, kept) in rows_under(&transaction, to)? {
             let missing =
                 kept_at(&transaction, &kept)?.is_some_and(|row| row.missing_since.is_some());
-            if missing || self.gone.contains(&file_id) {
+            if missing || self.gone.contains_key(&file_id) {
                 park(&transaction, file_id)?;
             }
         }

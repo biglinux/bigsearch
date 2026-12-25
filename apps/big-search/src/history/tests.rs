@@ -18,7 +18,7 @@ pub(super) fn store_with(conn: Connection, dir: &Path) -> History {
             respect_gitignore: false,
         },
         started_at: 0,
-        gone: HashSet::new(),
+        gone: HashMap::new(),
         restored: HashMap::new(),
     }
 }
@@ -59,7 +59,7 @@ fn rename_over_a_kept_document() {
         &transaction,
         [(Path::new("/d/a.md"), Path::new("/d/b.md"))],
         &[],
-        &HashSet::new(),
+        &HashMap::new(),
     )
     .unwrap();
     transaction.commit().unwrap();
@@ -98,7 +98,7 @@ fn rename_with_a_missing_document() {
             (Path::new("/d/c.md"), Path::new("/d/e.md")),
         ],
         &[],
-        &HashSet::new(),
+        &HashMap::new(),
     )
     .unwrap();
     transaction.commit().unwrap();
@@ -423,7 +423,7 @@ fn copy_follows_rows_changed_meanwhile() {
         &transaction,
         [(renamed.as_path(), real.as_path())],
         &[],
-        &HashSet::new(),
+        &HashMap::new(),
     )
     .unwrap();
     transaction.commit().unwrap();
@@ -795,7 +795,7 @@ fn rename_into_non_utf8_refused() {
             &transaction,
             [(Path::new("/d/a.md"), latin1)],
             &[],
-            &HashSet::new()
+            &HashMap::new()
         )
         .is_err()
     );

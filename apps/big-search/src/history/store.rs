@@ -5,7 +5,7 @@
 //! once parked; `versions` holds one row per kept copy, pointing at an object
 //! under `objects/`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -203,7 +203,7 @@ pub(super) fn follow_renames<'a>(
     conn: &rusqlite::Transaction<'_>,
     moves: impl IntoIterator<Item = (&'a Path, &'a Path)>,
     arrived: &[i64],
-    gone: &HashSet<i64>,
+    gone: &HashMap<i64, PathBuf>,
 ) -> Result<()> {
     for (from, to) in moves {
         let Some(moved) = kept_at(conn, from)? else {
@@ -222,7 +222,7 @@ pub(super) fn follow_renames<'a>(
         };
         match kept_at(conn, to)? {
             Some(overwritten)
-                if overwritten.missing_since.is_some() || gone.contains(&overwritten.id) =>
+                if overwritten.missing_since.is_some() || gone.contains_key(&overwritten.id) =>
             {
                 park(conn, overwritten.id)?;
             }
@@ -266,16 +266,15 @@ pub(super) fn rows_under(conn: &Connection, folder: &Path) -> Result<Vec<(i64, P
     .map_err(Into::into)
 }
 
-/// The rows at `path` or below it whose documents were found gone, with their keys.
-pub(super) fn missing_under(conn: &Connection, path: &Path) -> Result<Vec<(PathBuf, Kept)>> {
+/// The rows at `path` or below it, with their keys.
+pub(super) fn kept_under(conn: &Connection, path: &Path) -> Result<Vec<(PathBuf, Kept)>> {
     let Some(key) = path.to_str() else {
         return Ok(Vec::new());
     };
     // The key range is the one of `rows_under`.
     conn.prepare(
         "SELECT id, current_path, ino, born, missing_since FROM files
-          WHERE (current_path = ?1 OR (current_path > ?2 AND current_path < ?3))
-            AND missing_since IS NOT NULL",
+          WHERE current_path = ?1 OR (current_path > ?2 AND current_path < ?3)",
     )?
     .query_map(params![key, format!("{key}/"), format!("{key}0")], |row| {
         Ok((

@@ -185,8 +185,8 @@ impl SharedHistory {
     ///
     /// Returns an error when the versions database cannot be written.
     pub fn note_rename(&self, from: &Path, to: &Path) -> Result<()> {
-        let missing = self.lock().missing_rows_moved(from, to)?;
-        let arrived: Vec<i64> = missing
+        let vacant = self.lock().vacant_rows_moved(from, to)?;
+        let arrived: Vec<i64> = vacant
             .into_iter()
             .filter(|(kept, moved)| {
                 std::fs::symlink_metadata(moved).is_ok_and(|metadata| kept.records(&metadata))

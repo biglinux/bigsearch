@@ -60,6 +60,7 @@ fn versions_survive_replacing_saves() {
     forget_after_a_move_while_stopped(&history, &home);
     folder_moved_onto_a_vanished_one(&history, &home);
     document_renamed_onto_a_deleted_one(&history, &home);
+    folder_renamed_after_a_deletion_inside(&history, &home);
     undo_kept_before_a_move_is_heard(&history, &home);
     folder_moved_while_stopped(&mut history, &home);
     rename_chain_while_stopped(&mut history, &home);
@@ -367,6 +368,44 @@ fn document_renamed_onto_a_deleted_one(history: &SharedHistory, home: &Path) {
         .expect("note the rename");
     heard_save(history, &deleted);
     assert_eq!(listed_objects(history, &deleted), arriving);
+}
+
+/// Guards: persisted data: `rm x/a; mv x y; mv b y/a` lists `b`'s versions at
+/// `y/a` and not the deleted document's, while the documents still in the
+/// folder take theirs along, one put back unheard included.
+fn folder_renamed_after_a_deletion_inside(history: &SharedHistory, home: &Path) {
+    let docs = home.join("Documentos/pastas");
+    let (folder, moved) = (docs.join("x"), docs.join("y"));
+    let arriving = docs.join("b.odt");
+    for name in ["a.odt", "kept.odt", "sub/back.odt"] {
+        kept_twice(history, &folder.join(name));
+    }
+    kept_twice(history, &arriving);
+    let listed = |path: &Path| listed_objects(history, path);
+    let (kept, back) = (
+        listed(&folder.join("kept.odt")),
+        listed(&folder.join("sub/back.odt")),
+    );
+    let brought = listed(&arriving);
+
+    std::fs::remove_file(folder.join("a.odt")).expect("delete");
+    heard_deletion(history, &folder.join("a.odt"));
+    heard_deletion(history, &folder.join("sub"));
+    std::fs::rename(&folder, &moved).expect("rename the folder");
+    heard_deletion(history, &folder);
+    history
+        .note_rename(&folder, &moved)
+        .expect("note the folder's rename");
+    assert_eq!(listed(&moved.join("kept.odt")), kept);
+    assert_eq!(listed(&moved.join("sub/back.odt")), back);
+
+    let arrived = moved.join("a.odt");
+    std::fs::rename(&arriving, &arrived).expect("rename");
+    history
+        .note_rename(&arriving, &arrived)
+        .expect("note the rename");
+    heard_save(history, &arrived);
+    assert_eq!(listed(&arrived), brought);
 }
 
 /// Guards: persisted data: a document restored right after `rm -r velho; mv
