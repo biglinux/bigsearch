@@ -62,6 +62,7 @@ Requirements:
 cargo build --release
 install -Dm755 target/release/big-search ~/.local/bin/big-search
 install -Dm644 -t ~/.config/systemd/user apps/big-search/packaging/big-search.service \
+    apps/big-search/packaging/big-search-folders.service \
     apps/big-search/packaging/big-search-config.path \
     apps/big-search/packaging/big-search-config.service
 systemctl --user enable --now big-search.service

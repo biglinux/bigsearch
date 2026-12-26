@@ -11,6 +11,9 @@ ConditionUser=!@system
 # Pulled by the service itself, so an install that only enables the service
 # still follows config changes.
 Wants=big-search-config.path
+# The sandbox below binds folders that must exist when it is set up.
+Requires=big-search-folders.service
+After=big-search-folders.service
 
 [Service]
 Type=simple
@@ -47,10 +50,8 @@ ProtectHome=read-only
 # Writable paths: only the daemon's data dir (index, state, history and
 # SQLITE_TMPDIR) and the socket dir, the standard paths the CLI finds too.
 # Anything wider lets a parser compromised by an indexed file plant units,
-# .desktop or D-Bus service files that run outside the sandbox. The `+` runs the
-# mkdir before the sandbox applies, since ReadWritePaths= needs the paths to
-# exist. A custom XDG_DATA_HOME in the service environment is not covered.
-ExecStartPre=+/usr/bin/mkdir -p -m 0700 %h/.local/share/big-search %t/biglinux
+# .desktop or D-Bus service files that run outside the sandbox. A custom
+# XDG_DATA_HOME in the service environment is not covered.
 ReadWritePaths=%h/.local/share/big-search %t/biglinux
 # Of the runtime directory it sees its own folder and GVfs's network shares: a
 # datagram socket there (an input injector's, a manager's) takes messages without
@@ -58,7 +59,6 @@ ReadWritePaths=%h/.local/share/big-search %t/biglinux
 # shows only in a folder that was there to bind, and keeps the access it was
 # mounted with, as a disk plugged in after the start does: the daemon's own
 # Landlock rules refuse writes to the files there.
-ExecStartPre=-+/usr/bin/mkdir -p -m 0700 %t/gvfs
 TemporaryFileSystem=%t:ro
 BindPaths=%t/biglinux
 BindReadOnlyPaths=-%t/gvfs

@@ -839,12 +839,12 @@ D-Bus. `deny.toml` admits crates.io only, and `Cargo.lock` is committed.
 - The systemd user unit (`packaging/big-search.service`) runs with
   `ProtectSystem=strict` and `ProtectHome=read-only`; `ReadWritePaths=` holds
   only the data folder (`~/.local/share/big-search`) and the socket folder
-  (`%t/biglinux`), both created by a pre-start step outside the sandbox. A
-  parser compromised by an indexed file must not be able to write user units,
-  `.desktop` files or D-Bus service files that run outside it. Of the runtime
-  directory it sees only that socket folder and the network shares GVfs mounts
-  in `%t/gvfs` (`TemporaryFileSystem=`), so no other program's socket, a
-  datagram one included. A share or a disk mounted after the start keeps the
+  (`%t/biglinux`), both created by `big-search-folders.service`, which the unit
+  requires and starts after. A parser compromised by an indexed file must not be
+  able to write user units, `.desktop` files or D-Bus service files that run
+  outside it. Of the runtime directory it sees only that socket folder and the
+  network shares GVfs mounts in `%t/gvfs` (`TemporaryFileSystem=`), so no other
+  program's socket, a datagram one included. A share or a disk mounted after the start keeps the
   access it was mounted with: systemd makes read-only what is there when the
   unit starts. So the daemon also restricts itself, and the extractors it
   starts, with Landlock before its first thread: it creates, changes, renames
