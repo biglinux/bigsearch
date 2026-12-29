@@ -125,20 +125,8 @@ fn history_events_keep_order() {
         heard.hear(Ok(event));
     }
     let batch = heard.take().unwrap();
-    let told: Vec<String> = batch
-        .history_events
-        .iter()
-        .map(|event| match event {
-            HistoryEvent::Changed(path) => format!("changed {}", path.display()),
-            HistoryEvent::Renamed(from, to) => {
-                format!("renamed {} {}", from.display(), to.display())
-            }
-            HistoryEvent::Gone(path, _) => format!("gone {}", path.display()),
-            HistoryEvent::Missed | HistoryEvent::Catalogued(_) => "other".to_string(),
-        })
-        .collect();
     assert_eq!(
-        told,
+        history_told(&batch),
         [
             "changed /d/a.odt",
             "gone /d/a.odt",
@@ -154,6 +142,55 @@ fn history_events_keep_order() {
     assert!(!batch.history_missed);
     heard.hear(Err(notify::Error::generic("lost")));
     assert!(heard.take().unwrap().history_missed);
+}
+
+/// A rename whose halves a taken batch parts is told by its pair, never as a
+/// save at the new name, where the row of a deleted document may still be. A
+/// file moved in from an unwatched folder has no pair.
+#[test]
+fn parted_rename_told_by_pair() {
+    let (wake, _woken) = std::sync::mpsc::channel();
+    let heard = Heard::new(vec![PathBuf::from("/d")], wake);
+    for (mode, cookie, paths, told) in [
+        (RenameMode::From, 1, vec!["/d/a.odt"], vec!["gone /d/a.odt"]),
+        (RenameMode::To, 1, vec!["/d/b.odt"], vec![]),
+        (
+            RenameMode::Both,
+            1,
+            vec!["/d/a.odt", "/d/b.odt"],
+            vec!["renamed /d/a.odt /d/b.odt"],
+        ),
+        (
+            RenameMode::To,
+            2,
+            vec!["/d/c.odt"],
+            vec!["changed /d/c.odt"],
+        ),
+    ] {
+        let kind = EventKind::Modify(ModifyKind::Name(mode));
+        let event = paths.iter().fold(
+            notify::Event::new(kind).set_tracker(cookie),
+            |event, path| event.add_path(PathBuf::from(path)),
+        );
+        heard.hear(Ok(event));
+        assert_eq!(history_told(&heard.take().unwrap()), told, "{mode:?}");
+    }
+}
+
+/// What `batch` tells the versions worker, one line per event.
+fn history_told(batch: &WatchBatch) -> Vec<String> {
+    batch
+        .history_events
+        .iter()
+        .map(|event| match event {
+            HistoryEvent::Changed(path) => format!("changed {}", path.display()),
+            HistoryEvent::Renamed(from, to) => {
+                format!("renamed {} {}", from.display(), to.display())
+            }
+            HistoryEvent::Gone(path, _) => format!("gone {}", path.display()),
+            HistoryEvent::Missed | HistoryEvent::Catalogued(_) => "other".to_string(),
+        })
+        .collect()
 }
 
 /// Saves past what one batch offers the versions worker are not lost: the

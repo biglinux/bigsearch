@@ -29,17 +29,25 @@ const MAX_DEPARTURES: usize = 16_384;
 /// Filled by the inotify thread, one entry per path however often it
 /// changes, and taken whole by the watcher loop.
 pub(super) struct Heard {
-    /// `None` once taken: the next event wakes the loop again.
-    batch: Mutex<Option<WatchBatch>>,
+    waiting: Mutex<Waiting>,
     /// The sources, which no path collapses above.
     roots: Vec<PathBuf>,
     wake: Sender<WatchMessage>,
 }
 
+#[derive(Default)]
+struct Waiting {
+    /// `None` once taken: the next event wakes the loop again.
+    batch: Option<WatchBatch>,
+    /// The cookie of the last rename whose source name was heard, until the
+    /// pair is. A batch may be taken in between.
+    renaming: Option<usize>,
+}
+
 impl Heard {
     pub(super) fn new(roots: Vec<PathBuf>, wake: Sender<WatchMessage>) -> Self {
         Self {
-            batch: Mutex::new(None),
+            waiting: Mutex::default(),
             roots,
             wake,
         }
@@ -48,8 +56,8 @@ impl Heard {
     /// Add one event, and wake the loop when it is the first since the loop
     /// last took the batch.
     pub(super) fn hear(&self, watcher_result: notify::Result<notify::Event>) {
-        self.add(|batch| match watcher_result {
-            Ok(event) => batch.ingest(event, &self.roots),
+        self.add(|batch, renaming| match watcher_result {
+            Ok(event) => batch.ingest(event, &self.roots, renaming),
             // A failed read of the kernel's queue loses what it held.
             Err(error) => {
                 log::warn!("inotify read failed: {error}");
@@ -61,14 +69,15 @@ impl Heard {
     /// Have the versions worker offered the catalogue again: it had no place
     /// for a file.
     pub(super) fn offer_history_again(&self) {
-        self.add(|batch| batch.history_overflow = true);
+        self.add(|batch, _| batch.history_overflow = true);
     }
 
-    fn add(&self, change: impl FnOnce(&mut WatchBatch)) {
+    fn add(&self, change: impl FnOnce(&mut WatchBatch, &mut Option<usize>)) {
         let first = {
-            let mut batch = self.batch.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+            let Waiting { batch, renaming } = &mut *waiting;
             let first = batch.is_none();
-            change(batch.get_or_insert_with(WatchBatch::new));
+            change(batch.get_or_insert_with(WatchBatch::new), renaming);
             first
         };
         if first {
@@ -79,9 +88,10 @@ impl Heard {
 
     /// What was heard since the last take, if anything.
     pub(super) fn take(&self) -> Option<WatchBatch> {
-        self.batch
+        self.waiting
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .batch
             .take()
     }
 }
@@ -186,10 +196,8 @@ impl WatchBatch {
         if let EventKind::Modify(ModifyKind::Name(RenameMode::Both)) = kind
             && let (Some(from), Some(to)) = (paths.first(), paths.get(1))
         {
-            // The pair repeats its two halves. Another event may stand between
-            // the first one and it: `History::note_rename` allows for that.
-            self.history_events
-                .pop_if(|last| matches!(last, HistoryEvent::Changed(path) if path == to));
+            // The pair repeats its source name. Another event may stand between
+            // the two: `History::note_rename` allows for that.
             self.history_events
                 .pop_if(|last| matches!(last, HistoryEvent::Gone(path, _) if path == from));
             self.history_saves.clear();
@@ -267,13 +275,13 @@ impl WatchBatch {
         }
     }
 
-    fn ingest(&mut self, event: notify::Event, roots: &[PathBuf]) {
+    fn ingest(&mut self, event: notify::Event, roots: &[PathBuf], renaming: &mut Option<usize>) {
         if event.need_rescan() {
             self.give_up_paths(Rescan::Overflowed);
         }
         self.add_origin_paths(origin_paths_for_event(event.kind, &event.paths));
         self.add_departures(event.kind, &event.paths);
-        if !tells_own_move(&event, roots) {
+        if !repeats_rename(&event, roots, renaming) {
             self.add_history(event.kind, &event.paths);
         }
         for path in event.paths {
@@ -336,13 +344,30 @@ impl WatchBatch {
     }
 }
 
-/// Whether a watched folder tells that it moved itself: after its parent told
-/// the rename, and under the name it left, where it may be back by then. A
-/// source has no parent watched to tell it.
-fn tells_own_move(event: &notify::Event, roots: &[PathBuf]) -> bool {
-    event.kind == EventKind::Modify(ModifyKind::Name(RenameMode::From))
-        && event.tracker().is_none()
-        && !event.paths.iter().any(|path| roots.contains(path))
+/// Whether the event tells no more of a rename than its pair, which carries
+/// both names. `renaming` follows the renames from event to event.
+fn repeats_rename(event: &notify::Event, roots: &[PathBuf], renaming: &mut Option<usize>) -> bool {
+    let EventKind::Modify(ModifyKind::Name(mode)) = event.kind else {
+        return false;
+    };
+    match (mode, event.tracker()) {
+        // A watched folder that moved, told after the pair and under the name
+        // it left, where it may be back by then. A source has no parent
+        // watched to tell its move.
+        (RenameMode::From, None) => !event.paths.iter().any(|path| roots.contains(path)),
+        (RenameMode::From, cookie) => {
+            *renaming = cookie;
+            false
+        }
+        // The pair follows at once: heard first as a save, a deleted document's
+        // row at this name would pass to the one that arrived.
+        (RenameMode::To, cookie) => cookie.is_some() && cookie == *renaming,
+        (RenameMode::Both, _) => {
+            *renaming = None;
+            false
+        }
+        _ => false,
+    }
 }
 
 pub(super) fn observe_origin_batch(origin_writer: &origin::OriginWriter, batch: &WatchBatch) {
