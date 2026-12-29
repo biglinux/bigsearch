@@ -17,6 +17,7 @@
 )]
 
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use big_search::history::{
@@ -84,6 +85,8 @@ fn versions_survive_replacing_saves() {
     linked_folder_never_kept(&history, &home);
     non_documents_never_kept(&history, &home);
     leased_document_kept_once_released(&history, &home);
+    due_save_follows_its_folder(&history, &home);
+    due_save_waits_for_rename(&history, &home);
 }
 
 /// The service started again: its store opened anew and the paths it keeps
@@ -778,30 +781,33 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// Whether the newest version of the document at `path` holds its state now.
+fn is_kept(history: &SharedHistory, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(path).expect("stat");
+    let state = (path.to_path_buf(), metadata.mtime(), metadata.len());
+    history.lock().unkept(vec![state]).is_empty()
+}
+
+/// Run `drive`, which tells the versions worker what the watcher hears.
+fn with_worker(history: &SharedHistory, drive: impl FnOnce(&Sender<HistoryEvent>)) {
+    std::thread::scope(|scope| {
+        let (events, heard) = std::sync::mpsc::channel();
+        let has_room = std::sync::atomic::AtomicBool::new(false);
+        scope.spawn(move || run_worker(history, heard, &has_room, || {}));
+        drive(&events);
+    });
+}
+
 /// Guards: persisted data: a document another program holds under a write lease
 /// when its version is due gets it once let go, and a restore over it
 /// meanwhile is refused.
 fn leased_document_kept_once_released(history: &SharedHistory, home: &Path) {
-    use std::os::unix::fs::MetadataExt;
     let document = home.join("Documentos/emprestado.odt");
     std::fs::write(&document, "emprestado").expect("write");
-    let metadata = std::fs::metadata(&document).expect("stat");
-    let is_kept = || {
-        let state = (document.clone(), metadata.mtime(), metadata.len());
-        history.lock().unkept(vec![state]).is_empty()
-    };
     let mut holder = test_env::hold_write_lease(&document);
     let tried = format!(" {} ", holder.id());
-    std::thread::scope(|scope| {
-        let (events, heard) = std::sync::mpsc::channel();
-        scope.spawn(move || {
-            run_worker(
-                history,
-                heard,
-                &std::sync::atomic::AtomicBool::new(false),
-                || {},
-            );
-        });
+    with_worker(history, |events| {
         events
             .send(HistoryEvent::Changed(document.clone()))
             .expect("the worker listens");
@@ -816,9 +822,53 @@ fn leased_document_kept_once_released(history: &SharedHistory, home: &Path) {
                 .save_version(&document, Reason::BeforeRestore)
                 .is_err()
         );
-        assert!(!is_kept());
+        assert!(!is_kept(history, &document));
         holder.kill().expect("release the lease");
         holder.wait().expect("reap the holder");
-        wait_until("the version", is_kept);
+        wait_until("the version", || is_kept(history, &document));
     });
+}
+
+/// A document saved right before its folder is renamed gets the version of that
+/// save at its new path.
+fn due_save_follows_its_folder(history: &SharedHistory, home: &Path) {
+    let folder = home.join("Documentos/rascunhos");
+    let renamed = home.join("Documentos/entregues");
+    std::fs::create_dir(&folder).expect("folder");
+    std::fs::write(folder.join("nota.odt"), "salva").expect("write");
+    with_worker(history, |events| {
+        let tell = |event| events.send(event).expect("the worker listens");
+        tell(HistoryEvent::Changed(folder.join("nota.odt")));
+        std::fs::rename(&folder, &renamed).expect("rename the folder");
+        tell(HistoryEvent::Renamed(folder.clone(), renamed.clone()));
+        wait_until("the version", || {
+            is_kept(history, &renamed.join("nota.odt"))
+        });
+    });
+}
+
+/// A document renamed, and another given its name, before its save is due but
+/// heard after it: each path lists no version of the other's document.
+fn due_save_waits_for_rename(history: &SharedHistory, home: &Path) {
+    let at = |name: &str| home.join("Documentos").join(name);
+    let (saved, renamed, other) = (at("ata.odt"), at("ata-final.odt"), at("outra.odt"));
+    std::fs::write(&saved, "ata").expect("write");
+    std::fs::write(&other, "outra reunião").expect("write");
+    with_worker(history, |events| {
+        let tell = |event| events.send(event).expect("the worker listens");
+        tell(HistoryEvent::Changed(saved.clone()));
+        std::thread::sleep(Duration::from_secs(1));
+        std::fs::rename(&saved, &renamed).expect("rename the document");
+        std::fs::rename(&other, &saved).expect("give its name to another");
+        std::thread::sleep(Duration::from_secs(3));
+        tell(HistoryEvent::Renamed(saved.clone(), renamed.clone()));
+        tell(HistoryEvent::Renamed(other, saved.clone()));
+        wait_until("both versions", || {
+            is_kept(history, &renamed) && is_kept(history, &saved)
+        });
+    });
+    for document in [&renamed, &saved] {
+        let earlier = listed_objects(history, document);
+        assert!(earlier.is_empty(), "{}: {earlier:?}", document.display());
+    }
 }

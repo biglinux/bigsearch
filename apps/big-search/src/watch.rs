@@ -158,8 +158,8 @@ struct ContentIndexWrite<'a> {
 ///
 /// # Errors
 ///
-/// Returns an error when the index writers cannot be started, or a batch cannot
-/// be committed; the caller ends the daemon.
+/// Returns an error when an index lacks a field; the caller ends the daemon. Any
+/// other failure is logged and waited out, and gives the exit status.
 pub fn run(
     index: Index,
     content_index: Index,
@@ -172,11 +172,6 @@ pub fn run(
 ) -> Result<i32> {
     let f = fields(&index)?;
     let content_fields = content_fields(&content_index)?;
-    // Resident for the daemon's whole life, so size it at tantivy's minimum arena
-    // (15 MB) rather than the 64 MB bulk-reindex budget: incremental batches are
-    // tiny (debounced fs events), and this is the dominant term in steady-state RSS.
-    let mut writer = Some(crate::index::background_writer(&index).context("index writer")?);
-
     // Compiled once: every event is tested against the same rules the scan walk
     // uses, so the two cannot disagree about what belongs in the index.
     let path_scope = scan::Scope::compile();
@@ -197,15 +192,24 @@ pub fn run(
     // or a run that was not recorded. The versions pass covers its saves.
     let walked = matches!(scope.dirs, StartDirs::Walked(..));
     let catch_up = watch_initial_dirs(&mut watches, scope.roots, scope.dirs, scope.started);
-    catch_up_at_start(
-        &mut writer,
-        &f,
-        &mut watches,
-        &mut state,
-        &path_scope,
-        catch_up,
-    )?;
-    watches.record_run(scope.started)?;
+    // Resident for the daemon's whole life, so size it at tantivy's minimum arena
+    // (15 MB) rather than the 64 MB bulk-reindex budget: incremental batches are
+    // tiny (debounced fs events), and this is the dominant term in steady-state RSS.
+    let mut writer = None;
+    let caught_up = crate::index::background_writer(&index)
+        .context("index writer")
+        .and_then(|opened| {
+            writer = Some(opened);
+            catch_up_at_start(
+                &mut writer,
+                &f,
+                &mut watches,
+                &mut state,
+                &path_scope,
+                catch_up,
+            )?;
+            watches.record_run(scope.started)
+        });
     // The first pass compares the whole catalogue: the catch-up's list adds
     // nothing to it.
     let _ = state.take_changes();
@@ -215,7 +219,7 @@ pub fn run(
     content_backfill.request();
     runtime.activity.store(ACTIVITY_IDLE, Ordering::Relaxed);
 
-    let status = WatchLoop {
+    let watch_loop = WatchLoop {
         content_backfill,
         stop_status: None,
         rebuild_on_resume: false,
@@ -238,8 +242,16 @@ pub fn run(
         roots: scope.roots,
         content_index,
         index,
-    }
-    .run_until_stopped();
+    };
+    let status = match caught_up {
+        Ok(()) => watch_loop.run_until_stopped(),
+        // The folders are watched: their saves are heard until the end, as after
+        // a batch that failed.
+        Err(error) => {
+            log::error!("indexing failed: {error:#}");
+            watch_loop.outlast_failure()
+        }
+    };
     // The loop took the worker's queue with it: the worker notes each change
     // still queued, then returns.
     if let Some(worker) = history_worker
@@ -775,16 +787,14 @@ impl WatchLoop<'_> {
         None
     }
 
-    /// Reconcile one batch, commit the name index and persist the catalogue
-    /// when they changed, and hand the saves it saw to the versions worker.
+    /// Hand the saves one batch saw to the versions worker, reconcile it, and
+    /// commit the name index and persist the catalogue when they changed.
     fn apply_batch(&mut self, mut batch: WatchBatch) -> Result<()> {
         self.pass_on_origins(&mut batch);
-        // Reconciled first, history second: the search never waits on this. The
-        // worker is told of the saves even when the index failed on them.
-        let history_events = std::mem::take(&mut batch.history_events);
-        let reconciled = self.reconcile_heard(batch.paths, &batch.folders);
-        self.send_history(history_events, batch.history_missed);
-        let mut outcome = reconciled?;
+        // Before the index, which may take long or fail: a save falls due for
+        // the worker meanwhile, and the document may have left its path.
+        self.send_history(batch.history_events, batch.history_missed);
+        let mut outcome = self.reconcile_heard(batch.paths, &batch.folders)?;
         if batch.history_overflow {
             self.begin_versions_pass();
         }
