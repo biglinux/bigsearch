@@ -5,8 +5,11 @@
 use crate::watch::{WatchControlCommand, WatchMessage};
 use crate::{catalogue, config, index, origin, query, settings};
 use anyhow::{Context, Result};
-use big_indexd_client::{PROTOCOL_VERSION, Reply, Request, RequestBody};
-use std::io::{self, BufRead, BufReader, Write};
+use big_indexd_client::{
+    ErrorCode, FileVersion, IndexedRoot, Mode, PROTOCOL_VERSION, PairRequest, PathRequest,
+    QueryRequest, RegisterCreatedRequest, Reply, Request, RequestBody,
+};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -57,11 +60,23 @@ impl Drop for ConnectionSlot {
     }
 }
 
-fn err(message: impl Into<String>) -> Reply {
+const fn ok() -> Reply {
+    Reply::Ok {
+        v: PROTOCOL_VERSION,
+    }
+}
+
+fn refusal(code: ErrorCode, message: impl Into<String>) -> Reply {
     Reply::Error {
         v: PROTOCOL_VERSION,
+        code,
         message: message.into(),
     }
+}
+
+/// The reply to a request that could not be carried out.
+fn failure(message: impl Into<String>) -> Reply {
+    refusal(ErrorCode::Failed, message)
 }
 
 /// Serve requests on `sock` until killed. Holds the index open; clients may send
@@ -186,9 +201,10 @@ fn bind_private_socket(sock: &Path) -> Result<UnixListener> {
 /// crashed daemon, and the caller cannot tell "busy" from "gone".
 fn refuse_busy(mut s: UnixStream) {
     log::warn!("refusing connection: {MAX_LIVE_CONNECTIONS} already live");
-    let busy = err(format!(
-        "daemon busy: {MAX_LIVE_CONNECTIONS} connections already open"
-    ));
+    let busy = refusal(
+        ErrorCode::Busy,
+        format!("daemon busy: {MAX_LIVE_CONNECTIONS} connections already open"),
+    );
     let _ = serde_json::to_writer(&mut s, &busy);
     let _ = s.write_all(b"\n");
 }
@@ -289,21 +305,17 @@ fn handle(
         if request_text.is_empty() {
             continue;
         }
-        let reply = match serde_json::from_str::<Request>(request_text) {
-            Ok(request) if request.v != PROTOCOL_VERSION => err(format!(
-                "unsupported protocol v{}; daemon speaks v{PROTOCOL_VERSION}",
-                request.v
-            )),
-            Ok(request) => dispatch(
+        let reply = match read_request(request_text) {
+            Ok(body) => dispatch(
                 index,
                 content_index,
-                request.body,
+                body,
                 control,
                 origin_reader,
                 catalogue,
                 history,
             ),
-            Err(e) => err(format!("bad request: {e}")),
+            Err(refused) => refused,
         };
 
         serde_json::to_writer(&mut out, &reply)?;
@@ -313,35 +325,43 @@ fn handle(
     Ok(())
 }
 
-fn read_capped_line(reader: &mut BufReader<UnixStream>, line: &mut Vec<u8>) -> io::Result<usize> {
+/// Read one line into `line`, its end included, and return its length: 0 once
+/// the client closed the connection.
+fn read_capped_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<usize> {
     line.clear();
-    let cap = MAX_REQUEST_BYTES as usize;
-    loop {
-        let available = reader.fill_buf()?;
-        if available.is_empty() {
-            return Ok(line.len());
-        }
-        if let Some(newline) = available.iter().position(|&byte| byte == b'\n') {
-            let take = newline + 1;
-            if line.len().saturating_add(take) > cap {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "request line exceeds maximum size",
-                ));
-            }
-            line.extend_from_slice(&available[..take]);
-            reader.consume(take);
-            return Ok(line.len());
-        }
-        if line.len().saturating_add(available.len()) > cap {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "request line exceeds maximum size",
-            ));
-        }
-        let take = available.len();
-        line.extend_from_slice(available);
-        reader.consume(take);
+    let read = reader.take(MAX_REQUEST_BYTES + 1).read_until(b'\n', line)?;
+    if read as u64 > MAX_REQUEST_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "request line exceeds maximum size",
+        ));
+    }
+    Ok(read)
+}
+
+/// The command `text` asks for, or the reply that refuses it. A request in
+/// another version of the protocol need not decode, and is told the version.
+fn read_request(text: &str) -> std::result::Result<RequestBody, Reply> {
+    #[derive(serde::Deserialize)]
+    struct Versioned {
+        v: u32,
+    }
+    let request = serde_json::from_str::<Request>(text);
+    let asked = match &request {
+        Ok(request) => Some(request.v),
+        Err(_) => serde_json::from_str::<Versioned>(text)
+            .ok()
+            .map(|request| request.v),
+    };
+    if let Some(asked) = asked.filter(|asked| *asked != PROTOCOL_VERSION) {
+        return Err(refusal(
+            ErrorCode::UnsupportedVersion,
+            format!("unsupported protocol v{asked}; daemon speaks v{PROTOCOL_VERSION}"),
+        ));
+    }
+    match request {
+        Ok(request) => Ok(request.body),
+        Err(e) => Err(refusal(ErrorCode::BadRequest, format!("bad request: {e}"))),
     }
 }
 
@@ -370,13 +390,21 @@ fn dispatch(
                     v: PROTOCOL_VERSION,
                     origin,
                 },
-                Err(e) => err(format!("origins cannot be read: {e:#}")),
+                Err(e) => failure(format!("origins cannot be read: {e:#}")),
             }
         }
-        RequestBody::RegisterCopy(request) => register_copy_reply(request),
-        RequestBody::RegisterMove(request) => register_move_reply(request),
-        RequestBody::RegisterCreated(request) => register_created_reply(request),
-        RequestBody::RegisterDerived(request) => register_derived_reply(request),
+        RequestBody::RegisterCopy(request) => {
+            register_pair(origin::OriginWriter::register_copy, &request)
+        }
+        RequestBody::RegisterMove(request) => {
+            register_pair(origin::OriginWriter::register_move, &request)
+        }
+        RequestBody::RegisterDerived(request) => {
+            register_pair(origin::OriginWriter::register_derived, &request)
+        }
+        RequestBody::RegisterCreated(RegisterCreatedRequest { path, app_id }) => {
+            register_origin(|writer| writer.register_created(Path::new(&path), app_id.as_deref()))
+        }
         RequestBody::Status => status_reply(index, content_index, control),
         // Hand the command to the watcher thread over the shared channel; it applies
         // it between batches. Accepted asynchronously (the work may be long).
@@ -391,7 +419,10 @@ fn dispatch(
             send_control_command(control, WatchControlCommand::Resume)
         }
         RequestBody::Rescan | RequestBody::Rebuild if control.paused.load(Ordering::Relaxed) => {
-            err("indexing is paused; run `big-search resume` first")
+            refusal(
+                ErrorCode::Paused,
+                "indexing is paused; run `big-search resume` first",
+            )
         }
         RequestBody::Rescan => send_control_command(control, WatchControlCommand::Rescan),
         RequestBody::Rebuild => send_control_command(control, WatchControlCommand::Rebuild),
@@ -405,7 +436,7 @@ fn dispatch(
         RequestBody::SaveVersion(request) => save_version_reply(history, request),
         RequestBody::ForgetVersions(request) => {
             let Some(spellings) = version_spellings(&request.path) else {
-                return err(format!("{} is relative or holds ..", request.path));
+                return outside_sources(&request.path, "is relative or holds ..");
             };
             // The file the path leads to now, resolved once with the keys: its
             // versions kept under a path it had before go too.
@@ -423,12 +454,12 @@ fn dispatch(
 fn query_reply(
     index: &IndexReader,
     content_index: &IndexReader,
-    query_request: big_indexd_client::QueryRequest,
+    query_request: QueryRequest,
     control: &Control,
     origin_reader: &origin::OriginReader,
     catalogue: &catalogue::CatalogueReader,
 ) -> Reply {
-    let wants_content = matches!(query_request.mode.as_str(), "content" | "both");
+    let wants_content = matches!(query_request.mode, Mode::Content | Mode::Both);
     if wants_content {
         // A content search is the strongest signal that deferred bodies
         // are wanted now: nudge the watcher to extract them, cooldown-free.
@@ -443,7 +474,7 @@ fn query_reply(
             catalogue,
         },
         &query_request.q,
-        &query_request.mode,
+        query_request.mode,
         &query_request.filter,
         &query_request.page,
         query_request.include_origin,
@@ -458,51 +489,19 @@ fn query_reply(
                 outcome: query_outcome,
             }
         }
-        Err(e) => err(format!("query failed: {e}")),
+        Err(e) => failure(format!("query failed: {e:#}")),
     }
 }
 
-fn register_copy_reply(register_copy_request: big_indexd_client::RegisterCopyRequest) -> Reply {
-    register_origin(|writer| {
-        writer.register_copy(
-            Path::new(&register_copy_request.src),
-            Path::new(&register_copy_request.dst),
-            register_copy_request.app_id.as_deref(),
-        )
-    })
+fn outside_sources(path: &str, why: &str) -> Reply {
+    refusal(ErrorCode::OutsideSources, format!("{path} {why}"))
 }
 
-fn register_move_reply(register_move_request: big_indexd_client::RegisterMoveRequest) -> Reply {
-    register_origin(|writer| {
-        writer.register_move(
-            Path::new(&register_move_request.src),
-            Path::new(&register_move_request.dst),
-            register_move_request.app_id.as_deref(),
-        )
-    })
-}
-
-fn register_created_reply(
-    register_created_request: big_indexd_client::RegisterCreatedRequest,
+fn register_pair(
+    register: fn(&origin::OriginWriter, &Path, &Path, Option<&str>) -> Result<()>,
+    PairRequest { src, dst, app_id }: &PairRequest,
 ) -> Reply {
-    register_origin(|writer| {
-        writer.register_created(
-            Path::new(&register_created_request.path),
-            register_created_request.app_id.as_deref(),
-        )
-    })
-}
-
-fn register_derived_reply(
-    register_derived_request: big_indexd_client::RegisterDerivedRequest,
-) -> Reply {
-    register_origin(|writer| {
-        writer.register_derived(
-            Path::new(&register_derived_request.src),
-            Path::new(&register_derived_request.dst),
-            register_derived_request.app_id.as_deref(),
-        )
-    })
+    register_origin(|writer| register(writer, Path::new(src), Path::new(dst), app_id.as_deref()))
 }
 
 fn status_reply(index: &IndexReader, content_index: &IndexReader, control: &Control) -> Reply {
@@ -519,44 +518,40 @@ fn status_reply(index: &IndexReader, content_index: &IndexReader, control: &Cont
         name_index_bytes: flat_directory_file_bytes(&config::index_dir()),
         content_index_bytes: flat_directory_file_bytes(&config::content_index_dir()),
         unwatched_dirs: control.unwatched_dirs.load(Ordering::Relaxed),
+        version: env!("CARGO_PKG_VERSION").to_string(),
     }
 }
 
-fn reindex_reply(control: &Control, request: big_indexd_client::ReindexRequest) -> Reply {
+fn reindex_reply(control: &Control, request: PathRequest) -> Reply {
     if control.paused.load(Ordering::Relaxed) {
-        return err("indexing is paused".to_string());
+        return refusal(ErrorCode::Paused, "indexing is paused");
     }
     // A forced read walks and watches the path: never one the person
     // did not ask to have searched, nor one relative to the daemon.
     let Some(path) = settings::sources().resolved_client_path(Path::new(&request.path)) else {
-        return err(format!("{} is not in a searched folder", request.path));
+        return outside_sources(&request.path, "is not in a searched folder");
     };
     send_control_command(control, WatchControlCommand::ReindexPath(path))
 }
 
 fn clear_origin_reply() -> Reply {
     match origin::forget_all(&config::origin_db_path()) {
-        Ok(()) => Reply::Ok {
-            v: PROTOCOL_VERSION,
-        },
-        Err(e) => err(format!("origins could not be forgotten: {e:#}")),
+        Ok(()) => ok(),
+        Err(e) => failure(format!("origins could not be forgotten: {e:#}")),
     }
 }
 
-fn versions_reply(
-    history: &crate::history::SharedHistory,
-    request: big_indexd_client::PathRequest,
-) -> Reply {
+fn versions_reply(history: &crate::history::SharedHistory, request: PathRequest) -> Reply {
     let Some(spellings) = version_spellings(&request.path) else {
-        return err(format!("{} is relative or holds ..", request.path));
+        return outside_sources(&request.path, "is relative or holds ..");
     };
     let versions = match history.versions(&spellings) {
         Ok(versions) => versions,
-        Err(e) => return err(format!("versions: {e:#}")),
+        Err(e) => return failure(format!("versions: {e:#}")),
     };
     let versions = versions
         .into_iter()
-        .map(|version| big_indexd_client::FileVersion {
+        .map(|version| FileVersion {
             id: version.id,
             saved_at: version.saved_at,
             size: version.size,
@@ -587,13 +582,10 @@ fn version_spellings(path: &str) -> Option<Vec<PathBuf>> {
     Some(std::iter::once(spelled).chain(resolved).collect())
 }
 
-fn save_version_reply(
-    history: &crate::history::SharedHistory,
-    request: big_indexd_client::PathRequest,
-) -> Reply {
+fn save_version_reply(history: &crate::history::SharedHistory, request: PathRequest) -> Reply {
     // The copy reads the file: never one outside the searched folders.
     let Some(path) = settings::sources().resolved_client_path(Path::new(&request.path)) else {
-        return err(format!("{} is not in a searched folder", request.path));
+        return outside_sources(&request.path, "is not in a searched folder");
     };
     let spelled = settings::normalized_client_path(Path::new(&request.path));
     let checked = match spelled.filter(|spelled| *spelled != path) {
@@ -609,12 +601,12 @@ fn save_version_reply(
 
 /// The catalogued directories. `content` is per source: off when `names_only`
 /// is set globally or the source disables extraction.
-fn indexed_roots() -> Vec<big_indexd_client::IndexedRoot> {
+fn indexed_roots() -> Vec<IndexedRoot> {
     let names_only = settings::names_only();
     settings::sources()
         .all()
         .iter()
-        .map(|source| big_indexd_client::IndexedRoot {
+        .map(|source| IndexedRoot {
             path: source.path.to_string_lossy().into_owned(),
             name: source.name.clone(),
             content: !names_only && source.content,
@@ -645,37 +637,41 @@ fn flat_directory_file_bytes(dir: &Path) -> u64 {
     total
 }
 
+// shape: declares a view: what this daemon answers beyond the first protocol v2.
 fn daemon_capabilities(content_index: &IndexReader) -> Vec<String> {
-    let mut capabilities = origin::capabilities();
+    use big_indexd_client::{
+        CONTENT_INDEX_MODE, EXTRACT_CAP, FILE_ORIGIN, FILE_ORIGIN_REGISTER, KIND_FILTER,
+        LIST_FILTERED, LIST_LARGEST, MIME_FILTER, NAMES_ONLY, RESCAN, SOURCES,
+    };
+    let mut capabilities: Vec<String> = [
+        SOURCES,
+        LIST_FILTERED,
+        LIST_LARGEST,
+        MIME_FILTER,
+        KIND_FILTER,
+        RESCAN,
+    ]
+    .map(String::from)
+    .to_vec();
+    if origin::is_enabled() {
+        capabilities.extend([FILE_ORIGIN, FILE_ORIGIN_REGISTER].map(String::from));
+    }
     if settings::content_index_enabled() {
         let mode = index::stored_content_mode(content_index.searcher().index())
             .unwrap_or_else(settings::resolved_content_index_mode);
-        capabilities.push(format!("content-index-mode:{}", mode.as_str()));
-        capabilities.push(format!("extract-cap:{}", settings::extract_max_mb_label()));
+        let cap = settings::extract_max_mb_label();
+        capabilities.push(format!("{CONTENT_INDEX_MODE}{}", mode.as_str()));
+        capabilities.push(format!("{EXTRACT_CAP}{cap}"));
     } else {
-        capabilities.push(big_indexd_client::NAMES_ONLY.to_string());
+        capabilities.push(NAMES_ONLY.to_string());
     }
-    // Advertised so clients can detect support without a round trip.
-    capabilities.push("sources".to_string());
-    // `list` mode filters by `under` and `ext`.
-    capabilities.push("list-filtered".to_string());
-    // The `largest` mode: the `list` mode by recorded size.
-    capabilities.push("list-largest".to_string());
-    // `filter.mime` (a type or `major/*`) is answered, and hits carry `mime`.
-    capabilities.push("mime-filter".to_string());
-    // `filter.kind` keeps folders or files.
-    capabilities.push(big_indexd_client::KIND_FILTER.to_string());
-    // The `rescan` command.
-    capabilities.push(big_indexd_client::RESCAN.to_string());
     capabilities
 }
 
 fn register_origin(f: impl FnOnce(&origin::OriginWriter) -> Result<()>) -> Reply {
     match origin::OriginWriter::open(config::origin_db_path()).and_then(|writer| f(&writer)) {
-        Ok(()) => Reply::Ok {
-            v: PROTOCOL_VERSION,
-        },
-        Err(e) => err(format!("origin registration failed: {e:#}")),
+        Ok(()) => ok(),
+        Err(e) => failure(format!("origin registration failed: {e:#}")),
     }
 }
 
@@ -686,26 +682,22 @@ fn send_control_command(control: &Control, control_command: WatchControlCommand)
             WatchControlCommand::Rebuild | WatchControlCommand::ReindexPath(_)
         )
     {
-        return err("indexing failed; ask again after the service starts anew");
+        return failure("indexing failed; ask again after the service starts anew");
     }
     match control
         .commands
         .send(WatchMessage::ControlCommand(control_command))
     {
-        Ok(()) => Reply::Ok {
-            v: PROTOCOL_VERSION,
-        },
-        Err(_) => err("watcher thread is gone; daemon is shutting down"),
+        Ok(()) => ok(),
+        Err(_) => failure("watcher thread is gone; daemon is shutting down"),
     }
 }
 
 /// Answer a change of the versions store plainly.
 fn history_reply(outcome: anyhow::Result<()>) -> Reply {
     match outcome {
-        Ok(()) => Reply::Ok {
-            v: PROTOCOL_VERSION,
-        },
-        Err(error) => err(format!("{error:#}")),
+        Ok(()) => ok(),
+        Err(error) => failure(format!("{error:#}")),
     }
 }
 

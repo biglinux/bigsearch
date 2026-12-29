@@ -2,7 +2,7 @@
 //! `scripts/capture-search-wire.py`: every request this client can send goes
 //! through its types unchanged, and every answer decodes.
 
-use big_indexd_client::{Reply, Request, RequestBody};
+use big_indexd_client::{NAMES_ONLY, Reply, Request, RequestBody};
 use serde_json::Value;
 
 #[test]
@@ -49,4 +49,22 @@ fn daemon_exchanges_round_trip() {
     commands.sort_unstable();
     commands.dedup();
     assert_eq!(commands, known);
+}
+
+/// The README is the protocol's contract: it names every capability the daemon
+/// can send.
+#[test]
+fn readme_names_capabilities() {
+    let readme = include_str!("../README.md");
+    let status = include_str!("wire.jsonl")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("fixture line"))
+        .find(|exchange| exchange["request"]["cmd"] == "status")
+        .expect("a status exchange");
+    let sent = status["reply"]["capabilities"].as_array().expect("a list");
+    let names = sent.iter().filter_map(Value::as_str).chain([NAMES_ONLY]);
+    for capability in names {
+        let name = capability.split_inclusive(':').next().unwrap_or(capability);
+        assert!(readme.contains(&format!("`{name}`")), "{name}");
+    }
 }

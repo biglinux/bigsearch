@@ -1,10 +1,9 @@
 //! Socket transport: one connection per call, or one reused session.
 
 use crate::{
-    ClientError, Filter, IndexedRoot, OriginProvenance, OriginRequest, PROTOCOL_VERSION, Page,
-    PathRequest, QueryOutcome, QueryRequest, RegisterCopyRequest, RegisterCreatedRequest,
-    RegisterDerivedRequest, RegisterMoveRequest, Reply, Request, RequestBody, Status, Unavailable,
-    VersionsAnswer,
+    ClientError, Filter, IndexedRoot, Mode, OriginProvenance, PROTOCOL_VERSION, Page, PairRequest,
+    PathRequest, QueryOutcome, QueryRequest, RegisterCreatedRequest, Reply, Request, RequestBody,
+    Status, Unavailable, VersionsAnswer,
 };
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -133,7 +132,7 @@ impl Client {
     pub fn query(
         &self,
         q: &str,
-        mode: &str,
+        mode: Mode,
         filter: Filter,
         page: Page,
     ) -> Result<QueryOutcome, ClientError> {
@@ -149,7 +148,7 @@ impl Client {
     pub fn query_with_origin(
         &self,
         q: &str,
-        mode: &str,
+        mode: Mode,
         filter: Filter,
         page: Page,
     ) -> Result<QueryOutcome, ClientError> {
@@ -159,14 +158,14 @@ impl Client {
     fn run_query(
         &self,
         q: &str,
-        mode: &str,
+        mode: Mode,
         filter: Filter,
         page: Page,
         include_origin: bool,
     ) -> Result<QueryOutcome, ClientError> {
         match self.roundtrip(RequestBody::Query(QueryRequest {
             q: q.to_string(),
-            mode: mode.to_string(),
+            mode,
             filter,
             page,
             include_origin,
@@ -185,7 +184,7 @@ impl Client {
     /// Returns [`ClientError`] when the daemon is absent, refuses, or answers
     /// with another kind of reply.
     pub fn origin(&self, path: &str) -> Result<Option<OriginProvenance>, ClientError> {
-        match self.roundtrip(RequestBody::Origin(OriginRequest {
+        match self.roundtrip(RequestBody::Origin(PathRequest {
             path: path.to_string(),
         }))? {
             Reply::Origin { origin, .. } => Ok(origin),
@@ -206,7 +205,7 @@ impl Client {
         dst: &str,
         app_id: Option<&str>,
     ) -> Result<(), ClientError> {
-        self.expect_ok(RequestBody::RegisterCopy(RegisterCopyRequest {
+        self.expect_ok(RequestBody::RegisterCopy(PairRequest {
             src: src.to_string(),
             dst: dst.to_string(),
             app_id: app_id.map(str::to_string),
@@ -224,7 +223,7 @@ impl Client {
         dst: &str,
         app_id: Option<&str>,
     ) -> Result<(), ClientError> {
-        self.expect_ok(RequestBody::RegisterMove(RegisterMoveRequest {
+        self.expect_ok(RequestBody::RegisterMove(PairRequest {
             src: src.to_string(),
             dst: dst.to_string(),
             app_id: app_id.map(str::to_string),
@@ -254,7 +253,7 @@ impl Client {
         dst: &str,
         app_id: Option<&str>,
     ) -> Result<(), ClientError> {
-        self.expect_ok(RequestBody::RegisterDerived(RegisterDerivedRequest {
+        self.expect_ok(RequestBody::RegisterDerived(PairRequest {
             src: src.to_string(),
             dst: dst.to_string(),
             app_id: app_id.map(str::to_string),
@@ -279,6 +278,7 @@ impl Client {
                 name_index_bytes,
                 content_index_bytes,
                 unwatched_dirs,
+                version,
                 ..
             } => Ok(Status {
                 indexed,
@@ -294,6 +294,7 @@ impl Client {
                 name_index_bytes,
                 content_index_bytes,
                 unwatched_dirs,
+                version,
             }),
             other => Err(ClientError::Protocol(format!(
                 "expected status reply, got {other:?}"
@@ -479,7 +480,7 @@ impl PersistentClient {
         };
         if result
             .as_ref()
-            .is_err_and(|error| !matches!(error, ClientError::Daemon(_)))
+            .is_err_and(|error| !matches!(error, ClientError::Daemon { .. }))
         {
             self.connection = None;
         }
@@ -536,11 +537,10 @@ fn exchange(
 
     let mut line = String::new();
     read_reply_line(&mut connection.reader, &mut line)?;
-    let reply: Reply = serde_json::from_str(line.trim())?;
-    if let Reply::Error { message, .. } = &reply {
-        return Err(ClientError::Daemon(message.clone()));
+    match serde_json::from_str(line.trim())? {
+        Reply::Error { code, message, .. } => Err(ClientError::Daemon { code, message }),
+        reply => Ok(reply),
     }
-    Ok(reply)
 }
 
 #[cfg(test)]

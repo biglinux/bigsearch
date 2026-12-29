@@ -10,7 +10,7 @@ use arguments::{
     COUNT_OPTIONS, LIST_OPTIONS, SEARCH_OPTIONS, Search, UsageError, no_operands, operands,
     parse_search, path_from_cwd, usage_error,
 };
-use big_indexd_client::{CANDIDATE_CEILING, Client, ClientError};
+use big_indexd_client::{CANDIDATE_CEILING, Client, ClientError, MAX_QUERY_CHARS, Mode};
 use big_search::{
     catalogue, config, content, epoch, extract, index, ipc, mounts, origin, query, scan, settings,
     terminal_text, throttle, watch,
@@ -149,9 +149,9 @@ fn run() -> Result<()> {
         "register-copy" => cmd_register_pair(command, rest, Client::register_copy),
         "register-move" => cmd_register_pair(command, rest, Client::register_move),
         "register-derived" => cmd_register_pair(command, rest, Client::register_derived),
-        "content" => cmd_search(rest, "content"),
-        "both" => cmd_search(rest, "both"),
-        _ => cmd_search(&args, "name"),
+        "content" => cmd_search(rest, Mode::Content),
+        "both" => cmd_search(rest, Mode::Both),
+        _ => cmd_search(&args, Mode::Name),
     }
 }
 
@@ -249,6 +249,20 @@ fn cmd_status() -> Result<()> {
         status.indexed,
         status.activity
     );
+    if status.version != env!("CARGO_PKG_VERSION") {
+        let running = if status.version.is_empty() {
+            "an older version".to_string()
+        } else {
+            format!("version {}", terminal_text(&status.version))
+        };
+        println!(
+            "{}",
+            yellow(&format!(
+                "the running service is {running} and this command is {}; `systemctl --user restart big-search` runs the installed one",
+                env!("CARGO_PKG_VERSION")
+            ))
+        );
+    }
     if status.activity == "failed" {
         println!(
             "{}",
@@ -466,7 +480,7 @@ fn cmd_control(
 /// Cap on how many results we re-extract for `-p` page numbers (pdftotext per file).
 const PAGES_SCAN_CAP: usize = 200;
 
-fn cmd_search(tokens: &[String], mode: &str) -> Result<()> {
+fn cmd_search(tokens: &[String], mode: Mode) -> Result<()> {
     let s = parse_search(tokens, SEARCH_OPTIONS)?;
     if s.query.is_empty() {
         return Err(usage_error("no words to search for"));
@@ -498,7 +512,7 @@ fn cmd_search(tokens: &[String], mode: &str) -> Result<()> {
     let (outcome, content_on) = match daemon_query {
         Some((client, Ok(outcome))) => {
             // A status that fails after the query answered leaves the note out.
-            let content_on = mode == "name"
+            let content_on = mode == Mode::Name
                 || !client.status().is_ok_and(|status| {
                     status
                         .capabilities
@@ -515,13 +529,19 @@ fn cmd_search(tokens: &[String], mode: &str) -> Result<()> {
     };
 
     print_hits(&s, &outcome);
-    print_search_notes(&outcome, mode != "name" && !content_on);
+    print_search_notes(&s.query, &outcome, mode != Mode::Name && !content_on);
     Ok(())
 }
 
-/// What may be missing from a search, on stderr: content search off in this
-/// profile, matches past the candidate ceiling, files not yet extracted.
-fn print_search_notes(outcome: &big_indexd_client::QueryOutcome, content_off: bool) {
+/// What a search left out, on stderr: words past the query's limit, content
+/// search off in this profile, matches past the candidate ceiling, files not yet
+/// extracted.
+fn print_search_notes(words: &str, outcome: &big_indexd_client::QueryOutcome, content_off: bool) {
+    if words.chars().nth(MAX_QUERY_CHARS).is_some() {
+        print_note(&format!(
+            "only the words in the first {MAX_QUERY_CHARS} characters were searched for"
+        ));
+    }
     if content_off {
         print_note(
             "content search is off in this profile; `big-search config preset balanced` turns it on",
@@ -545,12 +565,12 @@ fn print_search_notes(outcome: &big_indexd_client::QueryOutcome, content_off: bo
 /// The same query against the index files, read-only, when no daemon listens.
 fn query_without_daemon(
     s: &Search,
-    mode: &str,
+    mode: Mode,
     filter: &query::Filter,
     page: &query::Page,
 ) -> Result<big_indexd_client::QueryOutcome> {
     let index = index::open_for_queries(&config::index_dir())?;
-    let content_index = matches!(mode, "content" | "both")
+    let content_index = matches!(mode, Mode::Content | Mode::Both)
         .then(|| index::open_for_queries(&config::content_index_dir()))
         .transpose()?;
     let origin_reader = s

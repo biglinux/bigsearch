@@ -4,7 +4,7 @@
 //! ```sh
 //! cargo run -p big-indexd-client --example probe -- 'relatorio'
 //! ```
-use big_indexd_client::{Client, Filter, Page};
+use big_indexd_client::{Client, Filter, Mode, Page};
 
 fn main() {
     let query = std::env::args().nth(1).unwrap_or_else(|| "the".to_string());
@@ -27,7 +27,7 @@ fn main() {
     // First page only; virtual scroll would request the rest via `next_offset`.
     let page = match client.query(
         &query,
-        "both",
+        Mode::Both,
         Filter::default(),
         Page {
             offset: 0,

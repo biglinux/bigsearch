@@ -27,8 +27,6 @@ use downloads::{read_xdg_origin_domain, should_probe_xdg_origin};
 /// The format this build writes; the store holds it as `schema_version`. A
 /// format older builds cannot write takes the next number.
 const SCHEMA_VERSION: u32 = 2;
-const ORIGIN_CAPABILITY: &str = "file_origin";
-const ORIGIN_REGISTER_CAPABILITY: &str = "file_origin_register";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OriginKind {
@@ -197,15 +195,9 @@ pub fn settings() -> &'static OriginSettings {
     SETTINGS.get_or_init(OriginSettings::load)
 }
 
-pub fn capabilities() -> Vec<String> {
-    if settings().enabled {
-        vec![
-            ORIGIN_CAPABILITY.to_string(),
-            ORIGIN_REGISTER_CAPABILITY.to_string(),
-        ]
-    } else {
-        Vec::new()
-    }
+/// Whether file origins are recorded and shown.
+pub(crate) fn is_enabled() -> bool {
+    settings().enabled
 }
 
 fn env_bool(name: &str, default: bool) -> bool {
