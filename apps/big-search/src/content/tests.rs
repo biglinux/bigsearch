@@ -1,105 +1,11 @@
 use super::*;
 use crate::test_env::{EnvVarGuard, env_lock};
 
-#[test]
-fn pending_batch_reports_more_work() {
-    let base = crate::test_env::scratch_dir("lsearch-content-batch");
-    let first = base.join("first.md");
-    let second = base.join("second.md");
-    std::fs::write(&first, b"first body").unwrap();
-    std::fs::write(&second, b"second body").unwrap();
-
-    let content_state = catalogue::State::empty(
-        &base.join("state.sqlite"),
-        crate::catalogue::CONTENT_NAMESPACE,
-    )
-    .unwrap();
-    let batch = pending_batch_with_byte_limit(
-        vec![first.clone(), second.clone()],
-        &content_state,
-        1,
-        u64::MAX,
-    );
-    assert_eq!(batch.files, vec![first]);
-    assert!(batch.has_more);
-
-    let batch = pending_batch_with_byte_limit(vec![second.clone()], &content_state, 2, u64::MAX);
-    assert_eq!(batch.files, vec![second]);
-    assert!(!batch.has_more);
-}
-
-/// A tag write changes an extended attribute and nothing else, so only
-/// forgetting the row makes the pass read the file again.
-#[test]
-fn forgotten_row_is_read_again() {
-    let base = crate::test_env::scratch_dir("lsearch-content-forget");
-    let note = base.join("note.md");
-    std::fs::write(&note, b"a body").unwrap();
-    let (mtime, size) = catalogue::meta(&note).unwrap();
-
-    let mut content_state = catalogue::State::empty(
-        &base.join("state.sqlite"),
-        crate::catalogue::CONTENT_NAMESPACE,
-    )
-    .unwrap();
-    content_state.set(&note, mtime, size);
-    assert!(
-        pending_batch_with_byte_limit(vec![note.clone()], &content_state, 10, u64::MAX)
-            .files
-            .is_empty(),
-        "the file is unchanged, so the pass has nothing to do"
-    );
-
-    content_state.remove(&note);
-    assert_eq!(
-        pending_batch_with_byte_limit(vec![note.clone()], &content_state, 10, u64::MAX).files,
-        vec![note],
-        "forgetting the row is what makes the same bytes worth reading again"
-    );
-}
-
-#[test]
-fn pending_batch_stops_at_byte_budget() {
-    let base = crate::test_env::scratch_dir("lsearch-content-byte-budget");
-    let first = base.join("first.txt");
-    let second = base.join("second.txt");
-    std::fs::write(&first, vec![b'a'; 1024 * 1024]).unwrap();
-    std::fs::write(&second, vec![b'b'; 1024 * 1024]).unwrap();
-
-    let content_state = catalogue::State::empty(
-        &base.join("state.sqlite"),
-        crate::catalogue::CONTENT_NAMESPACE,
-    )
-    .unwrap();
-    let batch =
-        pending_batch_with_byte_limit(vec![first.clone(), second], &content_state, 50, 1024 * 1024);
-    assert_eq!(batch.files, vec![first]);
-    assert!(batch.has_more);
-}
-
-#[test]
-fn pending_batch_prioritizes_low_cost_files() {
-    let base = crate::test_env::scratch_dir("lsearch-content-priority");
-    let large_pdf = base.join("large.pdf");
-    let small_note = base.join("small.md");
-    let large = std::fs::File::create(&large_pdf).unwrap();
-    large.set_len(16 * 1024 * 1024).unwrap();
-    drop(large);
-    std::fs::write(&small_note, b"small personal note").unwrap();
-
-    let content_state = catalogue::State::empty(
-        &base.join("state.sqlite"),
-        crate::catalogue::CONTENT_NAMESPACE,
-    )
-    .unwrap();
-    let batch = pending_batch_with_byte_limit(
-        vec![large_pdf, small_note.clone()],
-        &content_state,
-        1,
-        8 * 1024 * 1024,
-    );
-    assert_eq!(batch.files, vec![small_note]);
-    assert!(batch.has_more);
+fn index_files(index: &Index, files: Vec<PathBuf>) -> Result<u64> {
+    let mut writer = crate::index::content_writer(index)?;
+    let read = index_content(&mut writer, &content_fields(index)?, files)?;
+    writer.wait_merging_threads()?;
+    Ok(read.indexed)
 }
 
 #[test]
@@ -118,7 +24,7 @@ fn catalog_batch_defers_recent_edits() {
     std::fs::write(&editing, b"conteudo").unwrap();
 
     let mut catalog =
-        catalogue::State::empty(&base.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE)
+        catalogue::State::open(&base.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE)
             .unwrap();
     catalog.set(&quiet, now - 3_600, 10); // untouched for 1h
     catalog.set(&editing, now - 10, 20); // saved 10s ago
@@ -161,10 +67,11 @@ fn deleted_files_stop_answering_content_searches() {
     std::fs::write(&kept, b"palavrachave em um arquivo que fica").unwrap();
     std::fs::write(&removed, b"palavrachave em um arquivo que some").unwrap();
 
-    let mut catalog = catalogue::State::load(
+    let mut catalog = catalogue::State::open(
         &crate::config::state_db_path(),
         crate::catalogue::NAME_NAMESPACE,
-    );
+    )
+    .unwrap();
     for path in [&kept, &removed] {
         let (mtime, size) = catalogue::meta(path).unwrap();
         catalog.set(path, mtime, size);
@@ -198,10 +105,11 @@ fn deleted_files_stop_answering_content_searches() {
     // The file goes, and so does its catalogue row, as the
     // watcher and the scan sweeps do on a delete.
     std::fs::remove_file(&removed).unwrap();
-    let mut catalog = catalogue::State::load(
+    let mut catalog = catalogue::State::open(
         &crate::config::state_db_path(),
         crate::catalogue::NAME_NAMESPACE,
-    );
+    )
+    .unwrap();
     catalog.remove(&removed);
     catalog.persist().unwrap();
 
@@ -217,10 +125,9 @@ fn deleted_files_stop_answering_content_searches() {
     assert_eq!(prune_orphaned_content(&index, 100).unwrap(), (0, false));
 }
 
-/// Guards: recovery: a state database that will not open reads as empty, and
-/// must not make the sweep delete every document.
+/// Read as an empty catalogue, it would have the sweep delete every document.
 #[test]
-fn empty_catalogue_sweeps_nothing() {
+fn unopenable_catalogue_sweeps_nothing() {
     let _lock = env_lock();
     let base = crate::test_env::scratch_dir("lsearch-empty-catalogue");
     let _env = [
@@ -233,7 +140,8 @@ fn empty_catalogue_sweeps_nothing() {
     upsert_with_body(&writer, &fields, Path::new("/d/a.txt"), "zebra").unwrap();
     writer.commit().unwrap();
     drop(writer);
-    assert_eq!(prune_unreferenced_content_docs(&index).unwrap(), 0);
+    std::fs::create_dir(crate::config::state_db_path()).unwrap();
+    assert!(prune_unreferenced_content_docs(&index).is_err());
     assert_eq!(crate::index::document_count(&index.reader().unwrap()), 1);
 }
 
@@ -280,7 +188,7 @@ fn skipped_entries_become_tombstones() {
     crate::test_env::make_fifo(&pipe);
 
     let mut catalog =
-        catalogue::State::empty(&base.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE)
+        catalogue::State::open(&base.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE)
             .unwrap();
     catalog.set(&movie, 100, 50); // never an extraction candidate
     catalog.set(&note, 100, 10);
@@ -310,7 +218,7 @@ fn skipped_entries_become_tombstones() {
 
     // Record the tombstones + the extracted file in the content namespace:
     // the next pass must report nothing.
-    let mut content_state = catalogue::State::empty(
+    let mut content_state = catalogue::State::open(
         &base.join("state.sqlite"),
         crate::catalogue::CONTENT_NAMESPACE,
     )
@@ -349,7 +257,7 @@ fn symlinks_skip_content_extraction() {
 
     // Through the pipeline: a link must not duplicate its target's body.
     let index = crate::index::open_content_or_create(&base.join("idx")).unwrap();
-    index_content_limited(&index, vec![target.clone(), link], None).unwrap();
+    index_files(&index, vec![target.clone(), link]).unwrap();
     let hits = crate::query::search_content(&index.reader().unwrap(), "target", 10).unwrap();
     assert_eq!(hits.len(), 1, "only the real file is extracted");
     assert_eq!(hits[0].path, target.to_string_lossy());
@@ -368,12 +276,12 @@ fn extraction_passes_over_fifo() {
     std::fs::write(&note, b"reachable body").unwrap();
     crate::test_env::make_fifo(&pipe);
 
-    // A file listed by a watcher event skips the selection's settling.
+    // A file can become a pipe between the selection and the read.
     let index = crate::index::open_content_or_create(&base.join("idx")).unwrap();
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let worker_index = index.clone();
     std::thread::spawn(move || {
-        let indexed = index_content_limited(&worker_index, vec![pipe, note], None);
+        let indexed = index_files(&worker_index, vec![pipe, note]);
         let _ = done_tx.send(indexed.map_err(|e| format!("{e:#}")));
     });
     let indexed = done_rx
@@ -399,14 +307,11 @@ fn leased_file_waits_for_next_pass() {
     let index = crate::index::open_content_or_create(&base.join("idx")).unwrap();
 
     let mut holder = crate::test_env::hold_write_lease(&shared);
-    let under_lease = index_content_limited(&index, vec![shared.clone()], None);
+    let under_lease = index_files(&index, vec![shared.clone()]);
     holder.kill().unwrap();
     holder.wait().unwrap();
     assert_eq!(under_lease.unwrap(), 0);
-    assert_eq!(
-        index_content_limited(&index, vec![shared], None).unwrap(),
-        1
-    );
+    assert_eq!(index_files(&index, vec![shared]).unwrap(), 1);
     let hits = crate::query::search_content(&index.reader().unwrap(), "leased", 10).unwrap();
     assert_eq!(hits.len(), 1);
 }
@@ -486,7 +391,7 @@ fn catalog_byte_budget_is_exclusive() {
         std::fs::write(path, b"x").unwrap();
     }
     let mut catalog =
-        catalogue::State::empty(&base.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE)
+        catalogue::State::open(&base.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE)
             .unwrap();
     catalog.set(&a, 1_000, mib);
     catalog.set(&b, 1_000, mib);
@@ -504,32 +409,6 @@ fn catalog_byte_budget_is_exclusive() {
         pending_catalog_batch_with_byte_limit(&catalog, None, 10, 1, Duration::ZERO).unwrap();
     assert_eq!(one.files, vec![a.clone()]);
     assert!(one.has_more);
-}
-
-#[test]
-fn pending_byte_budget_is_exclusive() {
-    let base = crate::test_env::scratch_dir("lsearch-pending-byte-boundary");
-    let mib = 1usize << 20;
-    let first = base.join("a.txt");
-    let second = base.join("b.txt");
-    let third = base.join("c.txt");
-    for file in [&first, &second, &third] {
-        std::fs::write(file, vec![b'x'; mib]).unwrap();
-    }
-    let content_state = catalogue::State::empty(
-        &base.join("state.sqlite"),
-        crate::catalogue::CONTENT_NAMESPACE,
-    )
-    .unwrap();
-
-    let files = vec![first.clone(), second.clone(), third.clone()];
-    let batch = pending_batch_with_byte_limit(files.clone(), &content_state, 50, 2 * mib as u64);
-    assert_eq!(batch.files, vec![first.clone(), second.clone()]);
-    assert!(batch.has_more);
-
-    let all = pending_batch_with_byte_limit(files, &content_state, 50, 8 * mib as u64);
-    assert_eq!(all.files, vec![first, second, third]);
-    assert!(!all.has_more);
 }
 
 #[test]
@@ -552,10 +431,11 @@ fn catalog_pass_indexes_every_batch() {
     let movie = base.join("files").join("movie.bin");
     std::fs::write(&movie, b"not text").unwrap();
 
-    let mut catalog = catalogue::State::load(
+    let mut catalog = catalogue::State::open(
         &crate::config::state_db_path(),
         crate::catalogue::NAME_NAMESPACE,
-    );
+    )
+    .unwrap();
     for path in notes.iter().chain(std::iter::once(&movie)) {
         let (mtime, size) = catalogue::meta(path).unwrap();
         catalog.set(path, mtime, size);
@@ -573,28 +453,16 @@ fn catalog_pass_indexes_every_batch() {
         1,
         "the pass ends in one segment"
     );
-    let content_state = catalogue::State::load(
+    let content_state = catalogue::State::open(
         &crate::config::state_db_path(),
         crate::catalogue::CONTENT_NAMESPACE,
-    );
+    )
+    .unwrap();
     assert!(
-        content_state.contains(&movie),
+        content_state.contains(&movie).unwrap(),
         "policy-skipped entry becomes a tombstone"
     );
     assert_eq!(index_pending_catalog(&index).unwrap(), 0, "pass converged");
-
-    // The bounded-list entry point counts extracted files, not calls.
-    let extra = [
-        base.join("files").join("four.md"),
-        base.join("files").join("five.md"),
-    ];
-    for note in &extra {
-        std::fs::write(note, b"mais texto pesquisavel").unwrap();
-    }
-    assert_eq!(
-        index_content_limited(&index, extra.to_vec(), None).unwrap(),
-        2
-    );
 }
 
 /// A file that cannot be opened for a while keeps the text it had: its disk or
@@ -618,10 +486,11 @@ fn unreadable_file_keeps_its_text() {
         std::fs::write(&path, text).unwrap();
         std::fs::set_permissions(&path, PermissionsExt::from_mode(mode)).unwrap();
         let (mtime, size) = catalogue::meta(&path).unwrap();
-        let mut catalog = catalogue::State::load(
+        let mut catalog = catalogue::State::open(
             &crate::config::state_db_path(),
             crate::catalogue::NAME_NAMESPACE,
-        );
+        )
+        .unwrap();
         catalog.set(&path, mtime, size);
         catalog.persist().unwrap();
         index_pending_catalog(&index).unwrap();
@@ -656,16 +525,20 @@ fn older_readings_read_again_once() {
 
     mark_older_readings_stale().unwrap();
     let mut rows = open();
-    assert_eq!(rows.recorded(document), Some(STALE_CONTENT));
+    assert_eq!(rows.recorded(document).unwrap(), Some(STALE_CONTENT));
     for other in others {
-        assert_eq!(rows.recorded(other), Some(STALE_CONTENT), "{other:?}");
+        assert_eq!(
+            rows.recorded(other).unwrap(),
+            Some(STALE_CONTENT),
+            "{other:?}"
+        );
     }
-    assert_eq!(rows.recorded(note), Some((5, 7)));
+    assert_eq!(rows.recorded(note).unwrap(), Some((5, 7)));
 
     rows.set(document, 5, 7);
     rows.persist().unwrap();
     mark_older_readings_stale().unwrap();
-    assert_eq!(open().recorded(document), Some((5, 7)));
+    assert_eq!(open().recorded(document).unwrap(), Some((5, 7)));
 }
 
 /// A file out of reach for a while is not recorded as read.

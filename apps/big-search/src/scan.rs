@@ -147,8 +147,6 @@ pub(crate) enum Unrecorded {
 pub struct ReconcileOutcome {
     pub index_changed: bool,
     pub state_changed: bool,
-    /// Changed files whose content or metadata may need extracting, for the log.
-    pub content_candidates: usize,
     /// A folder the walk could not read for a reason other than permission:
     /// what changed in it went unseen.
     pub unread: bool,
@@ -169,14 +167,12 @@ impl ReconcileOutcome {
         self.index_changed |= other.index_changed;
         self.state_changed |= other.state_changed;
         self.unread |= other.unread;
-        self.content_candidates = self
-            .content_candidates
-            .saturating_add(other.content_candidates);
     }
 }
 
+/// What [`sync`] saw.
 pub struct SyncOutcome {
-    pub content_candidates: usize,
+    /// Every directory walked, for the watches.
     pub visible_dirs: Vec<PathBuf>,
     /// See [`ReconcileOutcome::unread`].
     pub unread: bool,
@@ -198,7 +194,7 @@ pub(crate) fn reconcile_subtree_inline(
     let mut outcome = ReconcileOutcome::default();
     // The walker exempts its own root from the ignore rules, so an excluded
     // directory would otherwise be indexed whole the moment it is created.
-    let skipped = if state.contains(root) {
+    let skipped = if state.contains(root)? {
         scope.excluded(root, true)
     } else {
         scope.walk_skips(root, true)
@@ -229,7 +225,7 @@ pub(crate) fn reconcile_subtree_inline(
         if entry.file_type().is_some_and(|t| t.is_dir()) {
             on_dir(path);
         }
-        let recorded = state.recorded(path);
+        let recorded = state.recorded(path)?;
         if recorded == Some((mtime, size)) {
             continue;
         }
@@ -256,9 +252,7 @@ pub fn visible_dirs(root: &Path) -> Vec<PathBuf> {
 
 /// Reconcile the index with the filesystem against the `state` cache: index names
 /// for new/changed entries, drop vanished ones, and skip unchanged ones entirely.
-/// Returns content/metadata candidate count plus visible directories found during
-/// the same walk; the content pass reads the catalogue from SQLite in bounded
-/// batches instead of receiving a huge Vec.
+/// The content pass reads what changed from the catalogue, in bounded batches.
 ///
 /// # Errors
 ///
@@ -277,7 +271,6 @@ pub fn sync(writer: &mut IndexWriter, roots: &[PathBuf], state: &mut State) -> R
     })?;
     state.persist()?;
     Ok(SyncOutcome {
-        content_candidates: outcome.content_candidates,
         visible_dirs,
         unread: outcome.unread,
     })
@@ -483,12 +476,6 @@ fn apply_scan_change(
             }
             state.set(&path, mtime, size);
             outcome.state_changed = true;
-            let (do_content, do_metadata) = crate::settings::policy_for(&path);
-            if (do_content && crate::extract::is_content_path(&path))
-                || (do_metadata && crate::meta::is_meta_candidate(&path))
-            {
-                outcome.content_candidates = outcome.content_candidates.saturating_add(1);
-            }
         }
         ScanChange::Gone(path) => {
             delete_path(writer, f, &path);
@@ -546,7 +533,7 @@ mod tests {
         // The production walk, not a parallel one: `reconcile_subtree_inline` is
         // what the watcher calls when a directory appears.
         let mut state =
-            State::empty(&base.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
+            State::open(&base.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
         let mut dirs = Vec::new();
         let _ = reconcile_subtree_inline(
             &writer,
@@ -588,7 +575,7 @@ mod tests {
         let f = fields(&index).unwrap();
         let mut writer = index.writer(15_000_000).unwrap();
         let mut state =
-            State::empty(&base.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
+            State::open(&base.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
         upsert_path(&writer, &f, &elsewhere, None).unwrap();
         state.set(&elsewhere, 1, 1);
 
@@ -610,7 +597,7 @@ mod tests {
         for database in ["first.sqlite", "second.sqlite"] {
             let mut writer = index.writer(15_000_000).unwrap();
             let mut state =
-                State::empty(&base.join(database), crate::catalogue::NAME_NAMESPACE).unwrap();
+                State::open(&base.join(database), crate::catalogue::NAME_NAMESPACE).unwrap();
             sync(&mut writer, std::slice::from_ref(&tree), &mut state).unwrap();
             let names = crate::index::document_count(&index.reader().unwrap());
             assert_eq!(names, 1, "{database}");
@@ -645,7 +632,7 @@ mod tests {
         let index = open_or_create(&base.join("idx")).unwrap();
         let f = fields(&index).unwrap();
         let mut state =
-            State::empty(&base.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
+            State::open(&base.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
         let mut writer = index.writer(15_000_000).unwrap();
 
         let outcome = reconcile_subtree_inline(
@@ -842,7 +829,7 @@ mod tests {
         let index = open_or_create(&base.join("idx")).unwrap();
         let f = fields(&index).unwrap();
         let mut state =
-            State::empty(&base.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
+            State::open(&base.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
         let mut writer = index.writer(15_000_000).unwrap();
         let mut dirs = Vec::new();
         let outcome = reconcile_subtree_inline(
@@ -870,7 +857,7 @@ mod tests {
         let index = open_or_create(&base.join("idx")).unwrap();
         let f = fields(&index).unwrap();
         let mut state =
-            State::empty(&base.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
+            State::open(&base.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
         let writer = index.writer(15_000_000).unwrap();
         let first = reconcile_subtree_inline(
             &writer,
@@ -930,7 +917,7 @@ mod tests {
         let index = open_or_create(&base.join("idx")).unwrap();
         let f = fields(&index).unwrap();
         let mut state =
-            State::empty(&base.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
+            State::open(&base.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
         let writer = index.writer(15_000_000).unwrap();
 
         let mut dirs = Vec::new();
@@ -980,6 +967,27 @@ mod tests {
         std::fs::write(&path, "github/\n").unwrap();
         seed_user_ignore();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "github/\n");
+    }
+
+    #[test]
+    fn seeded_ignore_examples_work() {
+        let _lock = env_lock();
+        let base = scratch_dir("lsearch-ignore-examples");
+        let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.to_str().unwrap());
+        seed_user_ignore();
+        let path = crate::config::user_ignore();
+        let seeded = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            seeded
+                .replace("# *.iso\n", "*.iso\n")
+                .replace("# github/\n", "github/\n"),
+        )
+        .unwrap();
+        let scope = Scope::from_rules(&path);
+        assert!(scope.excluded(Path::new("/home/ana/debian.iso"), false));
+        assert!(scope.excluded(Path::new("/home/ana/github"), true));
+        assert!(!scope.excluded(Path::new("/home/ana/notes.txt"), false));
     }
 
     #[test]

@@ -201,10 +201,7 @@ fn decode_words(value: &str) -> String {
     let mut after_word = false;
     while let Some(start) = rest.find("=?") {
         let decoded = (|| {
-            let mut end = (start + MAX_ENCODED_WORD).min(rest.len());
-            while !rest.is_char_boundary(end) {
-                end -= 1;
-            }
+            let end = rest.floor_char_boundary(start + MAX_ENCODED_WORD);
             let inner = &rest[start + 2..end];
             let (charset, inner) = inner.split_once('?')?;
             let (encoding, inner) = inner.split_once('?')?;

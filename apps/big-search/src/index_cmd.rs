@@ -5,7 +5,8 @@ use super::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8};
 
-pub(super) fn cmd_reindex(roots: &[String]) -> Result<()> {
+pub(super) fn cmd_reindex(tokens: &[String]) -> Result<()> {
+    let roots = arguments::operands(tokens)?;
     // A running daemon holds the index writers and the state database, and the
     // recovery below deletes index files from under them.
     let index_lock = acquire_index_lock()?;
@@ -20,7 +21,7 @@ pub(super) fn cmd_reindex(roots: &[String]) -> Result<()> {
     // Resolved before anything is deleted: a mistyped or unreadable root must
     // not empty the index, and a relative one would store paths only this folder can read.
     let explicit_roots = roots
-        .iter()
+        .into_iter()
         .map(|root| {
             let folder = std::fs::canonicalize(root).with_context(|| format!("reindex {root}"))?;
             std::fs::read_dir(&folder).with_context(|| format!("reindex {root}"))?;
@@ -33,18 +34,16 @@ pub(super) fn cmd_reindex(roots: &[String]) -> Result<()> {
     // The daemon's folder list does not follow this walk; its next start walks.
     // The first state write, so a database that will not open refuses the
     // reindex before any index is touched.
-    watch::forget_saved_run(&catalogue::State::open(
-        &config::state_db_path(),
-        catalogue::WATCH_NAMESPACE,
-    )?)?;
+    let (cached_paths, mut state) = open_sound_name_state(true)?;
+    watch::forget_saved_run(&state)?;
     let mut index = index::open_or_create(&config::index_dir())?;
     let mut content_index = index::open_content_or_create(&config::content_index_dir())?;
     scan::write_effective_ignore()?;
 
-    let (scan_roots, mut state, rebuild_content_from_state) = if explicit_roots.is_empty() {
-        reconcile_plan(&mut index, &mut content_index)?
+    let (scan_roots, rebuild_content_from_state) = if explicit_roots.is_empty() {
+        reconcile_plan(&mut index, &mut content_index, cached_paths, &mut state)?
     } else {
-        explicit_rebuild_plan(explicit_roots, &index, &mut content_index)?
+        explicit_rebuild_plan(explicit_roots, &index, &mut content_index, &mut state)?
     };
     content::mark_older_readings_stale()?;
 
@@ -53,16 +52,12 @@ pub(super) fn cmd_reindex(roots: &[String]) -> Result<()> {
     name_writer.set_merge_policy(Box::new(tantivy::indexer::NoMergePolicy));
     let synced = scan::sync(&mut name_writer, &scan_roots, &mut state);
     let merged = index::merge_into_one_segment(name_writer).context("merge the name index");
-    let sync_outcome = synced?;
+    synced?;
     merged?;
     let names = index::document_count(&index.reader()?);
     println!(
         "indexed {names} names in {:.2}s",
         t0.elapsed().as_secs_f64()
-    );
-    log::info!(
-        "sync touched {} files that may need content/metadata",
-        sync_outcome.content_candidates
     );
     let c = if settings::content_index_enabled() {
         if rebuild_content_from_state {
@@ -76,11 +71,11 @@ pub(super) fn cmd_reindex(roots: &[String]) -> Result<()> {
         0
     };
     state.persist()?;
-    print_reindex_summary(t0, names, c);
+    print_reindex_summary(t0, c);
     Ok(())
 }
 
-fn print_reindex_summary(t0: Instant, names: u64, c: u64) {
+fn print_reindex_summary(t0: Instant, c: u64) {
     if settings::content_index_enabled() {
         println!(
             "{} content for {c} files ({:.2}s total)",
@@ -94,16 +89,6 @@ fn print_reindex_summary(t0: Instant, names: u64, c: u64) {
             t0.elapsed().as_secs_f64()
         );
     }
-    // Machine-readable line for the metadata on/off benchmark. RUSAGE_SELF
-    // aggregates the worker threads; VmHWM is the whole-process peak.
-    if std::env::var_os("BIG_SEARCH_BENCH").is_some() {
-        println!(
-            "BENCH names={names} content={c} wall_ms={:.1} cpu_ms={:.1} peak_rss_kb={}",
-            t0.elapsed().as_secs_f64() * 1000.0,
-            self_cpu_ms(),
-            peak_rss_kb()
-        );
-    }
 }
 
 /// A reindex of the configured sources: reconcile what changed, rebuilding
@@ -111,8 +96,10 @@ fn print_reindex_summary(t0: Instant, names: u64, c: u64) {
 fn reconcile_plan(
     index: &mut tantivy::Index,
     content_index: &mut tantivy::Index,
-) -> Result<(Vec<PathBuf>, catalogue::State, bool)> {
-    recover_inflated_index(index)?;
+    cached_paths: u64,
+    state: &mut catalogue::State,
+) -> Result<(Vec<PathBuf>, bool)> {
+    recover_inflated_index(index, cached_paths, state)?;
     // Config-driven: reconcile the available sources, keeping offline
     // removable/network sources catalogued (a reindex while a device is
     // unplugged must not drop it). A fresh/recreated index starts empty.
@@ -126,25 +113,15 @@ fn reconcile_plan(
         available,
         sources.all().len()
     );
-    let index_empty = index::document_count(&index.reader()?) == 0;
-    let state = if index_empty {
-        let state = catalogue::State::empty(
-            &crate::config::state_db_path(),
-            crate::catalogue::NAME_NAMESPACE,
-        )?;
+    if index::document_count(&index.reader()?) == 0 {
+        state.clear();
         *content_index = index::recreate_content_on_disk(&config::content_index_dir())?;
         content::clear_content_state(&[])?;
-        state
     } else {
         ensure_content_state_matches_index(content_index)?;
-        catalogue::State::open(
-            &crate::config::state_db_path(),
-            crate::catalogue::NAME_NAMESPACE,
-        )?
-    };
+    }
     Ok((
         available,
-        state,
         !index::is_content_state_synced(&config::content_index_dir()),
     ))
 }
@@ -154,18 +131,16 @@ fn explicit_rebuild_plan(
     explicit: Vec<PathBuf>,
     index: &tantivy::Index,
     content_index: &mut tantivy::Index,
-) -> Result<(Vec<PathBuf>, catalogue::State, bool)> {
+    state: &mut catalogue::State,
+) -> Result<(Vec<PathBuf>, bool)> {
     log::info!("scan roots (explicit): {explicit:?}");
-    let state = catalogue::State::empty(
-        &crate::config::state_db_path(),
-        crate::catalogue::NAME_NAMESPACE,
-    )?;
+    state.clear();
     let mut writer = index::bulk_writer(index)?;
     writer.delete_all_documents()?;
     writer.commit()?;
     *content_index = index::recreate_content_on_disk(&config::content_index_dir())?;
     content::clear_content_state(&[])?;
-    Ok((explicit, state, false))
+    Ok((explicit, false))
 }
 
 fn clear_content_sidecar(content_index: &tantivy::Index) -> Result<()> {
@@ -180,11 +155,11 @@ fn ensure_content_state_matches_index(content_index: &tantivy::Index) -> Result<
     if index::is_content_state_synced(&config::content_index_dir()) {
         return Ok(());
     }
-    let cached_content_paths = catalogue::State::load(
+    let cached_content_paths = catalogue::State::open(
         &crate::config::state_db_path(),
         crate::catalogue::CONTENT_NAMESPACE,
-    )
-    .len()?;
+    )?
+    .count()?;
     if cached_content_paths == 0 {
         return Ok(());
     }
@@ -199,32 +174,6 @@ fn ensure_content_state_matches_index(content_index: &tantivy::Index) -> Result<
         content::clear_content_state(&[])?;
     }
     Ok(())
-}
-
-/// Peak resident set of this process (KB), from `/proc/self/status` `VmHWM`.
-fn peak_rss_kb() -> i64 {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|status| {
-            status.lines().find_map(|line| {
-                line.strip_prefix("VmHWM:")
-                    .and_then(|rest| rest.split_whitespace().next())
-                    .and_then(|kb| kb.parse().ok())
-            })
-        })
-        .unwrap_or(0)
-}
-
-/// Total CPU time of this process (all threads), milliseconds, via `getrusage`.
-fn self_cpu_ms() -> f64 {
-    // SAFETY: an all-zero `rusage` is a valid value of the C struct.
-    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-    // SAFETY: `usage` is valid for writes of a whole rusage.
-    unsafe {
-        libc::getrusage(libc::RUSAGE_SELF, &mut usage);
-    }
-    let ms = |tv: libc::timeval| tv.tv_sec as f64 * 1000.0 + tv.tv_usec as f64 / 1000.0;
-    ms(usage.ru_utime) + ms(usage.ru_stime)
 }
 
 /// Take the lock at [`config::lock_path`] without waiting: `None` when another
@@ -322,10 +271,15 @@ pub(super) fn cmd_daemon() -> Result<()> {
         index_lock.context("a reindex holds the indexes, or another daemon is starting")?;
     let mut index = index::open_or_create(&config::index_dir())?;
     let content_index = index::open_content_or_create(&config::content_index_dir())?;
-    if !settings::content_index_enabled() {
-        clear_content_sidecar(&content_index)?;
+    match open_sound_name_state(false) {
+        Ok((cached_paths, mut state)) => {
+            recover_inflated_index(&mut index, cached_paths, &mut state)?;
+        }
+        // The watcher meets the same failure; searches are answered until it exits.
+        Err(error) => {
+            log::warn!("name index left as it is, its catalogue cannot be read: {error:#}");
+        }
     }
-    recover_inflated_index(&mut index)?;
 
     // `paused` and `activity` mirror indexing state for `status`; the channel
     // carries both fs events and lifecycle commands so the watcher reacts without
@@ -540,39 +494,32 @@ fn spawn_watcher(
                 activity: watch_activity.clone(),
             };
             throttle::lower_priority();
-            let watched = startup_sync(
-                &available,
-                &watch_index,
-                &watch_content_index,
-                &watch_pending_content,
-                &watch_activity,
-            )
-            .and_then(|start| {
-                // Startup sync + first backfill batch allocate bulk writer arenas;
-                // return the freed pages before settling into the resident loop.
-                throttle::release_idle_memory();
-                watch::run(
-                    watch_index,
-                    watch_content_index,
-                    watch::WatchScope {
-                        roots: &start.roots,
-                        dirs: start.dirs,
-                        watch_list: start.watch_list,
-                        started: start.started,
-                        fingerprint: start.fingerprint,
-                    },
-                    start.state,
-                    watch::WatchRuntime::new(
-                        watch_paused,
-                        watch_activity,
-                        watch_pending_content,
-                        watch_unwatched_dirs,
-                    ),
-                    inotify,
-                    rx,
-                    watch_history,
-                )
-            });
+            let watched =
+                startup_sync(&available, &watch_index, &watch_content_index).and_then(|start| {
+                    // The walk's bulk writer leaves its arenas freed and resident.
+                    throttle::release_idle_memory();
+                    watch::run(
+                        watch_index,
+                        watch_content_index,
+                        watch::WatchScope {
+                            roots: &start.roots,
+                            dirs: start.dirs,
+                            watch_list: start.watch_list,
+                            started: start.started,
+                            fingerprint: start.fingerprint,
+                        },
+                        start.state,
+                        watch::WatchRuntime::new(
+                            watch_paused,
+                            watch_activity,
+                            watch_pending_content,
+                            watch_unwatched_dirs,
+                        ),
+                        inotify,
+                        rx,
+                        watch_history,
+                    )
+                });
             match watched {
                 Ok(status) => {
                     log::info!("stopped; exiting with status {status}");
@@ -599,16 +546,17 @@ struct StartupSync {
 }
 
 /// Find the folders to watch: the list the last run saved when it still
-/// applies, else a walk that reconciles the catalogue with the disk, prunes
-/// stale content and extracts the first content batch.
+/// applies, else a walk that reconciles the catalogue with the disk and prunes
+/// stale content.
 fn startup_sync(
     available: &[&settings::Source],
     index: &tantivy::Index,
     content_index: &tantivy::Index,
-    pending_content: &std::sync::atomic::AtomicU64,
-    activity: &std::sync::atomic::AtomicU8,
 ) -> Result<StartupSync> {
     let started = std::time::SystemTime::now();
+    if !settings::content_index_enabled() {
+        clear_content_sidecar(content_index)?;
+    }
     let roots: Vec<PathBuf> = available.iter().map(|s| s.path.clone()).collect();
     log::debug!("scan sources: {roots:?}");
     let fingerprint = run_fingerprint(&roots)?;
@@ -620,7 +568,7 @@ fn startup_sync(
     let empty = index::document_count(&index.reader()?) == 0;
     let mut state = startup_name_state(empty, content_index)?;
     let mut watch_list =
-        catalogue::State::load(&config::state_db_path(), catalogue::WATCH_NAMESPACE);
+        catalogue::State::open(&config::state_db_path(), catalogue::WATCH_NAMESPACE)?;
     // The walk reads the metadata of every entry of the sources. An index
     // whose last run watched every folder, under the same available sources
     // and ignore rules, watches that list again instead; `big-search rescan`
@@ -644,18 +592,11 @@ fn startup_sync(
     // cannot be dropped must not outlive this start.
     watch::forget_saved_run(&watch_list).context("forget the saved folders")?;
     watch_list.clear();
-    let (initial_watch_dirs, unread) = walk_at_start(
-        index,
-        content_index,
-        &roots,
-        &mut state,
-        pending_content,
-        activity,
-    )?;
+    let walked = walk_at_start(index, content_index, &roots, &mut state)?;
     Ok(StartupSync {
         roots,
         state,
-        dirs: watch::StartDirs::Walked(initial_watch_dirs, unread),
+        dirs: watch::StartDirs::Walked(walked.visible_dirs, walked.unread),
         watch_list,
         started,
         fingerprint,
@@ -689,34 +630,19 @@ fn run_fingerprint(roots: &[PathBuf]) -> Result<Option<i64>> {
     Ok(Some(watch::fingerprint(roots, &rules, &git_excludes)))
 }
 
-/// The startup walk: reconcile the catalogue with the disk, prune stale
-/// content and extract the first content batch. The folders it saw, and
-/// whether one could not be read for a reason other than permission.
+/// The startup walk: reconcile the catalogue with the disk and prune stale
+/// content.
 fn walk_at_start(
     index: &tantivy::Index,
     content_index: &tantivy::Index,
     roots: &[PathBuf],
     state: &mut catalogue::State,
-    pending_content: &std::sync::atomic::AtomicU64,
-    activity: &std::sync::atomic::AtomicU8,
-) -> Result<(Vec<PathBuf>, bool)> {
+) -> Result<scan::SyncOutcome> {
     // The index may be missing most of the catalogue: going on from it silently
     // is worse than a visible failure and a fresh attempt.
-    let sync_outcome = sync_with_retry(index, roots, state).context("sync failed after retries")?;
-    log::debug!(
-        "sync: {} changed files may need content",
-        sync_outcome.content_candidates
-    );
-    // What a failed save leaves stays in memory, and the next save writes it.
-    if let Err(e) = state.persist() {
-        log::warn!("save the catalogue after the walk: {e:#}");
-    }
+    let walked = sync_with_retry(index, roots, state).context("sync failed after retries")?;
     prune_content_at_start(content_index);
-    backfill_first_batch(content_index, pending_content, activity);
-    if let Err(e) = state.persist() {
-        log::warn!("save the catalogue after the first content batch: {e:#}");
-    }
-    Ok((sync_outcome.visible_dirs, sync_outcome.unread))
+    Ok(walked)
 }
 
 /// The saved folders and when their run started, when the record matches
@@ -773,27 +699,40 @@ fn startup_name_state(empty: bool, content_index: &tantivy::Index) -> Result<cat
     if let Err(e) = content::mark_older_readings_stale() {
         log::warn!("mark documents to read again: {e:#}");
     }
-    let mut state = open_name_state()?;
+    let mut state = catalogue::State::open(&config::state_db_path(), catalogue::NAME_NAMESPACE)?;
     if empty {
         state.clear();
     }
     Ok(state)
 }
 
-/// The name catalogue, or an empty one that saves nothing when the file is no
-/// database or its schema is damaged. Any other failure to open it, as on a
-/// full disk, is an error: an empty catalogue would have the name index erased.
-fn open_name_state() -> Result<catalogue::State> {
-    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
-    let (db_path, namespace) = (config::state_db_path(), catalogue::NAME_NAMESPACE);
-    catalogue::State::open(&db_path, namespace).or_else(|error| {
-        let code = error
-            .downcast_ref()
-            .and_then(rusqlite::Error::sqlite_error_code);
-        match code {
-            Some(DatabaseCorrupt | NotADatabase) => Ok(catalogue::State::load(&db_path, namespace)),
-            _ => Err(error),
+/// The name catalogue and how many paths it holds. A damaged database is set
+/// aside for a new one: it holds nothing a walk does not find again. Called with
+/// the index lock held, before anything else opens the database.
+///
+/// Every page is read when `read_all` asks, and after a run that left no
+/// record: damage may be what it failed on.
+fn open_sound_name_state(read_all: bool) -> Result<(u64, catalogue::State)> {
+    let db_path = config::state_db_path();
+    let open = || {
+        let state = catalogue::State::open(&db_path, catalogue::NAME_NAMESPACE)?;
+        if read_all || !watch::run_is_recorded(&state)? {
+            state.check()?;
         }
+        Ok((state.count()? as u64, state))
+    };
+    open().or_else(|error| {
+        if !catalogue::is_damage(&error) {
+            return Err(error);
+        }
+        let aside = catalogue::set_aside(&db_path)?;
+        // The content documents have no rows left to find them by.
+        index::clear_unreferenced_pruned(&config::content_index_dir());
+        log::warn!(
+            "the state database was damaged ({error:#}); it is now {}, and every source is read again",
+            aside.display()
+        );
+        open()
     })
 }
 
@@ -819,52 +758,6 @@ fn prune_content_at_start(content_index: &tantivy::Index) {
             log::info!("content prune: dropped {removed} unreferenced document(s)")
         }
         Err(e) => log::warn!("unreferenced content prune failed: {e:#}"),
-    }
-}
-
-/// Extract the first content batch of this start, publishing progress for
-/// `status`.
-fn backfill_first_batch(
-    content_index: &tantivy::Index,
-    pending_content: &std::sync::atomic::AtomicU64,
-    activity: &std::sync::atomic::AtomicU8,
-) {
-    let content_limit = content::daemon_batch_limit();
-    match content::pending_catalog_batch(content_limit, settings::content_cooldown()) {
-        Ok(pending_batch) => {
-            if let Err(e) = content::record_skipped_candidates(&pending_batch.non_candidates) {
-                log::warn!("record policy-skipped entries: {e:#}");
-            }
-            log::debug!(
-                "content backfill: {} files this start, {} deferred by cooldown (limit {content_limit} files / {} MiB)",
-                pending_batch.files.len(),
-                pending_batch.deferred.len(),
-                content::daemon_batch_byte_limit() / (1 << 20),
-            );
-            pending_content.store(
-                pending_batch.deferred.len() as u64,
-                std::sync::atomic::Ordering::Relaxed,
-            );
-            activity.store(
-                watch::ACTIVITY_BACKFILLING,
-                std::sync::atomic::Ordering::Relaxed,
-            );
-            if let Err(e) = content::index_content_limited(
-                content_index,
-                pending_batch.files,
-                Some(content_limit),
-            ) {
-                log::error!("content pass failed: {e:#}");
-            }
-            activity.store(watch::ACTIVITY_IDLE, std::sync::atomic::Ordering::Relaxed);
-            if !pending_batch.has_more
-                && pending_batch.deferred.is_empty()
-                && let Err(e) = index::mark_content_state_synced(&config::content_index_dir())
-            {
-                log::warn!("mark content index synced: {e:#}");
-            }
-        }
-        Err(e) => log::error!("content backfill selection failed: {e:#}"),
     }
 }
 
@@ -896,9 +789,10 @@ impl Drop for WatcherExitGuard {
             .store(watch::ACTIVITY_FAILED, std::sync::atomic::Ordering::Relaxed);
         // The batch it failed on may be lost: the next start walks.
         let forget_run = || {
-            let watch_list =
-                catalogue::State::load(&config::state_db_path(), catalogue::WATCH_NAMESPACE);
-            if let Err(e) = watch::forget_saved_run(&watch_list) {
+            let forgotten =
+                catalogue::State::open(&config::state_db_path(), catalogue::WATCH_NAMESPACE)
+                    .and_then(|watch_list| watch::forget_saved_run(&watch_list));
+            if let Err(e) = forgotten {
                 log::error!("forget the saved folders: {e:#}");
             }
         };
@@ -924,6 +818,8 @@ fn sync_with_retry(
         match index::bulk_writer(index).and_then(|mut writer| scan::sync(&mut writer, roots, state))
         {
             Ok(count) => return Ok(count),
+            // The next start replaces the database; trying again would not.
+            Err(e) if catalogue::is_damage(&e) => return Err(e),
             Err(e) => {
                 log::warn!("sync attempt {attempt}/{ATTEMPTS} failed: {e:#}");
                 last_error = Some(e);
@@ -936,15 +832,11 @@ fn sync_with_retry(
     Err(last_error.expect("at least one sync attempt ran"))
 }
 
-fn recover_inflated_index(index: &mut tantivy::Index) -> Result<()> {
-    let opened = open_name_state().and_then(|state| Ok((state.len()?, state)));
-    let (cached_paths, mut cached_state) = match opened {
-        Ok((paths, state)) => (paths as u64, state),
-        Err(error) => {
-            log::warn!("name index left as it is, its catalogue cannot be read: {error:#}");
-            return Ok(());
-        }
-    };
+fn recover_inflated_index(
+    index: &mut tantivy::Index,
+    cached_paths: u64,
+    cached_state: &mut catalogue::State,
+) -> Result<()> {
     let indexed_documents = index::document_count(&index.reader()?);
     if !index::is_divergent_document_count(indexed_documents, cached_paths) {
         return Ok(());
@@ -956,7 +848,7 @@ fn recover_inflated_index(index: &mut tantivy::Index) -> Result<()> {
             log::warn!(
                 "index/cache deficit detected: {deficit} missing name docs; repairing index"
             );
-            index::repair_deflated_against_state(index, &mut cached_state)?;
+            index::repair_deflated_against_state(index, cached_state)?;
             return Ok(());
         }
     }

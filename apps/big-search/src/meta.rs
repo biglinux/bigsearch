@@ -279,7 +279,7 @@ pub fn metadata_text(path: &Path, with_text: bool) -> Option<String> {
     let mut text = parts.join(" ");
     let cap = crate::extract::max_extract_bytes();
     if text.len() > cap {
-        crate::extract::truncate_to_char_boundary(&mut text, cap);
+        text.truncate(text.floor_char_boundary(cap));
     }
     Some(text)
 }

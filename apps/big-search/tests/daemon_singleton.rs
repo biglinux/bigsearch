@@ -15,38 +15,17 @@
 mod daemon;
 mod scratch;
 
-use std::io::{BufRead, BufReader, Write};
+use daemon::{KillOnDrop, send_daemon_request, wait_socket};
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Child, ExitStatus};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-/// Kills the child when dropped so a failed assert never leaks the daemon.
-struct KillOnDrop(Child);
-impl Drop for KillOnDrop {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 fn daemon(home: &Path, xdg_storage_home: &Path, run: &Path) -> Child {
     daemon::env_cmd(&["daemon"], home, xdg_storage_home, run)
         .spawn()
         .expect("spawn daemon")
-}
-
-fn wait_socket(sock: &Path, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if sock.exists() {
-            return true;
-        }
-        sleep(Duration::from_millis(50));
-    }
-    false
 }
 
 fn seed_index(home: &Path, xdg_storage_home: &Path, run: &Path) {
@@ -74,13 +53,10 @@ fn wait_for_refusal(child: &mut Child) -> ExitStatus {
 
 /// The raw reply line to a name query for "conf".
 fn query_conf(sock: &Path) -> String {
-    let mut stream = UnixStream::connect(sock).expect("connect d1");
-    stream
-        .write_all(b"{\"v\":2,\"cmd\":\"query\",\"q\":\"conf\",\"mode\":\"name\",\"page\":{\"limit\":5}}\n")
-        .unwrap();
-    let mut line = String::new();
-    BufReader::new(&stream).read_line(&mut line).unwrap();
-    line
+    send_daemon_request(
+        sock,
+        r#"{"v":2,"cmd":"query","q":"conf","mode":"name","page":{"limit":5}}"#,
+    )
 }
 
 #[test]
@@ -98,10 +74,7 @@ fn second_daemon_leaves_first_intact() {
 
     let sock = run.join("biglinux/indexd.sock");
     let d1 = KillOnDrop(daemon(&home, &xdg_storage_home, &run));
-    assert!(
-        wait_socket(&sock, Duration::from_secs(10)),
-        "d1 never bound socket"
-    );
+    assert!(wait_socket(&sock), "d1 never bound socket");
     let inode_before = std::fs::metadata(&sock).unwrap().ino();
 
     // Second daemon must exit on its own (refused) within a few seconds.

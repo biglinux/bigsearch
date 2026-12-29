@@ -32,6 +32,7 @@
 //! the service is capped at 512 MB of memory.
 
 use std::collections::HashSet;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -178,12 +179,26 @@ fn still_on_disk(rows: Vec<(String, Option<String>, i64, i64)>) -> Vec<(PathBuf,
 /// The caller drops the batch when the file's size or mtime moved during the
 /// read; a write the browser started before the read began goes unnoticed.
 fn open_readonly(path: &Path) -> Result<Connection> {
-    let uri = format!("file:{}?immutable=1", path.display());
     Connection::open_with_flags(
-        uri,
+        immutable_uri(path),
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
     )
     .map_err(Into::into)
+}
+
+/// The SQLite URI of `path`, whose bytes are escaped: a `?` or `#` in a folder's
+/// name would end the path there.
+fn immutable_uri(path: &Path) -> String {
+    let mut uri = String::from("file://");
+    for &byte in path.as_os_str().as_bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
+            uri.push(char::from(byte));
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    uri.push_str("?immutable=1");
+    uri
 }
 
 /// Chromium counts microseconds since 1601; the rest of the world counts
@@ -208,6 +223,26 @@ mod tests {
         assert_eq!(webkit_epoch_to_unix(13_432_880_999_211_718), 1_788_407_399);
         assert_eq!(webkit_epoch_to_unix(0), 0);
         assert_eq!(webkit_epoch_to_unix(-5), 0);
+    }
+
+    /// SQLite opens the profile a browser keeps under any name.
+    #[test]
+    fn history_opens_under_any_name() {
+        let dir = crate::test_env::scratch_dir("bs-browser-uri");
+        for name in [&b"a?b#c%20 d"[..], b"caf\xe9"] {
+            let history = dir.join(std::ffi::OsStr::from_bytes(name));
+            // Written through another name: this checks the reading side alone.
+            let plain = dir.join("plain");
+            Connection::open(&plain)
+                .and_then(|db| db.execute_batch("CREATE TABLE downloads (id)"))
+                .unwrap();
+            std::fs::rename(&plain, &history).unwrap();
+            let tables: i64 = open_readonly(&history)
+                .unwrap()
+                .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(tables, 1, "{}", history.display());
+        }
     }
 
     /// A file that took a deleted download's name keeps no origin from it,

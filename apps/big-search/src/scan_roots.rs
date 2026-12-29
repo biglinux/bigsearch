@@ -1,15 +1,8 @@
 //! Resolve the configured scan roots: expand top-level symlinks under a root
 //! into real, disjoint local directories according to the symlink policy,
 //! rejecting network/virtual mounts and operating-system trees.
+use big_search_config::SymlinkPolicy;
 use std::path::{Component, Path, PathBuf};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SymlinkPolicy {
-    /// Follow only local symlink targets that look like user-owned data.
-    PersonalLocal,
-    /// Follow the exact local target. Network and virtual filesystems are still skipped.
-    LocalExact,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MountKind {

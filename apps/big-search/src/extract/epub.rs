@@ -2,7 +2,7 @@
 //! each spine chapter in reading order, read as HTML by [`super::html_text`].
 use super::{
     decode_entities, html_text, max_extract_bytes, open_archive, push_xml_text, read_part,
-    truncate_to_char_boundary, zip_entry,
+    zip_entry,
 };
 use std::path::Path;
 
@@ -45,7 +45,7 @@ pub(super) fn read_epub(path: &Path) -> Option<(String, Option<String>)> {
             text.push('\n');
         }
         if text.len() >= cap {
-            truncate_to_char_boundary(&mut text, cap);
+            text.truncate(text.floor_char_boundary(cap));
             break;
         }
     }

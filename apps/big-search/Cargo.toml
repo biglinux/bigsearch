@@ -1,10 +1,11 @@
 [package]
 name = "big-search"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 description = "Lean unprivileged filename + content search for the Linux desktop"
 license.workspace = true
+publish.workspace = true
 repository.workspace = true
 workspace = "../.."
 
@@ -14,8 +15,8 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = { version = "1.0.103" }
-big-indexd-client = { path = "../../crates/foundation/big-indexd-client", version = "0.1.0" }
-big-search-config = { path = "../../crates/foundation/big-search-config", version = "0.1.0" }
+big-indexd-client = { path = "../../crates/foundation/big-indexd-client" }
+big-search-config = { path = "../../crates/foundation/big-search-config" }
 env_logger = { version = "0.11.13" }
 file-format = { version = "0.29" }
 ignore = { version = "0.4.27" }

@@ -1,61 +1,71 @@
 //! The `config` subcommand: inspect and edit config.toml from the CLI.
-//! A child module of `main.rs`; `use super::*` supplies its imports and helpers.
 
-use super::*;
+use crate::arguments::{operands, usage_error};
+use crate::color::{bold, dim, green, yellow};
+use anyhow::{Context, Result};
+use big_search::{config, index, settings, terminal_text};
 
 /// Printed after a change to the file the service reads only when it starts.
 const APPLY_HINT: &str = "The service applies it when it restarts, which big-search-config.path does on its own; otherwise run `systemctl --user restart big-search`, or `big-search reindex` while it is stopped. Files already indexed are read again under the new setting only after `big-search rebuild`.";
 
-/// `config`: inspect and modify the documented config.toml without requiring a text editor.
-pub(super) fn cmd_config(tokens: &[String]) -> Result<()> {
-    // Only commands that write seed the template: a new file restarts the
-    // service through big-search-config.path.
-    match tokens.first().map(String::as_str) {
-        None | Some("-h") | Some("--help") => {
-            print_config_help();
-            Ok(())
-        }
-        Some("path") => {
-            // Asked before an edit: the documented template is what opens.
+pub(crate) const USAGE: &str = "\
+big-search config
+
+Usage:
+  config show
+  config path
+  config set names-only|content|metadata|follow-symlinks true|false
+  config set content-index-mode auto|basic|freqs   (also content-mode)
+  config set extract-max-mb N   (0 = automatic)
+  config set text-max-mb|pdf-max-mb N   (0 = no limit)
+  config set office-max-mb N   (0 = automatic; also content-max-mb)
+  config set pdf-timeout-secs N
+  config set content-cooldown-secs N   (also cooldown-secs)
+  config set symlink-policy personal-local|local-exact
+  config set history|origin|origin-browser-history true|false   (earlier versions, where files came from, the browsers' download lists)
+  config preset names-only|low-memory|balanced|complete
+
+Profiles:
+  names-only     smallest index: names and paths only
+  low-memory     content on, Basic postings, conservative caps
+  balanced       automatic: Basic when the service may use below 6 GiB, Freqs above
+  complete       Freqs and a larger extraction cap";
+
+/// `config`: inspect and change config.toml without a text editor. Only what
+/// writes a setting or names the file seeds the template: a new file restarts
+/// the service through big-search-config.path.
+pub(crate) fn cmd_config(tokens: &[String]) -> Result<()> {
+    match operands(tokens)?.as_slice() {
+        [] => crate::color::print_help(USAGE),
+        ["path"] => {
             settings::seed_config_template();
             println!("{}", config::config_file().display());
-            Ok(())
         }
-        Some("show") => cmd_config_show(),
-        Some("set") => {
-            if tokens.len() != 3 {
-                print_config_help();
-                anyhow::bail!("usage: config set KEY VALUE");
-            }
-            set_config_key(&tokens[1], &tokens[2])?;
-            println!("{} {} = {}", green("set"), tokens[1], tokens[2]);
+        ["show"] => cmd_config_show(),
+        ["set", key, value] => {
+            set_config_key(key, value)?;
+            println!("{} {key} = {value}", green("set"));
             println!("{}", dim(APPLY_HINT));
-            Ok(())
         }
-        Some("preset") => {
-            if tokens.len() != 2 {
-                print_config_help();
-                anyhow::bail!("usage: config preset names-only|low-memory|balanced|complete");
-            }
-            apply_config_preset(&tokens[1])?;
-            println!("{} preset {}", green("applied"), tokens[1]);
+        ["preset", name] => {
+            apply_config_preset(name)?;
+            println!("{} preset {name}", green("applied"));
             println!("{}", dim(APPLY_HINT));
-            Ok(())
         }
-        Some(other) => {
-            print_config_help();
-            anyhow::bail!("unknown config command: {other}")
+        ["set", ..] => return Err(usage_error("usage: big-search config set KEY VALUE")),
+        ["preset", ..] => {
+            return Err(usage_error(
+                "usage: big-search config preset names-only|low-memory|balanced|complete",
+            ));
         }
+        ["path" | "show", ..] => {
+            return Err(usage_error(
+                "`config path` and `config show` take no argument",
+            ));
+        }
+        [other, ..] => return Err(usage_error(format!("unknown config command: {other}"))),
     }
-}
-
-pub(super) fn print_config_help() {
-    let title = bold("big-search config");
-    println!(
-        "{title}\n\n{}\n  config show\n  config path\n  config set names-only|content|metadata|follow-symlinks true|false\n  config set content-index-mode auto|basic|freqs   (also content-mode)\n  config set extract-max-mb N   (0 = automatic)\n  config set text-max-mb|pdf-max-mb N   (0 = no limit)\n  config set office-max-mb N   (0 = automatic; also content-max-mb)\n  config set pdf-timeout-secs N\n  config set content-cooldown-secs N   (also cooldown-secs)\n  config set symlink-policy personal-local|local-exact\n  config set history|origin|origin-browser-history true|false   (earlier versions, where files came from, the browsers' download lists)\n  config preset names-only|low-memory|balanced|complete\n\n{}\n  names-only     smallest index: names and paths only\n  low-memory     content on, Basic postings, conservative caps\n  balanced       automatic: Basic when the service may use below 6 GiB, Freqs above\n  complete       Freqs and a larger extraction cap\n",
-        cyan("Usage:"),
-        cyan("Profiles:"),
-    );
+    Ok(())
 }
 
 /// The choices in the file this build does not know, which read as defaults.
@@ -76,7 +86,7 @@ fn print_unknown_choices() {
 }
 
 // shape: declares a view: one line per effective setting.
-pub(super) fn cmd_config_show() -> Result<()> {
+fn cmd_config_show() {
     let requested = settings::content_index_mode().as_str();
     let effective = content_index_detail();
     let ram = settings::total_memory_bytes()
@@ -131,7 +141,6 @@ pub(super) fn cmd_config_show() -> Result<()> {
         bold("Environment:"),
     );
     print_unknown_choices();
-    Ok(())
 }
 
 /// The posting detail the content index on disk holds, which `auto` keeps
@@ -158,7 +167,7 @@ fn new_content_index_detail() -> String {
     )
 }
 
-pub(super) fn format_bytes(bytes: u64) -> String {
+pub(crate) fn format_bytes(bytes: u64) -> String {
     if bytes >= (1 << 30) {
         format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
     } else if bytes >= (1 << 20) {
@@ -168,7 +177,7 @@ pub(super) fn format_bytes(bytes: u64) -> String {
     }
 }
 
-pub(super) fn input_cap_label(bytes: u64) -> String {
+fn input_cap_label(bytes: u64) -> String {
     if bytes == 0 {
         "no input limit".to_string()
     } else {
@@ -176,7 +185,7 @@ pub(super) fn input_cap_label(bytes: u64) -> String {
     }
 }
 
-pub(super) fn set_config_key(key: &str, value: &str) -> Result<()> {
+fn set_config_key(key: &str, value: &str) -> Result<()> {
     let normalized = key.replace('_', "-").to_ascii_lowercase();
     match normalized.as_str() {
         "names-only" => set_default_config_value("names_only", parse_bool_value(value)?),
@@ -185,7 +194,9 @@ pub(super) fn set_config_key(key: &str, value: &str) -> Result<()> {
         "follow-symlinks" => set_default_config_value("follow_symlinks", parse_bool_value(value)?),
         "content-index-mode" | "content-mode" => {
             let Some(mode) = settings::ContentIndexMode::parse(value) else {
-                anyhow::bail!("content-index-mode must be auto, basic, or freqs");
+                return Err(usage_error(
+                    "content-index-mode must be auto, basic, or freqs",
+                ));
             };
             set_default_config_value(
                 "content_index_mode",
@@ -213,29 +224,28 @@ pub(super) fn set_config_key(key: &str, value: &str) -> Result<()> {
             "personal-local" | "local-exact" => {
                 set_default_config_value("symlink_policy", big_search_config::string_literal(value))
             }
-            _ => anyhow::bail!("symlink-policy must be personal-local or local-exact"),
+            _ => Err(usage_error(
+                "symlink-policy must be personal-local or local-exact",
+            )),
         },
-        _ => anyhow::bail!("unknown config key: {key}"),
+        _ => Err(usage_error(format!("unknown config key: {key}"))),
     }
 }
 
-/// The literal to write for a yes/no setting.
-///
-/// A literal, not a parsed value: what goes into the file is text, and building
-/// a `toml::Value` only to print it again would need a TOML parser here.
-pub(super) fn parse_bool_value(value: &str) -> Result<String> {
-    match settings::parse_bool(value) {
-        Some(value) => Ok(value.to_string()),
-        None => anyhow::bail!("expected boolean: true|false"),
-    }
+fn parse_bool_value(value: &str) -> Result<String> {
+    settings::parse_bool(value)
+        .map(|value| value.to_string())
+        .ok_or_else(|| usage_error(format!("{value} is neither true nor false")))
 }
 
-pub(super) fn parse_integer_value(value: &str) -> Result<String> {
-    let parsed = value.parse::<i64>().context("integer config value")?;
-    if parsed < 0 {
-        anyhow::bail!("value must be >= 0");
-    }
-    Ok(parsed.to_string())
+fn parse_integer_value(value: &str) -> Result<String> {
+    // The file keeps integers as TOML does, in 64 bits with a sign.
+    value
+        .parse::<i64>()
+        .ok()
+        .filter(|parsed| *parsed >= 0)
+        .map(|parsed| parsed.to_string())
+        .ok_or_else(|| usage_error(format!("{value} is not a whole number from 0 up")))
 }
 
 /// Write a yes/no key into the `[history]` or `[origin]` table of the file.
@@ -250,16 +260,15 @@ fn set_table_flag(
         .with_context(|| format!("write {}", config::config_file().display()))
 }
 
-pub(super) fn set_default_config_value(key: &str, literal: String) -> Result<()> {
+fn set_default_config_value(key: &str, literal: String) -> Result<()> {
     set_default_config_literals(&[(key, literal)])
 }
 
 /// Apply one of the named profiles, defined in `big-search-config` and shared
 /// with the settings window.
-pub(super) fn apply_config_preset(name: &str) -> Result<()> {
-    let Some(preset) = big_search_config::Preset::parse(name) else {
-        anyhow::bail!("unknown preset: {name}");
-    };
+fn apply_config_preset(name: &str) -> Result<()> {
+    let preset = big_search_config::Preset::parse(name)
+        .ok_or_else(|| usage_error(format!("unknown preset: {name}")))?;
     settings::seed_config_template();
     big_search_config::apply_preset(preset)
         .with_context(|| format!("write {}", config::config_file().display()))
@@ -271,7 +280,7 @@ pub(super) fn apply_config_preset(name: &str) -> Result<()> {
 /// settings window uses too: one description of the file, so the two ways of
 /// changing it cannot disagree about what a line means. That crate replaces
 /// the file through a rename.
-pub(super) fn set_default_config_literals(values: &[(&str, String)]) -> Result<()> {
+fn set_default_config_literals(values: &[(&str, String)]) -> Result<()> {
     settings::seed_config_template();
     let pairs: Vec<(&str, &str)> = values
         .iter()

@@ -63,8 +63,8 @@ const USER_IGNORE_TEMPLATE: &str = "\
 # These patterns are added on top of the built-in ignores (build artifacts like
 # target/, node_modules/, *.lock, the src/ and pkg/ folders of a makepkg build
 # and all hidden dot-files are already skipped; !src/ keeps such a src/).
-# Re-read on the next reindex or service start. Edit freely: big-search never
-# overwrites this file.
+# Edit freely: big-search never overwrites this file, and the service applies a
+# change within seconds.
 #
 # Syntax (same as .gitignore):
 #   foo/         skip every directory named foo, anywhere
@@ -77,10 +77,12 @@ const USER_IGNORE_TEMPLATE: &str = "\
 # extracted container images, old build or working folders), not folders whose
 # files you still want to find (your VMs, ROMs, ISOs and documents stay findable).
 #
-# Examples to uncomment or adapt:
-# *.iso              # don't index ISO images
-# github/            # skip cloned source repos
-# Caches/
+# Examples to uncomment or adapt. A rule takes its whole line, so a comment goes
+# above it.
+#
+# Leave out disk images and cloned source repositories:
+# *.iso
+# github/
 #
 # Related settings live in config.toml, not here:
 #   big-search config set metadata true        # extract media/image metadata

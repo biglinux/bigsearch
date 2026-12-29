@@ -58,10 +58,10 @@ pub fn record_skipped_candidates(entries: &[(PathBuf, i64, u64)]) -> Result<()> 
     if entries.is_empty() {
         return Ok(());
     }
-    let mut content_state = catalogue::State::load(
+    let mut content_state = catalogue::State::open(
         &crate::config::state_db_path(),
         crate::catalogue::CONTENT_NAMESPACE,
-    );
+    )?;
     for (path, mtime, size) in entries {
         content_state.set(path, *mtime, *size);
     }
@@ -93,22 +93,13 @@ pub fn prune_unreferenced_content_docs(index: &Index) -> Result<usize> {
     if crate::index::is_unreferenced_pruned(&index_dir) {
         return Ok(0); // swept, and nothing has cleared content state since
     }
-    let catalog = catalogue::State::load(
+    let catalog = catalogue::State::open(
         &crate::config::state_db_path(),
         crate::catalogue::NAME_NAMESPACE,
-    );
-    // Fail safe, not deadly. `State::load` degrades to an empty in-memory state
-    // when the database will not open (disk full, permissions), and an empty
-    // catalogue references nothing, which would make this delete every content
-    // document there is. Refusing costs a stale document; the alternative costs a
-    // full re-extraction of the corpus for a transient error.
-    if catalog.is_empty() {
-        log::warn!("skipping unreferenced-content prune: the catalogue reads as empty");
-        return Ok(0);
-    }
+    )?;
     let mut doomed: Vec<PathBuf> = Vec::new();
     crate::index::for_each_indexed_path(index, |path| {
-        if !catalog.contains(path) {
+        if !catalog.contains(path)? {
             doomed.push(path.to_path_buf());
         }
         Ok(())
@@ -162,10 +153,10 @@ pub const ORPHAN_PRUNE_STEADY_LIMIT: usize = 8192;
 pub fn prune_orphaned_content(index: &Index, limit: usize) -> Result<(usize, bool)> {
     const FLUSH_EVERY: usize = 16 * ORPHAN_PRUNE_BATCH;
 
-    let mut content_state = catalogue::State::load(
+    let mut content_state = catalogue::State::open(
         &crate::config::state_db_path(),
         crate::catalogue::CONTENT_NAMESPACE,
-    );
+    )?;
     let f = content_fields(index)?;
     let mut writer: Option<IndexWriter> = None;
     let mut cursor: Option<String> = None;
@@ -287,41 +278,13 @@ fn index_catalog_batches(writer: &mut IndexWriter, f: &ContentFields) -> Result<
             }
             break;
         }
-        let read = index_content_limited_with_writer(
-            writer,
-            f,
-            batch.files,
-            Some(catalog_content_batch_limit()),
-        )?;
+        let read = index_content(writer, f, batch.files)?;
         indexed_total = indexed_total.saturating_add(read.indexed);
         if !batch.has_more {
             break;
         }
     }
     Ok(indexed_total)
-}
-
-/// Extracts and indexes the content of `files`, at most `limit` of them when
-/// given, and returns how many were indexed.
-///
-/// # Errors
-///
-/// Returns an error when the content index or its state cannot be written.
-pub fn index_content_limited(
-    index: &Index,
-    files: Vec<PathBuf>,
-    limit: Option<usize>,
-) -> Result<u64> {
-    if !crate::settings::content_index_enabled() {
-        return Ok(0);
-    }
-    let f = content_fields(index)?;
-    let mut writer = crate::index::content_writer(index).context("content writer")?;
-    let read = index_content_limited_with_writer(&mut writer, &f, files, limit)?;
-    writer
-        .wait_merging_threads()
-        .context("wait content merges")?;
-    Ok(read.indexed)
 }
 
 /// What one extraction batch did.
@@ -332,30 +295,16 @@ pub(crate) struct BatchRead {
     pub(crate) busy: Vec<PathBuf>,
 }
 
-pub(crate) fn index_content_limited_with_writer(
+/// Extract and index `files`, which the selection found worth reading.
+pub(crate) fn index_content(
     writer: &mut IndexWriter,
     f: &ContentFields,
     files: Vec<PathBuf>,
-    limit: Option<usize>,
 ) -> Result<BatchRead> {
-    let nothing_read = BatchRead {
-        indexed: 0,
-        busy: Vec::new(),
-    };
-    if !crate::settings::content_index_enabled() {
-        return Ok(nothing_read);
-    }
-    let mut content_state = catalogue::State::load(
+    let mut content_state = catalogue::State::open(
         &crate::config::state_db_path(),
         crate::catalogue::CONTENT_NAMESPACE,
-    );
-    let files =
-        pending_batch_with_byte_limit(files, &content_state, limit.unwrap_or(usize::MAX), u64::MAX)
-            .files;
-    if files.is_empty() {
-        return Ok(nothing_read);
-    }
-
+    )?;
     let queue = Arc::new(Mutex::new(files.into_iter()));
     // Bounded channel: workers block when the writer falls behind, so extracted
     // bodies never pile up unboundedly in memory (backpressure).
@@ -419,13 +368,16 @@ fn run_extraction_worker(
                 None
             }
         };
-        let _ = tx.send(ContentResult {
+        let sent = tx.send(ContentResult {
             path,
             mtime,
             size,
             body,
             unreadable,
         });
+        if sent.is_err() {
+            break; // the writer failed and takes no more
+        }
     }
     busy
 }
@@ -481,7 +433,7 @@ fn write_content_results(
             // What it held before must not answer for it. Without a row there
             // was most likely no document, and the delete waits for a commit.
             writer.delete_term(crate::scan::path_term(f.path, &result.path));
-            uncommitted |= content_state.contains(&result.path);
+            uncommitted |= content_state.contains(&result.path)?;
         }
         content_state.set(&result.path, result.mtime, result.size);
         since_checkpoint += 1;
@@ -500,20 +452,6 @@ fn write_content_results(
     Ok(indexed)
 }
 
-/// One pending backfill batch selected from the complete name catalogue without
-/// loading the catalogue into RAM (a fresh pass; see `pending_catalog_batch_after`).
-/// `min_change_age` defers files changed more recently than that (cooldown).
-///
-/// # Errors
-///
-/// Returns an error when the catalogue or the content state cannot be read.
-pub fn pending_catalog_batch(
-    limit: usize,
-    min_change_age: Duration,
-) -> Result<PendingContentBatch> {
-    Ok(pending_catalog_batch_after(None, limit, min_change_age)?.0)
-}
-
 /// One pending backfill batch, resuming a pass at `cursor`. Pending work is
 /// selected with a single indexed SQL join between the name and content state
 /// namespaces (no `stat` and no per-file query), so a full pass over the
@@ -529,10 +467,10 @@ pub(crate) fn pending_catalog_batch_after(
     if !crate::settings::content_index_enabled() {
         return Ok((PendingContentBatch::empty(), None));
     }
-    let catalog_state = catalogue::State::load(
+    let catalog_state = catalogue::State::open(
         &crate::config::state_db_path(),
         crate::catalogue::NAME_NAMESPACE,
-    );
+    )?;
     pending_catalog_batch_with_byte_limit(
         &catalog_state,
         cursor,
@@ -555,8 +493,6 @@ pub(crate) fn pending_listed_batch(
         return Ok((PendingContentBatch::empty(), None));
     }
     let db_path = crate::config::state_db_path();
-    // Opened, not loaded: an empty stand-in for a database that will not open
-    // would skip every listed file and end the pass as complete.
     let catalog_state = catalogue::State::open(&db_path, crate::catalogue::NAME_NAMESPACE)?;
     let content_state = catalogue::State::open(&db_path, crate::catalogue::CONTENT_NAMESPACE)?;
     let mut selection =
@@ -567,10 +503,10 @@ pub(crate) fn pending_listed_batch(
         .map_or(Bound::Unbounded, Bound::Excluded);
     for path_key in paths.range::<String, _>((start, Bound::Unbounded)) {
         let path = Path::new(path_key);
-        let Some((mtime, size)) = catalog_state.recorded(path) else {
+        let Some((mtime, size)) = catalog_state.recorded(path)? else {
             continue;
         };
-        if content_state.unchanged(path, mtime, size) {
+        if content_state.unchanged(path, mtime, size)? {
             continue;
         }
         if !selection.take(path.to_path_buf(), mtime, size) {
@@ -593,14 +529,12 @@ pub(crate) fn prune_gone_paths(
     paths: &BTreeSet<String>,
 ) -> Result<usize> {
     let db_path = crate::config::state_db_path();
-    // Opened, not loaded: an empty stand-in would hold none of the paths and
-    // drop the documents of files that are still there.
     let catalog_state = catalogue::State::open(&db_path, crate::catalogue::NAME_NAMESPACE)?;
     let mut content_state = catalogue::State::open(&db_path, crate::catalogue::CONTENT_NAMESPACE)?;
     let mut removed = 0;
     for path_key in paths {
         let path = Path::new(path_key);
-        if catalog_state.contains(path) {
+        if catalog_state.contains(path)? {
             continue;
         }
         writer.delete_term(crate::scan::path_term(fields.path, path));
@@ -632,7 +566,7 @@ const STALE_CONTENT: (i64, u64) = (i64::MIN, 0);
 ///
 /// This is the whole shape of a tag write. A tag lives in the `user.xdg.tags`
 /// extended attribute, and writing an extended attribute leaves size and
-/// modification time exactly as they were, so `pending_batch_with_byte_limit` calls the file
+/// modification time exactly as they were, so the content pass calls the file
 /// unchanged and skips it. Forgetting the catalogue row alone does not help:
 /// the content index keeps its own record, and the tag token lives there.
 /// Without this, the forced reindex commits a name-index document with nothing
@@ -642,11 +576,11 @@ const STALE_CONTENT: (i64, u64) = (i64::MIN, 0);
 /// finds the document by when the path leaves the catalogue before the pass
 /// reads it again.
 pub(crate) fn mark_content_stale(path: &Path) -> Result<()> {
-    let mut content_state = catalogue::State::load(
+    let mut content_state = catalogue::State::open(
         &crate::config::state_db_path(),
         crate::catalogue::CONTENT_NAMESPACE,
-    );
-    if !content_state.contains(path) {
+    )?;
+    if !content_state.contains(path)? {
         return Ok(());
     }
     let (mtime, size) = STALE_CONTENT;
@@ -709,10 +643,10 @@ pub fn clear_content_state(kept: &[PathBuf]) -> Result<()> {
     // These rows are the only thing referencing the content documents, so
     // dropping them is exactly what strands documents. Re-arm the sweep.
     crate::index::clear_unreferenced_pruned(&crate::config::content_index_dir());
-    let mut content_state = catalogue::State::load(
+    let mut content_state = catalogue::State::open(
         &crate::config::state_db_path(),
         crate::catalogue::CONTENT_NAMESPACE,
-    );
+    )?;
     content_state.clear_except(kept);
     content_state.persist()
 }
@@ -908,59 +842,6 @@ impl CatalogSelection {
             },
             self.after,
         )
-    }
-}
-
-fn pending_batch_with_byte_limit(
-    files: Vec<PathBuf>,
-    content_state: &catalogue::State,
-    limit: usize,
-    byte_limit: u64,
-) -> PendingContentBatch {
-    if limit == 0 {
-        return PendingContentBatch::empty();
-    }
-
-    let mut candidates = Vec::new();
-    for path in files {
-        if !is_extraction_candidate(&path) {
-            continue;
-        }
-        let Some((mtime, size)) = catalogue::meta(&path) else {
-            continue;
-        };
-        if content_state.unchanged(&path, mtime, size) {
-            continue;
-        }
-        candidates.push((estimated_read_bytes(&path, size), path));
-    }
-    candidates.sort_by(|(left_bytes, left_path), (right_bytes, right_path)| {
-        left_bytes
-            .cmp(right_bytes)
-            .then_with(|| left_path.cmp(right_path))
-    });
-
-    let mut pending = Vec::new();
-    let mut has_more = false;
-    let mut estimated_bytes = 0u64;
-    for (estimated, path) in candidates {
-        if pending.len() >= limit {
-            has_more = true;
-            break;
-        }
-        if !pending.is_empty() && estimated_bytes.saturating_add(estimated) > byte_limit {
-            has_more = true;
-            break;
-        }
-        estimated_bytes = estimated_bytes.saturating_add(estimated);
-        pending.push(path);
-    }
-    PendingContentBatch {
-        files: pending,
-        has_more,
-        deferred: Vec::new(),
-        retry_in: None,
-        non_candidates: Vec::new(),
     }
 }
 

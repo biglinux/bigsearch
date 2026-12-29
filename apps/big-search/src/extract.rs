@@ -390,7 +390,7 @@ pub fn content_for_mime(path: &Path, mime: &str) -> Option<String> {
 /// Read a text file up to the adaptive extraction cap; reject binary NULs.
 fn read_text(path: &Path) -> Option<String> {
     text_from_bytes(read_capped_bytes(path)?).map(|mut text| {
-        truncate_to_char_boundary(&mut text, max_extract_bytes());
+        text.truncate(text.floor_char_boundary(max_extract_bytes()));
         text
     })
 }
@@ -427,17 +427,6 @@ pub fn text_from_bytes(buf: Vec<u8>) -> Option<String> {
         return None;
     }
     Some(lossy_utf8(buf))
-}
-
-pub(crate) fn truncate_to_char_boundary(text: &mut String, max_bytes: usize) {
-    if text.len() <= max_bytes {
-        return;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text.truncate(end);
 }
 
 /// Extract text from an OOXML/ODF zip by reading its body XML part(s) as
@@ -592,7 +581,7 @@ pub fn office_text_from_reader<R: std::io::Read + std::io::Seek>(
             xml_text_lines(&xml, &mut out);
         }
         if out.len() >= cap {
-            truncate_to_char_boundary(&mut out, cap);
+            out.truncate(out.floor_char_boundary(cap));
             break;
         }
     }

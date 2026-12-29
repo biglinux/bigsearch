@@ -197,12 +197,13 @@ fn deflated_index_repair_adds_missing_paths() {
     drop(writer);
 
     let mut state =
-        State::empty(&dir.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
+        State::open(&dir.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
     state.set(Path::new("/catalog/keep-alpha.txt"), 10, 1);
     state.set(Path::new("/catalog/missing-beta.txt"), 20, 2);
     state.set(Path::new("/catalog/missing-gamma.txt"), 30, 3);
     state.persist().unwrap();
-    let mut state = State::load(&dir.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE);
+    let mut state =
+        State::open(&dir.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
 
     assert_eq!(
         repair_deflated_against_state(&index, &mut state).unwrap(),
@@ -210,7 +211,7 @@ fn deflated_index_repair_adds_missing_paths() {
     );
     assert_eq!(
         document_count(&index.reader().unwrap()),
-        state.len().unwrap() as u64
+        state.count().unwrap() as u64
     );
     assert_eq!(
         crate::query::search(

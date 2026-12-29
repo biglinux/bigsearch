@@ -8,7 +8,7 @@
 )]
 
 use std::io::Read;
-#[cfg(unix)]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -100,7 +100,7 @@ fn unescape_html(s: &str) -> String {
 
 /// The text of a PDF, cut to the cap, or `None` when it has none (a scanned page).
 fn text_layer(mut text: String, cap: usize) -> Option<String> {
-    crate::extract::truncate_to_char_boundary(&mut text, cap);
+    text.truncate(text.floor_char_boundary(cap));
     if text.trim().is_empty() {
         None // scanned / image-only PDF (no text layer) → name-only, opt-in OCR later
     } else {
@@ -131,103 +131,44 @@ fn run_capped(
     max_bytes: usize,
     options: &[&str],
 ) -> Option<Vec<u8>> {
-    let (mut child, watchdog) = spawn_with_deadline(program, path, options)?;
-
-    // Returning early here must still reap: `Child`'s drop does not wait, so a
-    // bare `?` would leave a zombie (and the watchdog thread alive) until the
-    // daemon exits, one per unreadable file.
-    let Some(mut stdout) = child.stdout.take() else {
-        kill_child_tree(&mut child);
-        let _ = child.wait();
-        if let Some(watchdog) = watchdog {
-            watchdog.reap();
-        }
-        return None;
-    };
-    let mut bytes = Vec::with_capacity(max_bytes.min(64 * 1024));
-    if stdout
-        .by_ref()
-        .take(max_bytes as u64 + 1)
-        .read_to_end(&mut bytes)
-        .is_err()
-    {
-        kill_child_tree(&mut child);
-        let _ = child.wait();
-        if let Some(watchdog) = watchdog {
-            watchdog.reap();
-        }
-        return None;
-    }
-
-    let was_truncated = bytes.len() > max_bytes;
-    if was_truncated {
-        bytes.truncate(max_bytes);
-        kill_child_tree(&mut child);
-    }
-    drop(stdout);
-
-    let status = match child.wait() {
-        Ok(status) => status,
-        Err(_) => {
-            if let Some(watchdog) = watchdog {
-                watchdog.reap();
-            }
+    let mut child = spawn_capped(program, path, options)?;
+    let deadline = match Deadline::arm(&child, wall_deadline()) {
+        Ok(deadline) => deadline,
+        Err(error) => {
+            log::warn!("{program} stopped, no deadline can be set for it: {error}");
+            kill_group(&child);
+            let _ = child.wait();
             return None;
         }
     };
-    if let Some(watchdog) = watchdog {
-        watchdog.reap();
+    let read = read_capped(&mut child, max_bytes);
+    if !matches!(read, Ok((_, false))) {
+        kill_group(&child);
     }
-    if !was_truncated && !status.success() && bytes.is_empty() {
+    let status = child.wait();
+    deadline.reap();
+    let (bytes, was_cut) = read.ok()?;
+    if bytes.is_empty() && !was_cut && !status.ok()?.success() {
         return None;
     }
     Some(bytes)
 }
 
-/// Spawns `program` with a wall-clock deadline: a pidfd watchdog, or `timeout(1)`.
-fn spawn_with_deadline(
-    program: &'static str,
-    path: &Path,
-    options: &[&str],
-) -> Option<(Child, Option<SubprocessDeadline>)> {
-    // Prefer one direct extractor process guarded by a pidfd. The capability
-    // probe is not sufficient by itself: pidfd_open or watcher-thread creation
-    // can still fail for this specific child under fd/thread pressure. In that
-    // case, kill and reap the unguarded child before respawning through
-    // timeout(1), so every successful spawn has a wall-clock deadline.
-    let use_watchdog = pidfd_supported();
-    let mut child = spawn_capped(program, path, !use_watchdog, options)?;
-    let watchdog = if use_watchdog {
-        match SubprocessDeadline::arm(&child, Duration::from_secs(wall_deadline_secs())) {
-            Some(watchdog) => Some(watchdog),
-            None => {
-                kill_child_tree(&mut child);
-                let _ = child.wait();
-                child = spawn_capped(program, path, true, options)?;
-                None
-            }
-        }
-    } else {
-        None
-    };
-    Some((child, watchdog))
+/// The child's output up to `max_bytes`, and whether it had more.
+fn read_capped(child: &mut Child, max_bytes: usize) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut bytes = Vec::with_capacity(max_bytes.min(64 * 1024));
+    if let Some(stdout) = child.stdout.take() {
+        stdout.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
+    }
+    let was_cut = bytes.len() > max_bytes;
+    bytes.truncate(max_bytes);
+    Ok((bytes, was_cut))
 }
 
 /// `program` and `options` are fixed strings from this file, never caller input;
 /// `path` follows `--`, so a file named "-f" stays a file.
-fn spawn_capped(
-    program: &'static str,
-    path: &Path,
-    use_timeout_wrapper: bool,
-    options: &[&str],
-) -> Option<Child> {
-    let mut command = if use_timeout_wrapper {
-        let mut wrapped = Command::new("timeout");
-        wrapped.arg(wall_deadline_secs().to_string()).arg(program);
-        wrapped
-    } else {
-        Command::new(program)
-    };
+fn spawn_capped(program: &'static str, path: &Path, options: &[&str]) -> Option<Child> {
+    let mut command = Command::new(program);
     let to_stdout = program == "pdftotext";
     if to_stdout {
         command.arg("-q");
@@ -239,78 +180,62 @@ fn spawn_capped(
     command
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .stdin(Stdio::null());
-    #[cfg(unix)]
-    {
-        command.process_group(0);
-        let address_space_cap = crate::settings::pdf_memory_limit_bytes();
-        let cpu_seconds = cpu_limit_secs();
-        // SAFETY: pre_exec runs post-fork/pre-exec in the child. setrlimit is
-        // async-signal-safe, and a failed limit setup is propagated so an
-        // arbitrary file is never parsed without the promised caps.
-        unsafe {
-            command.pre_exec(move || {
-                let memory = libc::rlimit {
-                    rlim_cur: address_space_cap,
-                    rlim_max: address_space_cap,
-                };
-                // SIGXCPU at the limit, SIGKILL a second later if it is caught.
-                let cpu = libc::rlimit {
-                    rlim_cur: cpu_seconds,
-                    rlim_max: cpu_seconds + 1,
-                };
-                if libc::setrlimit(libc::RLIMIT_AS, &memory) != 0
-                    || libc::setrlimit(libc::RLIMIT_CPU, &cpu) != 0
-                {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        .stdin(Stdio::null())
+        .process_group(0);
+    let address_space_cap = crate::settings::pdf_memory_limit_bytes();
+    let cpu_seconds = cpu_limit_secs();
+    // SAFETY: pre_exec runs post-fork/pre-exec in the child. setrlimit is
+    // async-signal-safe, and a failed limit setup is propagated so an
+    // arbitrary file is never parsed without the promised caps.
+    unsafe {
+        command.pre_exec(move || {
+            let memory = libc::rlimit {
+                rlim_cur: address_space_cap,
+                rlim_max: address_space_cap,
+            };
+            // SIGXCPU at the limit, SIGKILL a second later if it is caught.
+            let cpu = libc::rlimit {
+                rlim_cur: cpu_seconds,
+                rlim_max: cpu_seconds + 1,
+            };
+            if libc::setrlimit(libc::RLIMIT_AS, &memory) != 0
+                || libc::setrlimit(libc::RLIMIT_CPU, &cpu) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
     }
     command.spawn().ok()
 }
 
-/// Wall-clock deadline for one extraction subprocess, enforced through a pidfd:
-/// a watcher thread polls the pidfd and SIGKILLs on expiry, unless the child
-/// ran or waited for a CPU meanwhile: one kept waiting on a busy machine is left to
-/// `RLIMIT_CPU`. The pidfd is a stable handle to that exact process: the
-/// liveness wait cannot race a recycled PID, and the poll wakes as soon as the
-/// child exits. On expiry the whole process group is killed, as
-/// `timeout(1)` does: helpers the extractor forked die with it.
-struct SubprocessDeadline {
+/// Stops an extractor that hangs: a thread waits for its end and kills it, with
+/// the processes it started, when a whole wait passes without progress.
+///
+/// One that a busy machine keeps waiting for a CPU, or a slow disk for its
+/// file, is making progress and is left to `RLIMIT_CPU`.
+struct Deadline {
     watcher: std::thread::JoinHandle<()>,
 }
 
-impl SubprocessDeadline {
-    fn arm(child: &Child, timeout: Duration) -> Option<Self> {
-        let child_pid = child.id() as libc::pid_t;
-        // SAFETY: pidfd_open on the live child PID we just spawned and still own.
-        let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, child_pid, 0u32) };
-        if pidfd < 0 {
-            return None;
+impl Deadline {
+    fn arm(child: &Child, wait: Duration) -> std::io::Result<Self> {
+        let pid = child.id().cast_signed();
+        // SAFETY: plain integers; the child is not waited for yet, so `pid` is
+        // still its own.
+        let opened = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+        if opened < 0 {
+            return Err(std::io::Error::last_os_error());
         }
-        let pidfd = pidfd as libc::c_int;
-        let watcher = match std::thread::Builder::new()
-            .name("big-search-pdf-deadline".to_owned())
-            .spawn(move || watch_deadline(pidfd, child_pid, timeout))
-        {
-            Ok(watcher) => watcher,
-            Err(error) => {
-                // SAFETY: no watcher thread was created, so this scope still
-                // owns the pidfd and must close it exactly once.
-                unsafe {
-                    libc::close(pidfd);
-                }
-                log::warn!("could not arm PDF deadline watchdog: {error}");
-                return None;
-            }
-        };
-        Some(Self { watcher })
+        // SAFETY: the kernel returned this descriptor just now, to no one else.
+        let pidfd = unsafe { OwnedFd::from_raw_fd(opened as RawFd) };
+        let watcher = std::thread::Builder::new()
+            .name("pdf-deadline".to_owned())
+            .spawn(move || watch_progress(&pidfd, pid, wait))?;
+        Ok(Self { watcher })
     }
 
-    /// Join the watcher (returns promptly: the pidfd polls readable once the
-    /// child has exited, even after it was reaped).
+    /// To call once the child has ended, which ends the thread too.
     fn reap(self) {
         let _ = self.watcher.join();
     }
@@ -318,6 +243,7 @@ impl SubprocessDeadline {
 
 /// How far a process has come, as the kernel counts it. Its first thread alone,
 /// all an extractor has.
+#[derive(Default)]
 struct Progress {
     /// The time it has run plus the time it has waited for a CPU.
     scheduled: Duration,
@@ -356,117 +282,72 @@ fn progress(pid: libc::pid_t) -> Option<Progress> {
     })
 }
 
-/// Whether the process of `pidfd` has exited, asked without waiting.
-fn has_exited(pidfd: libc::c_int) -> bool {
+impl Progress {
+    /// Whether it did anything in a `wait` since `before`: ran or waited for a
+    /// CPU for a hundredth of it, or read.
+    fn moved_since(&self, before: &Self, wait: Duration) -> bool {
+        self.wants_cpu
+            || self.scheduled.saturating_sub(before.scheduled) >= wait / 100
+            || self.bytes_read > before.bytes_read
+    }
+}
+
+/// Whether the process of `pidfd` ended within `wait`.
+fn ends_within(pidfd: &OwnedFd, wait: Duration) -> std::io::Result<bool> {
     let mut fds = libc::pollfd {
-        fd: pidfd,
+        fd: pidfd.as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
     };
-    // SAFETY: poll on one valid pidfd; the buffer outlives the call.
-    unsafe { libc::poll(&mut fds, 1, 0) > 0 }
-}
-
-/// SIGKILL a child alive an instant ago and its process group.
-fn kill_group(pidfd: libc::c_int, child_pid: libc::pid_t) {
-    // SAFETY: plain integers. The child's pid, also its group's, is handed out
-    // again only after every other pid; the pidfd names exactly that process.
-    unsafe {
-        libc::kill(-child_pid, libc::SIGKILL);
-        libc::syscall(
-            libc::SYS_pidfd_send_signal,
-            pidfd,
-            libc::SIGKILL,
-            0usize,
-            0u32,
-        );
+    let milliseconds = libc::c_int::try_from(wait.as_millis()).unwrap_or(libc::c_int::MAX);
+    loop {
+        // SAFETY: one initialized pollfd, borrowed for the call.
+        match unsafe { libc::poll(&mut fds, 1, milliseconds) } {
+            0 => return Ok(false),
+            1 => return Ok(true),
+            _ => {
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+        }
     }
 }
 
-/// The watchdog thread body: SIGKILL the child's process group when a `timeout`
-/// passes in which it neither ran nor waited for a CPU for a hundredth of that
-/// and read nothing, then close the pidfd it owns. Starting reads the program, so
-/// one that hangs from then on ends at the second. One that runs, however slowly,
-/// ends at `RLIMIT_CPU`.
-fn watch_deadline(pidfd: libc::c_int, child_pid: libc::pid_t, timeout: Duration) {
-    let mut deadline = std::time::Instant::now() + timeout;
-    let (mut scheduled_before, mut read_before) = (Duration::ZERO, 0);
+/// Starting reads the program, so one that hangs from then on is killed after
+/// the second `wait`.
+fn watch_progress(pidfd: &OwnedFd, pid: libc::pid_t, wait: Duration) {
+    let mut before = Progress::default();
     loop {
-        let remaining_ms = deadline
-            .saturating_duration_since(std::time::Instant::now())
-            .as_millis()
-            .min(i32::MAX as u128) as libc::c_int;
-        let mut fds = libc::pollfd {
-            fd: pidfd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: poll on one valid pidfd; the buffer outlives the call.
-        let rc = unsafe { libc::poll(&mut fds, 1, remaining_ms) };
-        if rc == 0 {
-            if let Some(now) = progress(child_pid)
-                && (now.wants_cpu
-                    || now.scheduled.saturating_sub(scheduled_before) >= timeout / 100
-                    || now.bytes_read > read_before)
-            {
-                scheduled_before = now.scheduled;
-                read_before = now.bytes_read;
-                deadline = std::time::Instant::now() + timeout;
-                continue;
-            }
-            if has_exited(pidfd) {
+        match ends_within(pidfd, wait) {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(error) => {
+                log::warn!("stopped a document extractor, its end cannot be awaited: {error}");
                 break;
             }
-            log::warn!("stopped a document extractor hung for {timeout:?}");
-            kill_group(pidfd, child_pid);
+        }
+        let Some(now) = progress(pid) else { return };
+        if !now.moved_since(&before, wait) {
+            log::warn!("stopped a document extractor hung for {wait:?}");
             break;
         }
-        if rc > 0 {
-            break; // child exited
-        }
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::EINTR) {
-            log::warn!("PDF deadline watchdog poll failed: {error}");
-            // Fail closed: if the deadline mechanism itself becomes
-            // unusable, terminate the exact child and its helpers.
-            kill_group(pidfd, child_pid);
-            break;
-        }
+        before = now;
     }
-    // SAFETY: this thread owns the pidfd; closed exactly once.
-    unsafe {
-        libc::close(pidfd);
-    }
+    kill_process_group(pid);
 }
 
-/// Whether this kernel supports pidfds (Linux ≥ 5.3), probed once.
-fn pidfd_supported() -> bool {
-    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SUPPORTED.get_or_init(|| {
-        // SAFETY: probing pidfd_open on our own PID; the fd is closed at once.
-        let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, libc::getpid(), 0u32) };
-        if pidfd < 0 {
-            return false;
-        }
-        // SAFETY: closing the probe fd we just opened.
-        unsafe {
-            libc::close(pidfd as libc::c_int);
-        }
-        true
-    })
+fn kill_group(child: &Child) {
+    kill_process_group(child.id().cast_signed());
 }
 
-fn kill_child_tree(child: &mut Child) {
-    #[cfg(unix)]
-    // SAFETY: kill(2) takes plain integers; the child was spawned with
-    // `process_group(0)`, so its pid is its own group and nothing else's.
+/// `pid` leads a group of its own (`process_group(0)`). Ended an instant ago,
+/// its number is given out again only after every other one.
+fn kill_process_group(pid: libc::pid_t) {
+    // SAFETY: plain integers.
     unsafe {
-        let child_signal_group = child.id() as libc::pid_t;
-        let _ = libc::kill(-child_signal_group, libc::SIGKILL);
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = child.kill();
+        libc::kill(-pid, libc::SIGKILL);
     }
 }
 
@@ -492,8 +373,8 @@ fn cpu_limit_secs() -> u64 {
 
 /// Wall-clock time after which an extractor that hangs without using CPU (a
 /// stalled network mount) is stopped.
-fn wall_deadline_secs() -> u64 {
-    cpu_limit_secs().saturating_mul(3)
+fn wall_deadline() -> Duration {
+    Duration::from_secs(cpu_limit_secs().saturating_mul(3))
 }
 
 /// Full PDF text split into pages by the form-feed pdftotext emits per page.
@@ -694,40 +575,41 @@ mod tests {
         assert_eq!(text, Some(format!("{memory_kib}\n2\n")));
     }
 
-    /// Slower than two wall-clock deadlines (6 s each) but at work: a busy machine
-    /// gives an idle-priority extractor little CPU, and its text is still whole.
-    /// It pauses without a child, whose reads would count as its own.
-    #[test]
-    fn slow_extractor_outlives_deadline() {
-        let text = with_fake_pdftotext(
-            "pdfslow",
-            "#!/bin/bash\nmkfifo \"$0.pause\"\nexec 3<>\"$0.pause\"\nfor pause in {1..14}; do\n  i=0; while [ $i -lt 10000 ]; do i=$((i+1)); done\n  read -r -t 1 -u 3\ndone\necho 'last page'\n",
-            read_pdf,
-        );
-        assert_eq!(text.as_deref(), Some("last page\n"));
+    /// How `script` ends under a deadline of 300 ms. `pause` waits a tenth of a
+    /// second without starting a process, whose time would count as progress.
+    fn end_under_deadline(script: &str) -> std::process::ExitStatus {
+        let mut child = Command::new("bash")
+            .arg("-c")
+            .arg(format!(
+                "exec 3<> <(:)\npause() {{ read -r -t 0.1 -u 3; }}\n{script}\nexit 0"
+            ))
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let deadline = Deadline::arm(&child, Duration::from_millis(300)).unwrap();
+        let status = child.wait().unwrap();
+        deadline.reap();
+        status
     }
 
-    /// Waiting for a slow disk, it hardly runs, yet what it reads grows.
+    /// A busy machine gives an idle-priority extractor little CPU, and a slow
+    /// disk keeps it waiting for its file: neither is a hang.
     #[test]
-    fn reading_extractor_outlives_deadline() {
-        let text = with_fake_pdftotext(
-            "pdfread",
-            "#!/bin/bash\nfor pause in 1 2 3 4 5 6 7 8; do\n  read -r line < \"$0\"\n  sleep 1\ndone\necho 'last page'\n",
-            read_pdf,
-        );
-        assert_eq!(text.as_deref(), Some("last page\n"));
+    fn working_extractor_outlives_deadline() {
+        for work in [
+            "for ((i = 0; i < 10000; i++)); do :; done",
+            "read -r line </etc/passwd",
+        ] {
+            let ended =
+                end_under_deadline(&format!("for turn in {{1..12}}; do {work}; pause; done"));
+            assert!(ended.success(), "{work}: {ended}");
+        }
     }
 
     #[test]
     fn hung_extractor_killed_at_deadline() {
-        let (text, elapsed) = with_fake_pdftotext("pdfhang", "#!/bin/sh\nsleep 60\n", |path| {
-            let started = std::time::Instant::now();
-            (read_pdf(path), started.elapsed())
-        });
-        assert!(text.is_none(), "hung extractor must yield no text");
-        assert!(
-            elapsed < Duration::from_secs(30),
-            "deadline not enforced: took {elapsed:?}"
-        );
+        use std::os::unix::process::ExitStatusExt;
+        let ended = end_under_deadline("read -r -t 20 -u 3");
+        assert_eq!(ended.signal(), Some(libc::SIGKILL));
     }
 }

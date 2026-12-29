@@ -44,6 +44,16 @@ pub fn saved_run_started(watch_list: &State, fingerprint: i64) -> Option<SystemT
     UNIX_EPOCH.checked_add(Duration::from_secs(secs))
 }
 
+/// Whether the state database holds a run's record: it does not after a run
+/// that failed or whose walk was cut short.
+///
+/// # Errors
+///
+/// The database cannot be read.
+pub fn run_is_recorded(state: &State) -> Result<bool> {
+    Ok(state.meta(RUN_FINGERPRINT)?.is_some())
+}
+
 /// Seconds since 1970 of `time`; 0, which makes every folder look changed,
 /// for an earlier one.
 pub(super) fn epoch_secs(time: SystemTime) -> i64 {
@@ -120,7 +130,8 @@ impl Watches {
         }
         if (placed || self.unreadable.contains(dir))
             && let Ok(metadata) = std::fs::symlink_metadata(dir)
-            && self.dirs.recorded(dir) != Some((0, metadata.ino()))
+            // Saved again after a failed lookup: the same row costs a write.
+            && !matches!(self.dirs.recorded(dir), Ok(Some((0, inode))) if inode == metadata.ino())
         {
             self.dirs.set(dir, 0, metadata.ino());
         }
@@ -129,13 +140,13 @@ impl Watches {
 
     /// Whether `dir` is a folder listed with another inode: one renamed over
     /// the folder that was watched there.
-    pub(super) fn listed_as_other(&self, dir: &Path, metadata: &std::fs::Metadata) -> bool {
+    pub(super) fn listed_as_other(&self, dir: &Path, metadata: &std::fs::Metadata) -> Result<bool> {
         use std::os::unix::fs::MetadataExt;
-        metadata.is_dir()
+        Ok(metadata.is_dir()
             && self
                 .dirs
-                .recorded(dir)
-                .is_some_and(|(_, inode)| inode != metadata.ino())
+                .recorded(dir)?
+                .is_some_and(|(_, inode)| inode != metadata.ino()))
     }
 
     /// Place the watch on `dir`. An unreadable folder stays listed for the
@@ -196,14 +207,14 @@ impl Watches {
         let mut listed = Vec::new();
         for top in tops {
             for folder in self.dirs.tree(top)? {
-                let row = self.dirs.recorded(&folder);
+                let row = self.dirs.recorded(&folder)?;
                 listed.push((folder, row));
             }
             self.dirs.remove_tree(top);
         }
         let walked = walk(self)?;
         for (folder, row) in listed {
-            if self.dirs.recorded(&folder).is_some() {
+            if self.dirs.contains(&folder)? {
                 continue;
             }
             let below_unreadable = !self.unreadable.is_empty()

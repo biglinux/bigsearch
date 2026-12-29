@@ -338,12 +338,8 @@ pub(super) fn run_content_backfill_batch(
         None
     } else {
         let attempted = batch.files.len();
-        let read = content::index_content_limited_with_writer(
-            open_content_writer(content_index, writer)?,
-            f,
-            batch.files,
-            Some(content_backfill.batch_limit),
-        )?;
+        let read =
+            content::index_content(open_content_writer(content_index, writer)?, f, batch.files)?;
         crate::throttle::release_idle_memory();
         content_backfill.pass_busy += read.busy.len();
         content_backfill.pass_settled_any |= read.busy.len() < attempted;
@@ -458,7 +454,10 @@ fn prune_orphans_after_deletion(
                     content_backfill.request();
                 }
             }
-            Err(e) => log::warn!("content prune failed: {e:#}"),
+            Err(e) => {
+                content_backfill.deletion_seen = true;
+                return Err(e.context("prune the content of deleted files"));
+            }
         }
     }
     Ok(())
@@ -573,7 +572,8 @@ mod tests {
     }
 
     fn catalogue_files(files: &[PathBuf]) {
-        let mut catalog = catalogue::State::load(&crate::config::state_db_path(), NAME_NAMESPACE);
+        let mut catalog =
+            catalogue::State::open(&crate::config::state_db_path(), NAME_NAMESPACE).unwrap();
         for path in files {
             let (mtime, size) = catalogue::meta(path).unwrap();
             catalog.set(path, mtime, size);
@@ -816,7 +816,7 @@ mod tests {
     }
 
     fn name_state() -> catalogue::State {
-        catalogue::State::load(&crate::config::state_db_path(), NAME_NAMESPACE)
+        catalogue::State::open(&crate::config::state_db_path(), NAME_NAMESPACE).unwrap()
     }
 
     fn content_hits(index: &Index, word: &str) -> usize {
