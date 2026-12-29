@@ -139,7 +139,7 @@ impl WatchBatch {
     }
 
     fn add_origin_paths(&mut self, paths: &[PathBuf]) {
-        if self.origin_overflow || !origin::settings().watch_enabled {
+        if self.origin_overflow || !origin::settings().enabled {
             return;
         }
         for path in paths {
@@ -153,7 +153,7 @@ impl WatchBatch {
     }
 
     fn add_departures(&mut self, kind: EventKind, paths: &[PathBuf]) {
-        if !origin::settings().watch_enabled {
+        if !origin::settings().enabled {
             return;
         }
         let (left, to) = match (kind, paths) {
