@@ -206,7 +206,7 @@ fn accent_insensitive() {
         "acc",
         &[(
             "/n/relatório Gonçalves.md",
-            "documento de Bruno Gonçalves Antônio",
+            "documento de Paulo Gonçalves Antônio",
         )],
     );
 

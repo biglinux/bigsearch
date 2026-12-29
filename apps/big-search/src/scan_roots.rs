@@ -490,7 +490,7 @@ mod tests {
         std::fs::create_dir_all(old_root.join("etc")).unwrap();
         std::fs::create_dir_all(old_root.join("usr")).unwrap();
         std::fs::create_dir_all(old_root.join("var")).unwrap();
-        std::fs::create_dir_all(old_root.join("home/bruno/Documents")).unwrap();
+        std::fs::create_dir_all(old_root.join("home/ana/Documents")).unwrap();
         symlink(&old_root, home.join("old-linux")).unwrap();
 
         let roots = resolve_roots_with_mount_classifier(
@@ -499,7 +499,7 @@ mod tests {
             SymlinkPolicy::PersonalLocal,
             |_| MountKind::Local,
         );
-        let user_home = std::fs::canonicalize(old_root.join("home/bruno")).unwrap();
+        let user_home = std::fs::canonicalize(old_root.join("home/ana")).unwrap();
         let old_root = std::fs::canonicalize(&old_root).unwrap();
 
         assert!(

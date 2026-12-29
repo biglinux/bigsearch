@@ -269,7 +269,7 @@ mod tests {
     fn rtf_reads_text_and_title() {
         let rtf =
             br"{\rtf1\ansi\ansicpg1252\deff0{\fonttbl{\f0 Arial;}}{\colortbl;\red0\green0\blue0;}
-{\info{\title Ata da reuni\'e3o}{\author Bruno}}{\*\generator Writer;}
+{\info{\title Ata da reuni\'e3o}{\author Paulo}}{\*\generator Writer;}
 \pard\f0\fs24 ATA DA REUNI\'C3O ORDIN\'C1RIA\par
 Aos onze dias, \u8220?reuni\u227?o\u8221? \endash  pauta\tab item\par
 {\pict\pngblip 89504e47}Fim\par}";
@@ -282,7 +282,7 @@ Aos onze dias, \u8220?reuni\u227?o\u8221? \endash  pauta\tab item\par
         );
         assert!(text.contains("pauta\titem"), "{text:?}");
         assert!(
-            !text.contains("Arial") && !text.contains("89504e47") && !text.contains("Bruno"),
+            !text.contains("Arial") && !text.contains("89504e47") && !text.contains("Paulo"),
             "{text:?}"
         );
         assert!(rtf_text(b"not rtf").is_none());

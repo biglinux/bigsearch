@@ -204,8 +204,8 @@ fn every_typed_word_matches_separately() {
     let index = index_with(
         "words",
         &[
-            "/d/Raio-X Bruno Goncalves 29 de outubro de 2021 (3).pdf",
-            "/d/Bruno currículo.pdf",
+            "/d/Raio-X Paulo Goncalves 29 de outubro de 2021 (3).pdf",
+            "/d/Paulo currículo.pdf",
         ],
     );
     let paths = |q: &str| -> Vec<String> {
@@ -217,12 +217,12 @@ fn every_typed_word_matches_separately() {
         found.sort();
         found
     };
-    let raio_x = "/d/Raio-X Bruno Goncalves 29 de outubro de 2021 (3).pdf".to_string();
-    assert_eq!(paths("raio bruno"), vec![raio_x.clone()]);
-    assert_eq!(paths("bruno raio"), vec![raio_x.clone()]);
+    let raio_x = "/d/Raio-X Paulo Goncalves 29 de outubro de 2021 (3).pdf".to_string();
+    assert_eq!(paths("raio paulo"), vec![raio_x.clone()]);
+    assert_eq!(paths("paulo raio"), vec![raio_x.clone()]);
     assert_eq!(paths("raio 2021"), vec![raio_x]);
     assert!(paths("raio inexistente").is_empty());
-    assert_eq!(paths("bruno").len(), 2);
+    assert_eq!(paths("paulo").len(), 2);
 }
 
 #[test]
