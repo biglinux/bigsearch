@@ -107,7 +107,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "big-docinfo"
-version = "0.1.0"
+version = "26.12.29"
 dependencies = [
  "regex",
  "serde_json",
@@ -115,7 +115,7 @@ dependencies = [
 
 [[package]]
 name = "big-docinfo-cli"
-version = "0.1.0"
+version = "26.12.29"
 dependencies = [
  "anyhow",
  "big-docinfo",
@@ -127,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "big-indexd-client"
-version = "0.1.0"
+version = "26.12.29"
 dependencies = [
  "serde",
  "serde_json",
@@ -135,7 +135,7 @@ dependencies = [
 
 [[package]]
 name = "big-search"
-version = "0.1.0"
+version = "26.12.29"
 dependencies = [
  "anyhow",
  "big-indexd-client",
@@ -162,7 +162,7 @@ dependencies = [
 
 [[package]]
 name = "big-search-config"
-version = "0.1.0"
+version = "26.12.29"
 dependencies = [
  "serde",
  "toml",

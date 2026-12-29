@@ -1,18 +1,21 @@
 # Maintainer: Bruno Gonçalves <bigbruno@gmail.com>
 # shellcheck shell=bash disable=SC2034,SC2154
 #
-# Inside a checkout, the working tree beside pkgbuild/ is mirrored into
-# ${srcdir} instead of cloned, so local edits build without a push. Anywhere
-# else, or with BIGSEARCH_FORCE_GIT=1, the source is cloned from ${url}.
+# Inside a checkout, as in the package build service, the tree beside pkgbuild/
+# is what gets built. Anywhere else, or with BIGSEARCH_FORCE_GIT=1, it is the
+# released tag of this version, cloned from ${url}.
+#
+# pkgver is the version of Cargo.toml; scripts/check.py compares them.
 
 pkgbase=bigsearch
 pkgname=(big-search big-docinfo)
-pkgver=$(date +%y.%m.%d)
-pkgrel=$(date +%H%M)
+pkgver=26.12.29
+pkgrel=1
 arch=('x86_64')
 url="https://github.com/biglinux/bigsearch"
 license=('MIT' 'Unicode-3.0')
-makedepends=('cargo' 'gettext' 'git' 'pkgconf' 'python' 'rsync')
+makedepends=('cargo' 'gettext' 'git' 'pkgconf' 'python' 'rsync' 'sqlite')
+checkdepends=('poppler' 'antiword' 'shared-mime-info')
 
 _local_root=""
 if [ "${BIGSEARCH_FORCE_GIT:-0}" != "1" ] && [ -n "${BASH_SOURCE[0]:-}" ]; then
@@ -29,7 +32,7 @@ if [ -n "${_local_root}" ]; then
     sha256sums=()
 else
     echo "==> No local source found, will fetch from ${url}.git" >&2
-    source=("git+${url}.git")
+    source=("git+${url}.git#tag=${pkgver}-${pkgrel}")
     sha256sums=('SKIP')
 fi
 
