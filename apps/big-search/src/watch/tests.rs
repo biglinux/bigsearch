@@ -84,34 +84,44 @@ fn paused_loop_keeps_history_events() {
 }
 
 /// What names a document had reaches the versions worker in the order heard: a
-/// rename once, not also as its two halves; an atomic exchange with the save it
-/// is; and a lost event last.
+/// rename once, not also as its two halves or by the folder moved, unless it is
+/// a source; an atomic exchange with the save it is; and a lost event last.
 #[test]
 fn history_events_keep_order() {
     let (wake, _woken) = std::sync::mpsc::channel();
     let heard = Heard::new(vec![PathBuf::from("/d")], wake);
     let name = |mode| EventKind::Modify(ModifyKind::Name(mode));
     let removed = EventKind::Remove(notify::event::RemoveKind::File);
-    for (kind, paths) in [
-        (EventKind::Create(CreateKind::File), vec!["/d/a.odt"]),
-        (EventKind::Create(CreateKind::File), vec!["/d/a.odt"]),
-        (removed, vec!["/d/a.odt"]),
-        (removed, vec!["/d/a.o"]),
-        (name(RenameMode::From), vec!["/d/b.odt"]),
-        (name(RenameMode::To), vec!["/d/a.odt"]),
-        (name(RenameMode::Both), vec!["/d/b.odt", "/d/a.odt"]),
-        (EventKind::Create(CreateKind::File), vec!["/d/a.odt"]),
-        (name(RenameMode::From), vec!["/d/.new"]),
-        (name(RenameMode::To), vec!["/d/c.odt"]),
-        (name(RenameMode::Both), vec!["/d/.new", "/d/c.odt"]),
-        (name(RenameMode::From), vec!["/d/c.odt"]),
-        (name(RenameMode::To), vec!["/d/.new"]),
-        (name(RenameMode::Both), vec!["/d/c.odt", "/d/.new"]),
-        (name(RenameMode::From), vec!["/d/folder"]),
+    // The cookie of a rename, none where a folder tells of its own move.
+    for (kind, cookie, paths) in [
+        (EventKind::Create(CreateKind::File), None, vec!["/d/a.odt"]),
+        (EventKind::Create(CreateKind::File), None, vec!["/d/a.odt"]),
+        (removed, None, vec!["/d/a.odt"]),
+        (removed, None, vec!["/d/a.o"]),
+        (name(RenameMode::From), Some(1), vec!["/d/b.odt"]),
+        (name(RenameMode::To), Some(1), vec!["/d/a.odt"]),
+        (
+            name(RenameMode::Both),
+            Some(1),
+            vec!["/d/b.odt", "/d/a.odt"],
+        ),
+        (EventKind::Create(CreateKind::File), None, vec!["/d/a.odt"]),
+        (name(RenameMode::From), Some(2), vec!["/d/.new"]),
+        (name(RenameMode::To), Some(2), vec!["/d/c.odt"]),
+        (name(RenameMode::Both), Some(2), vec!["/d/.new", "/d/c.odt"]),
+        (name(RenameMode::From), Some(3), vec!["/d/c.odt"]),
+        (name(RenameMode::To), Some(3), vec!["/d/.new"]),
+        (name(RenameMode::Both), Some(3), vec!["/d/c.odt", "/d/.new"]),
+        (name(RenameMode::From), Some(4), vec!["/d/folder"]),
+        (name(RenameMode::From), None, vec!["/d/folder"]),
+        (name(RenameMode::From), None, vec!["/d"]),
     ] {
-        let event = paths.iter().fold(notify::Event::new(kind), |event, path| {
+        let mut event = paths.iter().fold(notify::Event::new(kind), |event, path| {
             event.add_path(PathBuf::from(path))
         });
+        if let Some(cookie) = cookie {
+            event = event.set_tracker(cookie);
+        }
         heard.hear(Ok(event));
     }
     let batch = heard.take().unwrap();
@@ -138,6 +148,7 @@ fn history_events_keep_order() {
             "renamed /d/c.odt /d/.new",
             "changed /d/c.odt",
             "gone /d/folder",
+            "gone /d",
         ]
     );
     assert!(!batch.history_missed);

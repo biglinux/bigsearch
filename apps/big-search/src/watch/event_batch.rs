@@ -273,7 +273,9 @@ impl WatchBatch {
         }
         self.add_origin_paths(origin_paths_for_event(event.kind, &event.paths));
         self.add_departures(event.kind, &event.paths);
-        self.add_history(event.kind, &event.paths);
+        if !tells_own_move(&event, roots) {
+            self.add_history(event.kind, &event.paths);
+        }
         for path in event.paths {
             self.add_path(path, roots);
         }
@@ -332,6 +334,15 @@ impl WatchBatch {
         self.paths = HashSet::new();
         self.folders = BTreeSet::new();
     }
+}
+
+/// Whether a watched folder tells that it moved itself: after its parent told
+/// the rename, and under the name it left, where it may be back by then. A
+/// source has no parent watched to tell it.
+fn tells_own_move(event: &notify::Event, roots: &[PathBuf]) -> bool {
+    event.kind == EventKind::Modify(ModifyKind::Name(RenameMode::From))
+        && event.tracker().is_none()
+        && !event.paths.iter().any(|path| roots.contains(path))
 }
 
 pub(super) fn observe_origin_batch(origin_writer: &origin::OriginWriter, batch: &WatchBatch) {

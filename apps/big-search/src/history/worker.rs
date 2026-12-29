@@ -14,7 +14,7 @@ use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
 
 use super::disk::{disk_capacity, low_disk_threshold, recovered_disk_target, shortfall};
-use super::store::{BEHIND_LINK, Kept, all_rows, kept_at, park};
+use super::store::{BEHIND_LINK, Kept, all_rows, kept_at, park, path_after_rename};
 use super::{Reason, SaveOutcome, SharedHistory};
 use crate::epoch::now_secs;
 
@@ -226,6 +226,18 @@ pub struct Due {
 struct Wait {
     until: std::time::Instant,
     retries: u32,
+    /// The document or the folder above it heard leaving since.
+    left: Option<PathBuf>,
+}
+
+impl Wait {
+    /// The document waited for at `path`, none once it was heard leaving.
+    fn into_due(self, path: PathBuf) -> Option<Due> {
+        self.left.is_none().then_some(Due {
+            path,
+            retries: self.retries,
+        })
+    }
 }
 
 /// What the worker is waiting to save, and until when.
@@ -256,13 +268,20 @@ impl Pending {
     /// autosave from becoming a hundred versions: the version is written once
     /// the file has been quiet.
     pub fn note(&mut self, path: PathBuf, wait: std::time::Duration) {
+        self.wait_until(path, std::time::Instant::now() + wait);
+    }
+
+    fn wait_until(&mut self, path: PathBuf, until: std::time::Instant) {
         if self.deadlines.len() >= self.limit && !self.deadlines.contains_key(&path) {
             self.refused = true;
             return;
         }
-        let until = std::time::Instant::now() + wait;
-        let retries = BUSY_RETRIES;
-        self.deadlines.insert(path, Wait { until, retries });
+        let wait = Wait {
+            until,
+            retries: BUSY_RETRIES,
+            left: None,
+        };
+        self.deadlines.insert(path, wait);
     }
 
     /// Wait another quiet period for a document found busy, unless it was
@@ -272,24 +291,56 @@ impl Pending {
             log::warn!("no version of {}: it stayed busy", document.path.display());
             return;
         };
-        let until = std::time::Instant::now() + QUIET_PERIOD;
-        self.deadlines
-            .insert(document.path, Wait { until, retries });
+        let wait = Wait {
+            until: std::time::Instant::now() + QUIET_PERIOD,
+            retries,
+            left: None,
+        };
+        self.deadlines.insert(document.path, wait);
     }
 
-    /// Drop what waits at `left`, a document, or below it, a folder: a file there
-    /// by the deadline would be another one that arrived since.
-    fn forget(&mut self, left: &Path) {
+    /// Give up what waits at `left`, a document, or below it, a folder, unless
+    /// its rename is heard before the deadline: a file there by then would be
+    /// another one that arrived since.
+    fn note_gone(&mut self, left: &Path) {
+        for (_, wait) in self
+            .deadlines
+            .range_mut::<Path, _>((Bound::Included(left), Bound::Unbounded))
+            .take_while(|(path, _)| path.starts_with(left))
+        {
+            wait.left.get_or_insert_with(|| left.to_path_buf());
+        }
+    }
+
+    /// Wait for what is due at `from`, a document, or below it, a folder, at
+    /// its path after the rename, until the same time. Returns until when for
+    /// the document renamed itself.
+    fn follow_rename(&mut self, from: &Path, to: &Path) -> Option<std::time::Instant> {
         let below: Vec<PathBuf> = self
             .deadlines
-            .range::<Path, _>((Bound::Included(left), Bound::Unbounded))
+            .range::<Path, _>((Bound::Included(from), Bound::Unbounded))
             .map(|(path, _)| path)
-            .take_while(|path| path.starts_with(left))
+            .take_while(|path| path.starts_with(from))
             .cloned()
             .collect();
+        let mut renamed = None;
         for path in below {
-            self.deadlines.remove(&path);
+            let (Some(mut wait), Some(moved)) = (
+                self.deadlines.remove(&path),
+                path_after_rename(&path, from, to),
+            ) else {
+                continue;
+            };
+            // One deleted before its folder moved is not in the folder that arrived.
+            if wait.left.take().is_none_or(|left| left == from) && super::may_be_a_document(&moved)
+            {
+                if path == from {
+                    renamed = Some(wait.until);
+                }
+                self.deadlines.insert(moved, wait);
+            }
         }
+        renamed
     }
 
     /// Whether a page of the catalogue fits beside the saves heard meanwhile.
@@ -319,10 +370,8 @@ impl Pending {
                 .cmp(right_deadline)
                 .then_with(|| left_path.cmp(right_path))
         });
-        due.into_iter().filter_map(|(path, _)| {
-            let Wait { retries, .. } = self.deadlines.remove(&path)?;
-            Some(Due { path, retries })
-        })
+        due.into_iter()
+            .filter_map(|(path, _)| self.deadlines.remove(&path)?.into_due(path))
     }
 
     /// Everything still waiting, latest deadline first: the saves just heard
@@ -330,10 +379,9 @@ impl Pending {
     fn into_latest_first(self) -> impl Iterator<Item = Due> {
         let mut waiting: Vec<_> = self.deadlines.into_iter().collect();
         waiting.sort_unstable_by_key(|(_, wait)| std::cmp::Reverse(wait.until));
-        waiting.into_iter().map(|(path, wait)| Due {
-            path,
-            retries: wait.retries,
-        })
+        waiting
+            .into_iter()
+            .filter_map(|(path, wait)| wait.into_due(path))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -589,18 +637,21 @@ fn queue_event(history: &SharedHistory, pending: &mut Pending, event: HistoryEve
             pending.note(path, QUIET_PERIOD);
         }
         HistoryEvent::Renamed(from, to) => {
-            pending.forget(&from);
+            let due = pending.follow_rename(&from, &to);
             let noted = history.note_rename(&from, &to);
             if let Err(error) = noted {
                 log::debug!("could not follow a rename: {error:#}");
             }
             if super::may_be_a_document(&to) {
                 note_change(history, &to);
-                pending.note(to, QUIET_PERIOD);
+                match due {
+                    Some(due) => pending.wait_until(to, due),
+                    None => pending.note(to, QUIET_PERIOD),
+                }
             }
         }
         HistoryEvent::Gone(path, heard) => {
-            pending.forget(&path);
+            pending.note_gone(&path);
             let noted = history.lock().note_gone(&path, heard);
             if let Err(error) = noted {
                 log::warn!(
@@ -738,6 +789,57 @@ mod tests {
                 PathBuf::from("/d/old.md-kept.odt")
             ]
         );
+    }
+
+    /// A save still due is waited for at the path a rename gives its document,
+    /// at the time it was due, whether or not the source name was heard gone
+    /// first.
+    #[test]
+    fn rename_carries_due_saves() {
+        let history = SharedHistory::new(crate::history::History::open(
+            &big_search_config::FileHistory {
+                enabled: false,
+                ..Default::default()
+            },
+        ));
+        let renamed = |from: &str, to: &str| HistoryEvent::Renamed(from.into(), to.into());
+        let gone = |path: &str| HistoryEvent::Gone(path.into(), std::time::Instant::now());
+        for (saved, heard, expected) in [
+            ("/d/a.odt", vec![renamed("/d", "/e")], Some("/e/a.odt")),
+            ("/d/s/a.odt", vec![renamed("/d", "/e")], Some("/e/s/a.odt")),
+            (
+                "/d/a.odt",
+                vec![gone("/d"), renamed("/d", "/e")],
+                Some("/e/a.odt"),
+            ),
+            (
+                "/d/a.odt",
+                vec![renamed("/d", "/e"), renamed("/e", "/d")],
+                Some("/d/a.odt"),
+            ),
+            (
+                "/d/a.odt",
+                vec![renamed("/d/a.odt", "/d/b.odt")],
+                Some("/d/b.odt"),
+            ),
+            ("/d/a.odt", vec![renamed("/d/a.odt", "/d/a.pdf")], None),
+            (
+                "/d/a.odt",
+                vec![gone("/d/a.odt"), renamed("/d", "/e")],
+                None,
+            ),
+        ] {
+            let mut pending = Pending::new();
+            pending.note(saved.into(), std::time::Duration::from_millis(1));
+            let due = pending.next_due();
+            for event in heard {
+                queue_event(&history, &mut pending, event);
+            }
+            assert_eq!(pending.next_due(), expected.and(due), "{saved}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            let expected: Vec<PathBuf> = expected.map(PathBuf::from).into_iter().collect();
+            assert_eq!(due_paths(&mut pending), expected, "{saved}");
+        }
     }
 
     /// A document gone past the grace period is forgotten; one that came back
@@ -1108,9 +1210,7 @@ mod tests {
         let oldest = now.checked_sub(std::time::Duration::from_secs(2)).unwrap();
         let future = now + std::time::Duration::from_secs(60);
         for (path, until) in [("newest", now), ("oldest", oldest), ("future", future)] {
-            pending
-                .deadlines
-                .insert(path.into(), Wait { until, retries: 0 });
+            pending.wait_until(path.into(), until);
         }
         assert_eq!(pending.next_due(), Some(oldest));
         assert_eq!(pending.due().next().unwrap().path, PathBuf::from("oldest"));
