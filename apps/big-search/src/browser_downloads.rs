@@ -111,12 +111,9 @@ fn import_one(writer: &OriginWriter, history: &Path) -> Result<usize> {
     writer.register_web_downloads_at(&still_on_disk(rows))
 }
 
-/// The downloads whose file is still the one the browser saved, newest first, one
-/// per path.
-///
-/// A deleted download leaves its row behind, and whatever takes the name next
-/// must not inherit its site, so a file modified after the download finished is
-/// skipped.
+/// The downloads whose file is still the one the browser saved, newest first, one per
+/// path. A deleted download leaves its row behind, and whatever takes the name next
+/// must not inherit its site, so a file modified after the download is skipped.
 fn still_on_disk(rows: Vec<(String, Option<String>, i64, i64)>) -> Vec<(PathBuf, String, i64)> {
     // A download's last write lands just before the browser records it as done.
     const SLACK_SECONDS: i64 = 60;
@@ -142,12 +139,9 @@ fn still_on_disk(rows: Vec<(String, Option<String>, i64, i64)>) -> Vec<(PathBuf,
     downloads
 }
 
-/// Open a browser's history in place: a copy could exceed the service's memory
-/// limit.
-///
-/// `immutable=1` takes no lock and promises SQLite that the file does not change.
-/// When the browser writes during the read, the rows may be wrong, so the caller
-/// drops them if the size or time moved. A write already under way goes unnoticed.
+/// Open a browser's history in place: a copy could exceed the service's memory limit.
+/// `immutable=1` takes no lock, so a write by the browser during the read can give wrong
+/// rows; the caller drops them if the size or time moved.
 #[expect(
     clippy::disallowed_methods,
     reason = "kept: a browser's database, whose settings are not ours"

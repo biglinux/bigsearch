@@ -1,6 +1,6 @@
-//! Keeps the indexes and the catalogue current after the start: one inotify
-//! watch per visible folder, a batch of events every [`DEBOUNCE`], and the
-//! commands the socket sends on the same channel, so an idle watcher sleeps.
+//! Keeps the indexes and the catalogue current after the start: one inotify watch per
+//! visible folder, the events of a short window handled as one batch, and the commands
+//! the socket sends on the same channel, so an idle watcher sleeps.
 //!
 //! `event_batch` holds what was heard, `reconcile` compares it with the
 //! catalogue, `watches` records the folders watched, `start` is the catch-up of a
@@ -245,11 +245,9 @@ fn open_origin_writer() -> origin::OriginWriter {
     origin_writer
 }
 
-/// Start the versions worker, which returns once the sender is dropped and its
-/// queue drained.
-///
-/// Called before any watch: the rows of documents changed while the service was
-/// stopped are settled here, before a change is heard.
+/// Start the versions worker, which returns once the sender is dropped and its queue
+/// drained. Called before any watch, so the rows of documents changed while the
+/// service was stopped are settled before a change is heard.
 fn spawn_history_worker(
     history: &crate::history::SharedHistory,
     has_room: Arc<AtomicBool>,

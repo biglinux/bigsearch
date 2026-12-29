@@ -451,11 +451,9 @@ impl OriginReader {
     }
 }
 
-/// Forget every recorded origin in the database at `path`, also when recording
-/// is turned off.
-///
-/// Rows are deleted, not the file: the watcher's own connection would keep
-/// writing into an unlinked one.
+/// Forget every recorded origin, also when recording is turned off. Rows are deleted
+/// instead of the file: the watcher's own connection would keep writing into an
+/// unlinked one.
 pub(crate) fn forget_all(path: &Path) -> Result<()> {
     if !path.exists() {
         return Ok(());

@@ -215,13 +215,10 @@ impl Watches {
         }
     }
 
-    /// Save the folder list. Every caller does it before the catalogue, since a
-    /// kill can come between the two: a folder listed but not catalogued is walked
-    /// by the next start's catch-up, while one catalogued but not listed would stay
-    /// unwatched.
-    ///
-    /// After a failed watch or a missed folder it drops the run record first, so
-    /// the next start walks instead of trusting an incomplete list.
+    /// Save the folder list. Every caller does it before the catalogue: after a kill
+    /// between the two, a folder only listed is walked by the next catch-up, while one only
+    /// catalogued would stay unwatched. A failed watch or a missed folder drops the run
+    /// record first, so the next start walks.
     pub(super) fn persist(&mut self) -> Result<()> {
         if self.status.unwatched_dirs.load(Ordering::Relaxed) > 0 || self.missed {
             self.forget_run()?;

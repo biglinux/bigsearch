@@ -21,11 +21,9 @@ const NOT_THE_NEWEST: &str = "v.id <> (SELECT id FROM versions
                                         ORDER BY saved_at DESC, id DESC LIMIT 1)";
 
 impl History {
-    /// Thin one document's versions by time, then by count.
-    ///
-    /// The last day keeps one per clock hour, the last week one per day, then one
-    /// per week. The hours take at most half of the count, or a day of work would
-    /// push out the days before it.
+    /// Thin one document's versions by time, then by count: one per clock hour for the
+    /// last day, one per day for the last week, then one per week. The hours take at most
+    /// half of the count, or a day of work would push out the days before it.
     pub(super) fn prune_file(&self, file_id: i64, now: i64) -> Result<()> {
         let Some(conn) = &self.conn else {
             return Ok(());
@@ -203,12 +201,10 @@ impl History {
         Ok(())
     }
 
-    /// Remove objects without a row, which a crash between the clone and its row
-    /// leaves, and rows whose object is gone.
-    ///
-    /// Listing the shards answers both: a lookup per version costs seconds on a
-    /// cold disk. A shard that cannot be listed stops the sweep, since its versions
-    /// would read as gone.
+    /// Remove objects without a row, which a crash between the clone and its row leaves,
+    /// and rows whose object is gone. The shards are listed, since a lookup per version
+    /// costs seconds on a cold disk; one that cannot be listed stops the sweep, or its
+    /// versions would read as gone.
     pub(crate) fn sweep_orphans(&mut self) -> Result<()> {
         let Some(conn) = &self.conn else {
             return Ok(());

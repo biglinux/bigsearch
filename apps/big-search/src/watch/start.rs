@@ -74,11 +74,9 @@ pub(super) fn watch_initial_dirs(
     catch_up
 }
 
-/// Watch the saved folders that are still the ones saved; returns how many.
-///
-/// A folder stays only as a directory under a kept folder or as a root: inotify
-/// follows a link, the walk never does. The list puts a parent before its
-/// folders, which leave with it. The folders below an unreadable one stay listed,
+/// Watch the saved folders that are still the ones saved; returns how many. A folder
+/// stays only as a directory under a kept folder or as a root, since inotify follows a
+/// link and the walk never does. Those below an unreadable folder stay listed,
 /// unchecked, for the start that can read them.
 fn watch_saved(
     watches: &mut Watches,
@@ -197,10 +195,8 @@ fn listed_entries(dir: &Path, watches: &mut Watches) -> Option<HashSet<PathBuf>>
 }
 
 /// Compare each changed folder with the catalogue, its direct entries only: a new
-/// folder among them is walked whole, a vanished one leaves with its tree. A
-/// replaced folder leaves with its tree, and what took its place is read as new.
-///
-/// A file rewritten in place changes no folder and waits for `big-search rescan`.
+/// folder among them is walked whole, a vanished one leaves with its tree. A file
+/// rewritten in place changes no folder and waits for `big-search rescan`.
 pub(super) fn catch_up_at_start(
     writer: &mut Option<IndexWriter>,
     f: &Fields,

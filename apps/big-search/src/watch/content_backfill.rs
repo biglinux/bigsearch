@@ -484,12 +484,10 @@ fn end_pass(
 /// then a search reads a few more segments.
 const JOIN_SEGMENTS: usize = 5;
 
-/// Each segment costs a cold query its own disk reads, so all are merged once enough
-/// has changed ([`crate::index::worth_compacting`]), and the small ones are joined as
-/// they pile up.
-///
-/// The merge runs on the writer's thread, and whoever closes the writer waits for it.
-/// tantivy refuses segments already in a merge: the next finished pass asks again.
+/// Merge all segments once enough has changed ([`crate::index::worth_compacting`]), else
+/// join the small ones: each costs a cold query its own disk reads. Whoever closes the
+/// writer waits for the merge. tantivy refuses segments already in one, and the next
+/// finished pass asks again.
 pub(super) fn compact_when_worth_it(index: &Index, writer: &mut IndexWriter, label: &str) {
     let Ok(metas) = index.searchable_segment_metas() else {
         return;

@@ -187,9 +187,9 @@ impl ReconcilePass<'_> {
         Ok(())
     }
 
-    /// Walk a new or moved-in folder. Each folder is watched before it is read, so
-    /// an entry created during the walk is either read or reported. A forced walk
-    /// unlists what it no longer reaches.
+    /// Walk a new or moved-in folder. Each folder is watched before it is read, so an
+    /// entry created during the walk is either read or reported. A forced walk unlists
+    /// the folders it does not reach.
     fn walk_folder(
         &mut self,
         watches: &mut Watches,

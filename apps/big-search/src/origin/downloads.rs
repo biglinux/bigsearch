@@ -89,11 +89,9 @@ pub(super) fn read_xdg_origin_domain(path: &Path) -> Option<String> {
     domain_from_url(std::str::from_utf8(&url).ok()?.trim())
 }
 
-/// The host an address names, and nothing else from it: the path or query may
-/// carry a signed token.
-///
-/// The address comes from a browser's list or a file's attribute, so anything but
-/// a plain host name or an IP literal is refused before it is stored and printed.
+/// The host an address names, and nothing else from it: the path or query may carry a
+/// signed token. The address comes from a browser's list or a file's attribute, so
+/// anything but a plain host name or an IP literal is refused before it is stored.
 pub(crate) fn domain_from_url(url: &str) -> Option<String> {
     let url = url.trim_prefix("blob:");
     let after_scheme = url.split_once("://")?.1;

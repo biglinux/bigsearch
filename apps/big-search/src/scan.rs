@@ -162,15 +162,13 @@ impl ReconcileOutcome {
 pub struct SyncOutcome {
     /// Every folder walked, to be watched.
     pub visible_dirs: Vec<PathBuf>,
-    /// As [`ReconcileOutcome::unread`]; the rows of that folder were kept.
+    /// A folder could not be read for a reason other than permission; its rows were kept.
     pub unread: bool,
 }
 
-/// Index what is new or changed below the folder `root`, without looking for what
-/// is gone.
-///
-/// `on_dir` gets each folder before its entries are read, so a watch placed there
-/// misses nothing created later.
+/// Index what is new or changed below the folder `root`, without looking for what is
+/// gone. `on_dir` gets each folder before its entries are read, so a watch placed
+/// there misses nothing created later.
 pub(crate) fn reconcile_subtree_inline(
     writer: &IndexWriter,
     f: &Fields,
@@ -298,12 +296,9 @@ pub(crate) fn reconcile_folder(
     )
 }
 
-/// Walk `roots`, then compare what was seen with the catalogue, page by page in
-/// path order, and only below `within` when given.
-///
-/// The index is committed inside the pass, before the catalogue, with what the
-/// caller had pending: a catalogue ahead of the index would never report the
-/// difference again.
+/// Walk `roots`, then compare what was seen with the catalogue, only below `within`
+/// when given. The index is committed before the catalogue, with what the caller had
+/// pending: a catalogue ahead of the index would never report the difference again.
 fn reconcile_roots(
     writer: &mut IndexWriter,
     f: &Fields,

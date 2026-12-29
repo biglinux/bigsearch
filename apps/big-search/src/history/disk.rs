@@ -119,11 +119,10 @@ fn statvfs(path: &Path) -> io::Result<libc::statvfs> {
     }
 }
 
-/// Clone `source` into `destination`, sharing its blocks, if the file opened is
-/// the one `judged` describes and is still at `source` after the copy.
-///
-/// The destination is created exclusively and read-only, so no program can save
-/// over a version. A refused clone is never replaced by a byte copy.
+/// Clone `source` into `destination`, sharing its blocks, if the file opened is the
+/// one `judged` describes and is still at `source` after the copy. The destination is
+/// created exclusively and read-only, so no program can save over a version, and a
+/// refused clone is never replaced by a byte copy.
 #[expect(
     clippy::disallowed_methods,
     reason = "kept: compares one file before and after its copy, on one mount"

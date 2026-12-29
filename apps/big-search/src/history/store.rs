@@ -182,13 +182,10 @@ pub(super) fn parked_from(conn: &Connection, keys: &[&Path]) -> Result<Vec<i64>>
     Ok(parked)
 }
 
-/// Move each row at `from` to its `to`, in the caller's transaction.
-///
-/// The versions of a row already at `to` join it, since they hold what the
-/// rename overwrote. That row is parked instead when its document was found gone
-/// or heard leaving (`gone`). A row found gone at `from` moves only when
-/// `settled` gives the `missing_since` it takes, else it is parked: what arrived
-/// is another file.
+/// Move each row at `from` to its `to`. A row already at `to` joins it, since its
+/// versions hold what the rename overwrote, or is parked when its document was found
+/// gone or heard leaving (`gone`). A row found gone at `from` is parked too, unless
+/// `settled` gives the `missing_since` it takes.
 pub(super) fn follow_renames<'a>(
     conn: &rusqlite::Transaction<'_>,
     moves: impl IntoIterator<Item = (&'a Path, &'a Path)>,

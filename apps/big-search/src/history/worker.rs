@@ -47,9 +47,8 @@ enum AtKey {
 /// first watch, so changes made while the service was stopped are settled before
 /// any is heard; the worker runs it once an hour.
 ///
-/// The store is not locked while the filesystem is asked about every document.
-/// A row renamed or saved meanwhile no longer matches what was checked and
-/// waits for the next sweep.
+/// The store is not locked while the filesystem is asked about every document, so a
+/// row renamed or saved meanwhile is left for the next sweep.
 pub fn check_kept_paths(history: &SharedHistory) -> Result<()> {
     let (rows, started_at) = {
         let store = history.lock();
