@@ -1,16 +1,8 @@
-//! `big-docinfo`: suggest a name for a document from what it says.
+//! `big-docinfo`: suggests a name for a document from what it says, and renames the
+//! file when asked.
 //!
-//! ```text
-//! big-docinfo FILE              what the document is, and a suggested name
-//! big-docinfo --json FILE       the same as JSON
-//! big-docinfo --name FILE       only the suggested name, for the file manager's menu
-//! big-docinfo rename FILE NAME  rename FILE to NAME in its own folder
-//! ```
-//!
-//! Text comes out of the file the way the search service extracts it (same
-//! limits, same `pdftotext` sandbox); the service does not need to be running.
-//! Nothing is renamed without an explicit `rename`, and `rename` never replaces
-//! an existing file: the kernel refuses atomically (`RENAME_NOREPLACE`).
+//! Text comes out of the file the way the search service extracts it, with the same
+//! limits; the service need not be running. `rename` never replaces an existing file.
 
 use std::ffi::{CString, OsString};
 use std::os::unix::ffi::OsStrExt;
@@ -33,8 +25,8 @@ fn main() -> ExitCode {
     // Without a catalog every message stays in English, the source language.
     let _ = gettextrs::bindtextdomain("big-docinfo", LOCALE_DIR);
     let _ = gettextrs::textdomain("big-docinfo");
-    // Messages are written for the person reading the dialog: one sentence with
-    // the cause and what to do, no paths or error chains.
+    // An error is one sentence for the person reading the dialog: the cause and what to
+    // do, without a path or an error chain.
     match run() {
         Ok(code) => code,
         Err(err) => {
@@ -77,8 +69,8 @@ enum Output {
 
 fn describe(path: &Path, output: Output) -> Result<()> {
     let Some(file) = big_search::extract::described(path) else {
-        // Extraction reads no cause back; opening the file tells an unreadable
-        // one from a type without text.
+        // Extraction gives no cause: opening the file tells an unreadable one from a
+        // type without text.
         bail!(match std::fs::File::open(path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 gettext("This file is no longer there: it was moved or deleted.")
@@ -218,8 +210,8 @@ fn same_file(a: &Path, b: &Path) -> bool {
     matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
 }
 
-/// Renames `path` to `name` in the same folder. The original extension is kept
-/// (added back if the new name lost it); an existing file is never replaced.
+/// Renames `path` to `name` in the same folder, adding back an extension the new name
+/// lost. An existing file is never replaced.
 fn rename(path: &Path, name: &str) -> Result<()> {
     if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
         bail!(
@@ -277,8 +269,9 @@ fn rename_noreplace(from: &Path, to: &Path, name: &str) -> Result<()> {
                 .replace("{name}", name)
             )
         }
-        // File systems without RENAME_NOREPLACE: a hard link also refuses to
-        // replace, then the old name goes. Where links are impossible too, stop.
+        // File systems without RENAME_NOREPLACE: a hard link also refuses to replace,
+        // then the old name goes. Where links are impossible too, the rename is
+        // refused.
         Some(libc::EINVAL | libc::ENOSYS) => {
             std::fs::hard_link(from, to).with_context(|| {
                 gettext("This disk cannot rename without risking another file. Rename it in the file manager.")

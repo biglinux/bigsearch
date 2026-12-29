@@ -77,7 +77,6 @@ fn suggests_free_name_keeping_extension() {
     fs::remove_dir_all(dir).expect("cleanup");
 }
 
-/// A script can tell a document with nothing to suggest from one named so.
 #[test]
 fn document_without_suggestion_keeps_name() {
     let dir = scratch("nothing");
@@ -162,8 +161,6 @@ fn uninformative_document_keeps_its_name() {
     fs::remove_dir_all(dir).expect("cleanup");
 }
 
-/// What a document says reaches the terminal with its control characters
-/// escaped.
 #[test]
 fn report_escapes_control_characters() {
     let dir = scratch("escape");
@@ -176,14 +173,12 @@ fn report_escapes_control_characters() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// Arguments that name no command exit 2, as the README's table says.
+/// The README's table gives the exit statuses.
 #[test]
 fn usage_error_exits_two() {
     assert_eq!(run(&["--bogus", "x", "y"]).status.code(), Some(2));
 }
 
-/// The dialog names why a file gave no text: gone, not readable by this user,
-/// or a type with no text to read.
 #[test]
 fn unreadable_file_cause_named() {
     use std::os::unix::fs::PermissionsExt;
