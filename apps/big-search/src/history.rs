@@ -147,6 +147,10 @@ struct VersionToCopy {
     name: String,
     metadata: std::fs::Metadata,
     reason: Reason,
+    /// When the state was judged, as restores are timed and as versions are
+    /// dated.
+    judged_at: Instant,
+    saved_at: i64,
 }
 
 /// Delete a copy somebody asked to forget: its row stays while it is on disk.
@@ -229,6 +233,9 @@ pub struct History {
     gone: HashMap<i64, PathBuf>,
     /// When a restore last kept its undo in each row.
     restored: HashMap<i64, Instant>,
+    /// The row each copy under way was judged for, by the copy's name, until a
+    /// forget erases that row, whose id a new one may be given.
+    copying: HashMap<String, i64>,
 }
 
 impl History {
@@ -255,6 +262,7 @@ impl History {
             started_at: now_nanos(),
             gone: HashMap::new(),
             restored: HashMap::new(),
+            copying: HashMap::new(),
         };
         let disabled = |reason| store(None, Support::Unavailable(reason), 0);
         if !settings.enabled {
@@ -329,6 +337,7 @@ impl History {
             .query_map([], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         let erased = self.erase_rows(conn, &every_row);
+        self.copying.clear();
         crate::catalogue::erase_deleted_rows(conn)?;
         erased?;
         self.paused_for_space = false;
@@ -366,6 +375,7 @@ impl History {
         file_ids.sort_unstable();
         file_ids.dedup();
         let erased = self.erase_rows(conn, &file_ids);
+        self.copying.retain(|_, id| !file_ids.contains(id));
         // The document's name goes from the disk with it, also when its row
         // went before: by housekeeping, or by a forget that failed here.
         crate::catalogue::erase_deleted_rows(conn)?;
@@ -399,6 +409,13 @@ impl History {
         }
         transaction.commit()?;
         outcome
+    }
+
+    /// Whether a restore kept its undo in row `id` at `time` or later.
+    fn restored_since(&self, id: i64, time: Instant) -> bool {
+        self.restored
+            .get(&id)
+            .is_some_and(|restored| *restored >= time)
     }
 
     /// Whether the document of row `id` was heard leaving a place below `folder`
@@ -439,11 +456,7 @@ impl History {
             return Ok(());
         };
         for (_, Kept { id, .. }) in kept_under(conn, path)? {
-            let arrived_since = self
-                .restored
-                .get(&id)
-                .is_some_and(|restored| *restored >= heard);
-            if !arrived_since {
+            if !self.restored_since(id, heard) {
                 self.gone.entry(id).or_insert_with(|| path.to_path_buf());
             }
         }
@@ -634,24 +647,25 @@ impl History {
             return Ok(None);
         }
         let name = object_name()?;
+        self.copying.insert(name.clone(), file_id);
         Ok(Some(VersionToCopy {
             object: self.objects.join(&name),
             name,
             path: path.to_path_buf(),
             metadata,
             reason,
+            judged_at: Instant::now(),
+            saved_at: now_secs(),
         }))
     }
 
-    /// Record a version once its copy was attempted, under the row its path
-    /// has now, if that row records the copied file: a request may have moved
-    /// or forgotten the row during the copy, and another document may have
-    /// taken the path.
+    /// Record a version once its copy was attempted, or remove the copy.
     fn finish_version(
         &mut self,
         version: VersionToCopy,
         copied: std::result::Result<(), Refusal>,
     ) -> Result<SaveOutcome> {
+        let judged_for = self.copying.remove(&version.name);
         if let Err(refusal) = copied {
             let (outcome, why) = match refusal {
                 Refusal::Busy => (SaveOutcome::Busy, "it is busy, try again later"),
@@ -668,41 +682,58 @@ impl History {
         }
         // Also after a refusal: another filesystem was asked first.
         self.support = Support::Ready;
-        let conn = self.conn.as_ref().expect("checked by the caller");
-        let kept = kept_at(conn, &version.path)?.filter(|kept| kept.records(&version.metadata));
-        let Some(file_id) = kept.map(|kept| kept.id) else {
-            let _ = std::fs::remove_file(&version.object);
-            return if version.reason == Reason::BeforeRestore {
-                Err(not_kept_error(
-                    "its versions were forgotten during the copy",
-                ))
-            } else {
-                Ok(SaveOutcome::NotKept)
-            };
+        let recorded = match judged_for {
+            Some(judged_for) => self.record_copy(&version, judged_for),
+            None => Ok(false),
         };
-        if let Err(error) = self.record_version(
-            file_id,
-            &version.path,
-            &version.metadata,
-            &version.name,
-            version.reason,
-        ) {
+        if !matches!(recorded, Ok(true)) {
             // No row leads to the copy, so no forget would reach it.
             let _ = std::fs::remove_file(&version.object);
-            return Err(error);
         }
+        if recorded? {
+            Ok(SaveOutcome::Kept)
+        } else if version.reason == Reason::BeforeRestore {
+            Err(not_kept_error(
+                "its versions were forgotten during the copy",
+            ))
+        } else {
+            Ok(SaveOutcome::NotKept)
+        }
+    }
+
+    /// Record a copy under the row its path has now, if that is the row it was
+    /// `judged_for` or records the copied file: a restore may have put a newer
+    /// file in the row during the copy, and another document may have taken the
+    /// path. Returns whether it was recorded.
+    fn record_copy(&mut self, version: &VersionToCopy, judged_for: i64) -> Result<bool> {
+        let conn = self.conn.as_ref().expect("checked by the caller");
+        let Some(file_id) = kept_at(conn, &version.path)?
+            .filter(|kept| kept.id == judged_for || kept.records(&version.metadata))
+            .map(|kept| kept.id)
+        else {
+            return Ok(false);
+        };
+        let before_restore = version.reason == Reason::BeforeRestore;
+        let overtaken = !before_restore && self.restored_since(file_id, version.judged_at);
+        if overtaken && self.matches_newest_version(file_id, &version.metadata)? {
+            return Ok(false);
+        }
+        // The undo of that restore holds a later state: the copy is dated before.
+        let saved_at = version.saved_at - i64::from(overtaken);
+        self.record_version(file_id, version, saved_at)?;
         self.budget_unchecked = true;
         // The person is about to put one of the older versions back: the next
         // save thins them.
-        if version.reason != Reason::BeforeRestore
-            && let Err(error) = self.prune_file(file_id, store::now_secs())
+        if !before_restore
+            && !overtaken
+            && let Err(error) = self.prune_file(file_id, now_secs())
         {
             log::warn!(
                 "kept a version of {}, but could not thin its older ones: {error:#}",
                 version.path.display()
             );
         }
-        Ok(SaveOutcome::Kept)
+        Ok(true)
     }
 
     /// Call the newest kept version what it is about to become: the way back.
@@ -814,16 +845,10 @@ impl History {
         Ok(id)
     }
 
-    fn record_version(
-        &self,
-        file_id: i64,
-        path: &Path,
-        metadata: &std::fs::Metadata,
-        object: &str,
-        reason: Reason,
-    ) -> Result<()> {
+    fn record_version(&self, file_id: i64, version: &VersionToCopy, saved_at: i64) -> Result<()> {
         let conn = self.conn.as_ref().expect("checked by the caller");
-        let name = path
+        let name = version
+            .path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned());
         conn.execute(
@@ -831,12 +856,12 @@ impl History {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 file_id,
-                now_secs(),
-                metadata.mtime(),
-                metadata.mtime_nsec(),
-                metadata.len() as i64,
-                object,
-                reason.as_str(),
+                saved_at,
+                version.metadata.mtime(),
+                version.metadata.mtime_nsec(),
+                version.metadata.len() as i64,
+                version.name,
+                version.reason.as_str(),
                 name,
             ],
         )?;
