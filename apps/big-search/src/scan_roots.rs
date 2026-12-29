@@ -363,12 +363,12 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir_all(windows.join("Windows")).unwrap();
         std::fs::create_dir_all(windows.join("Program Files")).unwrap();
-        std::fs::create_dir_all(windows.join("Users/Bruno/Documents")).unwrap();
-        std::fs::create_dir_all(windows.join("Users/Bruno/Downloads")).unwrap();
-        std::fs::create_dir_all(windows.join("Users/Bruno/AppData")).unwrap();
+        std::fs::create_dir_all(windows.join("Users/Ana/Documents")).unwrap();
+        std::fs::create_dir_all(windows.join("Users/Ana/Downloads")).unwrap();
+        std::fs::create_dir_all(windows.join("Users/Ana/AppData")).unwrap();
         std::fs::create_dir_all(windows.join("Users/Public/Documents")).unwrap();
         symlink(&windows, home.join("windows")).unwrap();
-        symlink(windows.join("Users/Bruno/AppData"), home.join("programs")).unwrap();
+        symlink(windows.join("Users/Ana/AppData"), home.join("programs")).unwrap();
 
         let roots = resolve_roots_with_mount_classifier(
             std::slice::from_ref(&home),
@@ -376,9 +376,9 @@ mod tests {
             SymlinkPolicy::PersonalLocal,
             |_| MountKind::Local,
         );
-        let docs = std::fs::canonicalize(windows.join("Users/Bruno/Documents")).unwrap();
-        let downloads = std::fs::canonicalize(windows.join("Users/Bruno/Downloads")).unwrap();
-        let appdata = std::fs::canonicalize(windows.join("Users/Bruno/AppData")).unwrap();
+        let docs = std::fs::canonicalize(windows.join("Users/Ana/Documents")).unwrap();
+        let downloads = std::fs::canonicalize(windows.join("Users/Ana/Downloads")).unwrap();
+        let appdata = std::fs::canonicalize(windows.join("Users/Ana/AppData")).unwrap();
         let public_docs = std::fs::canonicalize(windows.join("Users/Public/Documents")).unwrap();
         let win_root = std::fs::canonicalize(&windows).unwrap();
 
