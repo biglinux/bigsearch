@@ -1,31 +1,15 @@
-//! Earlier versions of the person's documents, kept by reflink.
+//! Earlier versions of the documents in the sources, kept as `FICLONE` copies
+//! under the data folder. `shared_history` is what other modules call, `worker`
+//! follows the watcher's events, `store` is the schema, `disk` the copy,
+//! `eligibility` which files earn a version, `departures` renames and deletions,
+//! `retention` what is dropped.
 //!
-//! Saving over a file is, without this, permanent loss: the Rubbish Bin only
-//! covers deletion and the file manager's undo only covers the last operation.
-//! This keeps a copy of a document before each save, cheaply enough to leave on
-//! by default, and stops by itself long before it can fill a disk.
+//! A copy shares the live file's blocks until the next save, which most editors
+//! make through a new file: each superseded version then costs its full size,
+//! which is what the budget counts.
 //!
-//! ## What a version costs
-//!
-//! `FICLONE` makes the filesystem write a second file pointing at the same
-//! blocks; nothing is copied and nothing is charged.
-//!
-//! That is the price of the first version only. Every document editor saves
-//! by writing a temporary file and renaming it over the original, so the file
-//! that comes out shares no block with the version before it, and the earlier
-//! version starts costing its full size. The real bill is the sum of every
-//! superseded version, which is why the budget below is the part that makes this
-//! shippable rather than the clone.
-//!
-//! ## What it never does
-//!
-//! * Never falls back to a physical copy when the clone is refused: on a large
-//!   file that is exactly the disaster the feature exists to avoid.
-//! * Never writes outside `$XDG_DATA_HOME/big-search`. The service runs with
-//!   `ProtectHome=read-only`; putting a version *back* is the file manager's
-//!   job, not this one's.
-//! * Never delays the search. A failure here is a version that does not exist,
-//!   and nothing else.
+//! A refused clone is never replaced by a byte copy, and nothing outside the data
+//! folder is written: putting a version back is the caller's work.
 
 use std::collections::HashMap;
 use std::io;
@@ -61,14 +45,12 @@ use store::{
     parked_from, prepare_store, rows_of_file,
 };
 
-/// Why a version was written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
-    /// The state a document was in before this feature ever saw it.
+    /// The state a document was in before the service watched it.
     Baseline,
-    /// A save the service watched happen.
     Saved,
-    /// The state a document was in just before somebody put an older one back.
+    /// The state a restore is about to overwrite.
     BeforeRestore,
 }
 
@@ -90,47 +72,40 @@ impl Reason {
     }
 }
 
-/// What became of a state offered to the store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SaveOutcome {
     Kept,
-    /// It earns no version, or none can be made of it.
+    /// It earns no version, or the filesystem refused the copy.
     NotKept,
     /// Another program holds the file: a later try may keep it.
     Busy,
 }
 
-// The reason lives in `big-indexd-client`, with the screens that have to turn it
-// into a sentence: one type, one list of reasons, no catch-all arms.
 pub use big_indexd_client::Unavailable;
 
-/// What the store knows about its own ability to work.
+/// Whether versions can be kept here, as far as the store has tried.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Support {
-    /// Nothing has been tried yet: no eligible document has turned up.
+    /// No eligible document has turned up yet.
     Untested,
     Ready,
     Unavailable(Unavailable),
 }
 
-/// One kept version, as a screen needs it.
 #[derive(Clone, Debug)]
 pub struct Version {
     pub id: i64,
     pub saved_at: i64,
     pub size: u64,
     pub reason: Reason,
-    /// The file this version can be read from. Readable by the person, never
-    /// writable: opening it must not let a program save over the version.
+    /// The read-only file holding this version.
     pub object: PathBuf,
-    /// The name the document had when this version was written, when it is not
-    /// the name it has now.
+    /// The document's name when this version was written.
     pub was_named: Option<String>,
 }
 
 /// A document's content as a version records it: `(mtime_s, mtime_ns, size)`.
-/// Nanoseconds, not the seconds the search index keeps: two saves inside one
-/// second are one save to `catalogue::meta_pair`, and here they are two.
+/// Nanoseconds tell two saves within one second apart.
 type DocumentState = (i64, i64, i64);
 
 type StatedVersion = (Version, DocumentState);
@@ -143,20 +118,18 @@ fn state_of(metadata: &std::fs::Metadata) -> DocumentState {
     )
 }
 
-/// A version [`History::prepare_version`] decided to keep, before its copy.
 struct VersionToCopy {
     path: PathBuf,
     object: PathBuf,
     name: String,
     metadata: std::fs::Metadata,
     reason: Reason,
-    /// When the state was judged, as restores are timed and as versions are
-    /// dated.
+    /// Compared with the time of a restore during the copy.
     judged_at: Instant,
     saved_at: i64,
 }
 
-/// Delete a copy somebody asked to forget: its row stays while it is on disk.
+/// Delete a copy. The error keeps its row, so a later forget can try again.
 fn remove_object(object: &Path) -> Result<()> {
     match std::fs::remove_file(object) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => {
@@ -170,8 +143,6 @@ fn not_kept_error(why: &'static str) -> anyhow::Error {
     anyhow::Error::msg(why).context("the current state was not kept")
 }
 
-/// The device holding a file, which a refusal to clone is filed against for
-/// this run.
 #[expect(
     clippy::disallowed_methods,
     reason = "kept: a refusal lasts this run, on one mount"
@@ -180,7 +151,6 @@ fn device(metadata: &std::fs::Metadata) -> u64 {
     metadata.dev()
 }
 
-/// Which documents of a work tree the settings leave to git or Jujutsu.
 #[derive(Clone, Copy)]
 struct GitPolicy {
     skip_repositories: bool,
@@ -189,7 +159,7 @@ struct GitPolicy {
 
 impl GitPolicy {
     /// Whether git or Jujutsu, not this store, looks after `path`. Reads the
-    /// ignore files above it, which another process may hold for a while.
+    /// ignore files above it, which waits while another process holds a lease on one.
     fn keeps_history_of(self, path: &Path) -> bool {
         (self.skip_repositories || self.respect_gitignore)
             && work_tree(path).is_some()
@@ -197,45 +167,37 @@ impl GitPolicy {
     }
 }
 
-/// The versions store.
 pub struct History {
     conn: Option<Connection>,
     objects: PathBuf,
     support: Support,
-    /// Devices already known not to share blocks. One refusal is enough: trying
-    /// again per file on a network folder costs an `open` every time.
+    /// Devices known not to share blocks: trying again costs an `open` per file,
+    /// slow on a network folder.
     hopeless_devices: Vec<u64>,
     budget_bytes: u64,
     keep_versions: u32,
     keep_days: u32,
-    /// Set when space ran out. The screen says so instead of showing an empty
-    /// list, and the next successful eviction clears it.
+    /// Set when space ran out, cleared by the next successful eviction.
     paused_for_space: bool,
     /// A version was written since the budget was last enforced. Enforcing it
-    /// sums the whole `versions` table, so it runs once per housekeeping turn
-    /// rather than per version.
+    /// sums the whole `versions` table, so housekeeping does it once per turn.
     budget_unchecked: bool,
     git: GitPolicy,
-    /// When this run of the service opened the store, in the nanoseconds
-    /// [`born`] counts in: a file born before it may have reached its path
-    /// while nothing watched.
+    /// When this run opened the store, in the nanoseconds [`born`] counts in: a
+    /// file born before it may have reached its path while nothing watched.
     started_at: i64,
-    /// Rows whose document was heard leaving its path, until a file is heard
-    /// or kept there. A file that arrives with no row of its own is the same
-    /// document saved again, as an editor that deletes first saves it.
+    /// Rows whose document was heard leaving its path, until a file is heard or
+    /// kept there: an editor may delete the original before it saves.
     gone: HashMap<i64, Departure>,
-    /// When a restore last kept its undo in each row.
     restored: HashMap<i64, Instant>,
-    /// The row each copy under way was judged for, by the copy's name, until a
-    /// forget erases that row, whose id a new one may be given.
+    /// The row each copy under way was judged for, by the copy's name. A forget
+    /// that erases the row removes the entry, since SQLite may reuse its id.
     copying: HashMap<String, i64>,
 }
 
 impl History {
-    /// Open the store, or a disabled one when the person turned it off.
-    ///
-    /// Never fails outward: a store that cannot be opened is a feature that does
-    /// nothing, not a service that stops.
+    /// Open the store. One that is turned off or cannot be opened is returned
+    /// disabled, so the service runs without versions.
     pub fn open(settings: &big_search_config::FileHistory) -> Self {
         let objects = crate::paths::history_dir().join("objects");
         let store = |conn, support, budget_bytes| Self {
@@ -297,15 +259,10 @@ impl History {
         self.paused_for_space
     }
 
-    /// Throw away everything ever kept.
+    /// Erase every version, those of a store turned off too.
     ///
-    /// Objects first, rows second: a `DELETE` needs metadata space too, and if
-    /// this is running because the disk is full, the objects are what frees it.
-    /// A crash in between leaves rows without objects, which the orphan sweep
-    /// removes on the next start.
-    ///
-    /// A store turned off still holds what it kept before, so it is erased from
-    /// disk: the database files and the whole objects directory.
+    /// Objects go before rows: on a full disk a `DELETE` needs the space they
+    /// free, and the start's orphan sweep removes the rows a crash leaves behind.
     pub(crate) fn forget_everything(&mut self) -> Result<()> {
         let Some(conn) = &self.conn else {
             match std::fs::remove_dir_all(&self.objects) {
@@ -373,15 +330,15 @@ impl History {
         file_ids.dedup();
         let erased = self.erase_rows(conn, &file_ids);
         self.copying.retain(|_, id| !file_ids.contains(id));
-        // The document's name goes from the disk with it, also when its row
-        // went before: by housekeeping, or by a forget that failed here.
+        // Also when the rows went before, by housekeeping or by a forget that
+        // failed here: the document's name must leave the disk too.
         sqlite::erase_deleted_rows(conn)?;
         erased
     }
 
-    /// Delete these rows with their versions: the objects first, as
-    /// [`Self::forget_everything`] explains. A copy that cannot be deleted
-    /// keeps its rows, keeps none of the others back, and is the error returned.
+    /// Delete these rows with their versions, objects first as in
+    /// [`Self::forget_everything`]. A copy that cannot be deleted keeps its row and
+    /// is the error returned, once the others are erased.
     fn erase_rows(&self, conn: &Connection, file_ids: &[i64]) -> Result<()> {
         let mut outcome = Ok(());
         let transaction = conn.unchecked_transaction()?;
@@ -409,8 +366,7 @@ impl History {
     }
 
     /// Every version of the document that answers for `spellings`
-    /// ([`first_stored`]), newest first, each with the state it holds; and its
-    /// spelling.
+    /// ([`first_stored`]), newest first with the state it holds, and its spelling.
     fn kept_versions<'a>(
         &self,
         spellings: &'a [impl AsRef<Path>],
@@ -442,7 +398,7 @@ impl History {
         Ok(Some((path, versions)))
     }
 
-    /// Why no version of this file is kept now, whatever it holds.
+    /// Why no version of this file can be kept now, whatever it holds.
     fn refusal(&self, metadata: &std::fs::Metadata, reason: Reason) -> Option<&'static str> {
         if self.conn.is_none() {
             return Some("versions are turned off");
@@ -450,16 +406,14 @@ impl History {
         if self.hopeless_devices.contains(&device(metadata)) {
             return Some("this disk cannot share blocks");
         }
-        // The baseline is allowed even when space is short: it shares the live
-        // file's blocks and costs no data.
+        // A baseline shares the live file's blocks, so it is kept even when space
+        // is short.
         (reason != Reason::Baseline && self.paused_for_space)
             .then_some("the disk is short of space")
     }
 
-    /// Everything before the copy: whether the state of `path`, a file nothing
-    /// refuses ([`Self::refusal`]), earns a version, and the object it will be
-    /// copied to. `kept` is the row at `path`. `None` when the state is kept
-    /// already.
+    /// Decide whether the state of `path`, whose row is `kept`, earns a version,
+    /// and name the object to copy it to. `None` when the state is kept already.
     fn prepare_version(
         &mut self,
         path: &Path,
@@ -474,11 +428,7 @@ impl History {
             self.restored.insert(file_id, Instant::now());
         }
         if self.matches_newest_version(file_id, &metadata)? {
-            // The state is already kept, so there is nothing to clone. But when
-            // the file manager is about to write an older version over this one,
-            // *this* row is the undo, and thinning would drop it as an ordinary
-            // save minutes later. Marking it is what keeps the promise the
-            // confirmation dialog makes.
+            // Thinning spares the undo of a restore.
             if reason == Reason::BeforeRestore {
                 self.mark_newest_as_the_undo(file_id)?;
             }
@@ -497,7 +447,7 @@ impl History {
         }))
     }
 
-    /// Record a version once its copy was attempted, or remove the copy.
+    /// Record a version whose copy was attempted, or remove the copy.
     fn finish_version(
         &mut self,
         version: VersionToCopy,
@@ -518,7 +468,7 @@ impl History {
                 Ok(outcome)
             };
         }
-        // Also after a refusal: another filesystem was asked first.
+        // Replaces an earlier refusal, which was about another filesystem.
         self.support = Support::Ready;
         let recorded = match judged_for {
             Some(judged_for) => self.record_copy(&version, judged_for),
@@ -540,9 +490,8 @@ impl History {
     }
 
     /// Record a copy under the row its path has now, if that is the row it was
-    /// `judged_for` or records the copied file: a restore may have put a newer
-    /// file in the row during the copy, and another document may have taken the
-    /// path. Returns whether it was recorded.
+    /// `judged_for` or records the copied file: during the copy a restore may have
+    /// put a newer file in the row, or another document may have taken the path.
     fn record_copy(&mut self, version: &VersionToCopy, judged_for: i64) -> Result<bool> {
         let conn = self.conn.as_ref().expect("checked by the caller");
         let Some(file_id) = kept_at(conn, &version.path)?
@@ -560,8 +509,8 @@ impl History {
         let saved_at = version.saved_at - i64::from(overtaken);
         self.record_version(file_id, version, saved_at)?;
         self.budget_unchecked = true;
-        // The person is about to put one of the older versions back: the next
-        // save thins them.
+        // A restore is about to read one of the older versions: the next save
+        // thins them.
         if !before_restore
             && !overtaken
             && let Err(error) = self.prune_file(file_id, now_secs())
@@ -574,7 +523,6 @@ impl History {
         Ok(true)
     }
 
-    /// Call the newest kept version what it is about to become: the way back.
     fn mark_newest_as_the_undo(&self, file_id: i64) -> Result<()> {
         let Some(conn) = &self.conn else {
             return Ok(());
@@ -588,7 +536,6 @@ impl History {
         Ok(())
     }
 
-    /// Whether this document is already kept as it stands.
     fn matches_newest_version(&self, file_id: i64, metadata: &std::fs::Metadata) -> Result<bool> {
         let Some(conn) = &self.conn else {
             return Ok(true);
@@ -604,15 +551,14 @@ impl History {
         Ok(newest == Some(state_of(metadata)))
     }
 
-    /// The catalogue entries no version holds yet: a document whose newest
-    /// version has the catalogue's `(mtime, size)` is left out. Seconds, as the
-    /// catalogue keeps them: a change at the same size within the second of the
-    /// last version waits for the document's next event.
+    /// The catalogue entries whose newest version has another `(mtime, size)`, or
+    /// that have none. Times are in seconds, as the catalogue keeps them: a second
+    /// save of the same size within one second waits for the next event.
     pub fn unkept(&self, entries: Vec<(PathBuf, i64, u64)>) -> Vec<PathBuf> {
         let Some(conn) = &self.conn else {
             return Vec::new();
         };
-        // One read transaction for the page rather than one per document.
+        // One read transaction for the page instead of one per document.
         let read = conn.unchecked_transaction();
         let newest = conn.prepare_cached(
             "SELECT v.mtime_s, v.size FROM files f JOIN versions v ON v.file_id = f.id
@@ -637,9 +583,8 @@ impl History {
             .collect()
     }
 
-    /// Find or create the row for this document: `kept`, the row at its path,
-    /// unless it records another file that arrived unheard, which parks it
-    /// (DESIGN.md, section 11).
+    /// Find or create the row for this document. `kept`, the row at its path, is
+    /// parked when it records another file that arrived unheard.
     fn upsert_file(
         &self,
         path: &Path,
@@ -656,9 +601,8 @@ impl History {
                     || (kept.missing_since.is_none()
                         && born.is_none_or(|born| born >= self.started_at)) =>
             {
-                // Only on a change: an UPDATE that rewrites the same values
-                // still writes the page to the WAL, and every save passes
-                // through here.
+                // An UPDATE that rewrites the same values still writes the page to the
+                // WAL, and every save passes through here.
                 conn.execute(
                     "UPDATE files SET fs = ?2, ino = ?3, born = ?4, missing_since = NULL
                       WHERE id = ?1 AND (fs IS NOT ?2 OR ino IS NOT ?3 OR born IS NOT ?4
@@ -706,10 +650,8 @@ impl History {
         Ok(())
     }
 
-    /// A refusal by the filesystem, filed against whatever it is really about.
     fn note_refusal(&mut self, metadata: &std::fs::Metadata, refusal: Refusal) {
         match refusal {
-            // The whole device cannot do this. One answer for every file on it.
             Refusal::Device(reason) => {
                 self.hopeless_devices.push(device(metadata));
                 if self.support == Support::Untested {
@@ -717,9 +659,8 @@ impl History {
                     log::info!("file history is not available here: {}", reason.as_str());
                 }
             }
-            // This one file cannot be cloned (`nodatacow`, an immutable flag,
-            // a file being executed), or not now. Everything else on the disk
-            // still can.
+            // This file cannot be cloned (`nodatacow`, an immutable flag, a file
+            // being executed), or not now; others on the device can.
             Refusal::File | Refusal::Busy => {}
             Refusal::OutOfSpace => self.paused_for_space = true,
         }

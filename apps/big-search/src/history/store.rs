@@ -1,8 +1,8 @@
-//! The store on disk: its directory, the SQLite schema, catalogue rows looked
-//! up by path, and the names of the objects versions are copied to.
+//! The versions store on disk: its folder, the SQLite schema, rows looked up by
+//! path, and the names of the objects versions are copied to.
 //!
-//! `files` holds one row per document, keyed by its UTF-8 path, or by none
-//! once parked; `versions` holds one row per kept copy, pointing at an object
+//! `files` holds one row per document, keyed by its UTF-8 path, or without a key
+//! once parked. `versions` holds one row per version, pointing at an object
 //! under `objects/`.
 
 use std::collections::HashMap;
@@ -18,16 +18,14 @@ use super::disk::FileIdentity;
 use crate::epoch::now_secs;
 use crate::sqlite::{self, subtree_range};
 
-/// Whether this is a live session, where nothing survives the reboot: the root
-/// is an overlay.
+/// Whether this is a live session, whose root is an overlay that nothing
+/// outlives.
 pub(super) fn is_live_session() -> bool {
     crate::mounts::mount_for(Path::new("/")).is_some_and(|mount| mount.fstype == "overlay")
 }
 
-/// The store's own directory, with the marker that keeps it out of backups.
-///
-/// `CACHEDIR.TAG` is what `rsync --exclude-caches`, borg and Deja Dup read.
-/// Without it every backup would carry ten versions of every document.
+/// Create the store's folder with a `CACHEDIR.TAG`, which keeps the versions out
+/// of the backups of `rsync --exclude-caches`, borg and Deja Dup.
 pub(super) fn prepare_store(objects: &Path) -> Result<()> {
     std::fs::create_dir_all(objects).with_context(|| format!("create {}", objects.display()))?;
     let tag = crate::paths::history_dir().join("CACHEDIR.TAG");
@@ -61,8 +59,8 @@ const FILES_COLUMNS: &str = "(
 /// takes the next one.
 const FORMAT: u32 = 1;
 
-/// The store at `path`, created or brought to [`FORMAT`]. One in a newer format
-/// is left as it is, and the error is an [`sqlite::OtherFormat`].
+/// The store at `path`, created or brought to [`FORMAT`]. A newer format is left
+/// untouched, with an [`sqlite::OtherFormat`] error.
 pub(super) fn open_store(path: &Path) -> Result<Connection> {
     let conn = sqlite::open_store(path, Duration::from_secs(1))?;
     let found: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -95,10 +93,10 @@ pub(super) fn open_store(path: &Path) -> Result<Connection> {
         CREATE INDEX IF NOT EXISTS idx_versions_age ON versions(saved_at);
         "
     ))?;
-    // Stores whose rows recorded `st_dev`, which btrfs draws anew at each
-    // mount, and needed a key. SQLite lifts a column's not-null constraint
-    // only by rebuilding the table, with foreign keys off, which it ignores
-    // inside a transaction.
+    // Stores before the number recorded `st_dev`, which btrfs draws anew at each
+    // mount, and required a key. SQLite lifts a not-null constraint only by
+    // rebuilding the table with foreign keys off, a pragma it ignores inside a
+    // transaction.
     let records_dev: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('files') WHERE name = 'dev')",
         [],
@@ -116,9 +114,8 @@ pub(super) fn open_store(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-/// The filesystem of each keyed row's folder, by row id: where its document
-/// was kept. A folder that is gone or cannot be read leaves its rows none,
-/// to be found by key alone.
+/// The filesystem of each keyed row's folder, by row id. A row whose folder
+/// cannot be read is left out, to be found by its key alone.
 fn filesystems_of_keys(conn: &Connection) -> Result<Vec<(i64, i64)>> {
     let keys: Vec<(i64, String)> = conn
         .prepare("SELECT id, current_path FROM files WHERE current_path IS NOT NULL")?
@@ -142,8 +139,6 @@ fn filesystems_of_keys(conn: &Connection) -> Result<Vec<(i64, i64)>> {
     Ok(filesystems)
 }
 
-/// Rebuild `files` in the current columns, each row's filesystem from
-/// `filesystems`, in one transaction.
 fn rebuild_files(conn: &Connection, filesystems: &[(i64, i64)]) -> Result<()> {
     let transaction = conn.unchecked_transaction()?;
     transaction.execute_batch(&format!(
@@ -164,10 +159,9 @@ fn rebuild_files(conn: &Connection, filesystems: &[(i64, i64)]) -> Result<()> {
     Ok(())
 }
 
-/// Take `file_id`'s key away for good, keeping it as the place the row was
-/// parked from, and count its document missing from now, if it was not
-/// already: a forget through that place erases it, or the missing sweep
-/// expires it.
+/// Take the key of `file_id` away, recorded as the place it was parked from,
+/// and count its document missing from now if it was not already. A forget
+/// through that place erases the row, else the missing sweep expires it.
 pub(super) fn park(conn: &Connection, file_id: i64) -> Result<()> {
     conn.execute(
         "UPDATE files SET parked_from = current_path, current_path = NULL,
@@ -178,7 +172,6 @@ pub(super) fn park(conn: &Connection, file_id: i64) -> Result<()> {
     Ok(())
 }
 
-/// The parked rows taken from any of `keys`.
 pub(super) fn parked_from(conn: &Connection, keys: &[&Path]) -> Result<Vec<i64>> {
     let mut statement = conn.prepare("SELECT id FROM files WHERE parked_from = ?1")?;
     let mut parked = Vec::new();
@@ -190,16 +183,13 @@ pub(super) fn parked_from(conn: &Connection, keys: &[&Path]) -> Result<Vec<i64>>
     Ok(parked)
 }
 
-/// Move each `from`'s catalogue row to its `to`, in the caller's transaction.
+/// Move each row at `from` to its `to`, in the caller's transaction.
 ///
-/// When `to` has a row of its own (`mv a.md b.md` over a document with
-/// history), its versions join `from`'s: they hold what the rename overwrote.
-/// Left alone, the unique path would refuse the move, and `from`'s row would
-/// expire with every version in it. A row whose document was found gone, or
-/// heard leaving (`gone`), is parked instead: at `to` it held nothing the
-/// rename overwrote. One found gone at `from` moves only when `settled` gives
-/// the `missing_since` it takes at `to`, not with another file that arrived
-/// there.
+/// The versions of a row already at `to` join it, since they hold what the
+/// rename overwrote. That row is parked instead when its document was found gone
+/// or heard leaving (`gone`). A row found gone at `from` moves only when
+/// `settled` gives the `missing_since` it takes, else it is parked: what arrived
+/// is another file.
 pub(super) fn follow_renames<'a>(
     conn: &rusqlite::Transaction<'_>,
     moves: impl IntoIterator<Item = (&'a Path, &'a Path)>,
@@ -239,7 +229,6 @@ pub(super) fn follow_renames<'a>(
     Ok(())
 }
 
-/// Give `rows`' versions to the row `into` and delete those rows.
 pub(super) fn join_rows(conn: &Connection, into: i64, rows: &[i64]) -> Result<()> {
     for &row in rows.iter().filter(|&&row| row != into) {
         conn.execute(
@@ -251,10 +240,10 @@ pub(super) fn join_rows(conn: &Connection, into: i64, rows: &[i64]) -> Result<()
     Ok(())
 }
 
-/// Where `path`, at `from` or below it, is once `from` is renamed to `to`.
+/// Where `path` is once `from` is renamed to `to`, if it is `from` or below it.
 pub(super) fn path_after_rename(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
     let below = path.strip_prefix(from).ok()?;
-    // Joining an empty path would ask for a folder: `to/`.
+    // Joining an empty path would add a slash, which asks for a folder.
     Some(if below.as_os_str().is_empty() {
         to.to_path_buf()
     } else {
@@ -262,7 +251,6 @@ pub(super) fn path_after_rename(path: &Path, from: &Path, to: &Path) -> Option<P
     })
 }
 
-/// The rows at `path` or below it, with their keys.
 pub(super) fn kept_under(conn: &Connection, path: &Path) -> Result<Vec<(PathBuf, Kept)>> {
     let Some(key) = path.to_str() else {
         return Ok(Vec::new());
@@ -282,8 +270,8 @@ pub(super) fn kept_under(conn: &Connection, path: &Path) -> Result<Vec<(PathBuf,
     .map_err(Into::into)
 }
 
-/// The rows recorded for the file with this `(fs, ino, born)`, parked ones
-/// included. A row or a file without a birth time matches on `(fs, ino)` alone.
+/// The rows recorded for this file, parked ones included. A row or a file
+/// without a birth time matches on `(fs, ino)` alone.
 pub(super) fn rows_of_file(conn: &Connection, (fs, ino, born): FileIdentity) -> Result<Vec<i64>> {
     conn.prepare(
         "SELECT id FROM files
@@ -294,13 +282,14 @@ pub(super) fn rows_of_file(conn: &Connection, (fs, ino, born): FileIdentity) -> 
     .map_err(Into::into)
 }
 
-/// A row as the decision about the file at its key needs it.
+/// The parts of a row that decide whose file is at its key.
 #[derive(PartialEq, Eq)]
 pub(super) struct Kept {
     pub(super) id: i64,
     ino: Option<i64>,
     born: Option<i64>,
-    /// When the missing sweep found no file at the key, cleared by a save.
+    /// When the missing sweep found no file at the key, or [`BEHIND_LINK`].
+    /// Cleared by a save.
     pub(super) missing_since: Option<i64>,
 }
 
@@ -314,10 +303,9 @@ impl Kept {
         })
     }
 
-    /// Whether the row records this file. At one path the inode number and
-    /// birth time tell files apart without the filesystem, whose `f_fsid` is
-    /// a device number on XFS and may change across boots. A row or a file
-    /// without a birth time matches on the inode number alone.
+    /// Whether the row records this file. The filesystem is left out: `f_fsid` is a
+    /// device number on XFS and may change across boots. A row or a file without a
+    /// birth time matches on the inode number alone.
     pub(super) fn records(&self, metadata: &std::fs::Metadata) -> bool {
         let born = super::born(metadata);
         self.ino == Some(metadata.ino().cast_signed())
@@ -325,8 +313,7 @@ impl Kept {
     }
 }
 
-/// The row kept under `path`, if any; none for a path that is not UTF-8,
-/// as [`file_id_for_path`] explains.
+/// The row kept under `path`; see [`file_id_for_path`] for a path not in UTF-8.
 pub(super) fn kept_at(conn: &Connection, path: &Path) -> Result<Option<Kept>> {
     let Some(key) = path.to_str() else {
         return Ok(None);
@@ -340,7 +327,6 @@ pub(super) fn kept_at(conn: &Connection, path: &Path) -> Result<Option<Kept>> {
         .optional()?)
 }
 
-/// Every row with its key, none for a parked one.
 pub(super) fn all_rows(conn: &Connection) -> Result<Vec<(Option<String>, Kept)>> {
     conn.prepare("SELECT id, current_path, ino, born, missing_since FROM files")?
         .query_map([], |row| Ok((row.get("current_path")?, Kept::read(row)?)))?
@@ -348,8 +334,8 @@ pub(super) fn all_rows(conn: &Connection) -> Result<Vec<(Option<String>, Kept)>>
         .map_err(Into::into)
 }
 
-/// The row for `path`. Rows are keyed by UTF-8 text, so a path that is not
-/// UTF-8 has none: a lossy key would name a different file.
+/// The row for `path`. A path that is not UTF-8 has none: a lossy key would name
+/// a different file.
 pub(super) fn file_id_for_path(conn: &Connection, path: &Path) -> Result<Option<i64>> {
     let Some(key) = path.to_str() else {
         return Ok(None);
@@ -363,9 +349,8 @@ pub(super) fn file_id_for_path(conn: &Connection, path: &Path) -> Result<Option<
         .optional()?)
 }
 
-/// The `missing_since` of a row whose key leads through a link. No grace period
-/// runs from it: the sweep that finds the link removed, or the row parked,
-/// starts one.
+/// The `missing_since` of a row whose key leads through a link. Its grace period
+/// starts when a sweep finds the link removed, or when the row is parked.
 pub(super) const BEHIND_LINK: i64 = i64::MAX;
 
 /// The row that answers for a document named by `spellings`, with its spelling:
@@ -401,10 +386,8 @@ pub(super) fn first_stored<'a>(
     Ok(missing.or(behind_link))
 }
 
-/// A name for one object: two hex characters of directory, then the rest.
-///
-/// Named after nothing in the document, because the document will be renamed and
-/// the object must not have to follow.
+/// A random name for one object, two hex characters of folder and the rest. It
+/// holds nothing of the document, whose renames the object does not follow.
 pub(super) fn object_name() -> Result<String> {
     let mut bytes = [0u8; 16];
     // SAFETY: `getrandom` writes at most `len` bytes into the buffer given.

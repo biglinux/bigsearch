@@ -1,27 +1,21 @@
-//! How the store stays small: one document's versions thinned by age, the
-//! budget across every document, and objects a crash left behind.
-//!
-//! `History::finish_version` thins a document after each version it keeps;
-//! the worker in `super::worker` enforces the budget and gives space back
-//! during housekeeping.
+//! How the store stays small: a document's versions thinned by age and count,
+//! the budget across every document, and the objects a crash left behind. When
+//! a missing document's versions expire is decided in `super::worker`.
 
 use anyhow::{Context, Result};
 use rusqlite::params;
 
 use super::{History, Reason};
 
-/// Most of the budget one document may hold.
-///
-/// Without it, one large file saved ten times in a day owns the whole history
-/// and evicts the small letter somebody actually wanted back. Age alone is the
-/// wrong yardstick when sizes differ a thousandfold.
+/// Most of the budget one document may hold: a large file saved ten times in a
+/// day would otherwise evict every small document's versions.
 const MAX_BUDGET_SHARE_PERCENT: u64 = 10;
 
 const HOUR: i64 = 60 * 60;
 const DAY: i64 = 24 * HOUR;
 
-/// The rows that actually cost space: every version except the newest of its
-/// document, which shares the live file's blocks.
+/// The versions that cost space: all but the newest of each document, which
+/// shares the live file's blocks.
 const NOT_THE_NEWEST: &str = "v.id <> (SELECT id FROM versions
                                         WHERE file_id = v.file_id
                                         ORDER BY saved_at DESC, id DESC LIMIT 1)";
@@ -29,11 +23,9 @@ const NOT_THE_NEWEST: &str = "v.id <> (SELECT id FROM versions
 impl History {
     /// Thin one document's versions by time, then by count.
     ///
-    /// Ten presses of Ctrl+S in five minutes are ten nearly identical versions,
-    /// and keeping "the newest ten" would throw away yesterday's, the one that
-    /// mattered. So: the last day keeps one per clock hour, this week one per
-    /// day, then one per week. The hours take at most half of the count, or a day
-    /// of work would push out the days before it.
+    /// The last day keeps one per clock hour, the last week one per day, then one
+    /// per week. The hours take at most half of the count, or a day of work would
+    /// push out the days before it.
     pub(super) fn prune_file(&self, file_id: i64, now: i64) -> Result<()> {
         let Some(conn) = &self.conn else {
             return Ok(());
@@ -54,35 +46,25 @@ impl History {
             })?
             .collect::<rusqlite::Result<_>>()?;
         let oldest_index = rows.len().saturating_sub(1);
-        // Age counts from the save that replaced a version, not from the one
-        // that made it: the text of a letter untouched for a year is the only
-        // way back the moment somebody saves over it.
+        // Age counts from the save that replaced a version: the text of a letter
+        // untouched for a year is its only way back once somebody saves over it.
         let mut replaced_at = now;
 
         for (index, (id, saved_at, object, reason)) in rows.into_iter().enumerate() {
-            // The newest is never dropped, whatever its age: a document nobody
-            // has touched in a year still deserves the one version it has.
             let newest = index == 0;
-            // Nor is the state the document was in before this feature ever saw
-            // it. Thinning by time would drop it the moment somebody saves, and
-            // it is the only copy of what they started from ("como estava antes
-            // de eu mexer" is the whole point). Age still retires it.
-            //
-            // The protection keys on the oldest row, whatever its reason: a
-            // document created while the service is watching earns its first
-            // version from the watcher, which calls that a save, and that covers
-            // most files.
+            // The oldest row is the only copy of what the person started from, so
+            // only age retires it. A document created while the service runs has
+            // a `Saved` row there, not a `Baseline`.
             let first_ever = index == oldest_index;
-            // Nor the state just before a restore: the restore dialog promises it
-            // stays as the undo, and hourly thinning would drop it.
+            // The restore dialog promises that this state can be put back.
             let is_the_undo = Reason::parse(&reason) == Reason::BeforeRestore;
             let bucket = time_bucket(now, saved_at);
             let too_old = replaced_at < oldest_allowed;
             replaced_at = saved_at;
-            // Not one of a clock set back since, whose date is to come.
+            // A clock set back since leaves versions dated in the future.
             let of_last_day = (0..DAY).contains(&(now - saved_at));
-            // Yesterday's last version already stands for its day: as one of the
-            // hours, today's would push it out before it is a day old.
+            // Yesterday's last version already stands for its day: counted as one
+            // of the hours, today's would push it out before it is a day old.
             let ends_its_day = of_last_day
                 && saved_at / DAY != now / DAY
                 && !seen_buckets.contains(&day_bucket(saved_at));
@@ -108,9 +90,8 @@ impl History {
         self.drop_versions(&dropped)
     }
 
-    /// Versions to drop because one document holds more than its share of the
-    /// budget: all but its three newest. The first pass of keeping the store
-    /// inside its budget; [`Self::over_budget`] is the second.
+    /// Versions to drop because their document holds more than its share of the
+    /// budget: all but its three newest. Runs before [`Self::over_budget`].
     pub(super) fn budget_hogs(&self) -> Result<Vec<(i64, String)>> {
         let Some(conn) = &self.conn else {
             return Ok(Vec::new());
@@ -119,8 +100,6 @@ impl History {
             return Ok(Vec::new());
         }
         let share = self.budget_bytes / 100 * MAX_BUDGET_SHARE_PERCENT;
-        // Same accounting as `total_bytes`: what a document costs is what it
-        // holds beyond its newest version.
         let hogs: Vec<i64> = conn
             .prepare(&format!(
                 "SELECT v.file_id FROM versions v
@@ -144,7 +123,6 @@ impl History {
         Ok(dropped)
     }
 
-    /// The oldest versions to drop so the store fits its budget again.
     pub(super) fn over_budget(&self) -> Result<Vec<(i64, String)>> {
         if self.conn.is_none() || self.budget_bytes == 0 {
             return Ok(Vec::new());
@@ -166,13 +144,8 @@ impl History {
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    /// What the store actually costs, in bytes.
-    ///
-    /// The newest version of each document is left out of the count. A clone
-    /// shares the live file's blocks, so the newest version costs nothing until
-    /// the document is saved again; what costs is every version that has been
-    /// superseded. Counting the whole sum would have the budget evicting
-    /// versions that are free.
+    /// What the store costs in bytes: the size of every version but the newest of
+    /// each document, which costs nothing until the document is saved again.
     pub(super) fn total_bytes(&self) -> Result<u64> {
         let Some(conn) = &self.conn else {
             return Ok(0);
@@ -185,8 +158,7 @@ impl History {
         Ok(total.max(0) as u64)
     }
 
-    /// The versions replaced longest ago, enough of them to cover `bytes`, in one
-    /// query rather than a full-table sum per version evicted.
+    /// The versions replaced longest ago, enough of them to cover `bytes`.
     pub(super) fn oldest_versions_totaling(&self, bytes: u64) -> Result<Vec<(i64, String)>> {
         let Some(conn) = &self.conn else {
             return Ok(Vec::new());
@@ -218,7 +190,8 @@ impl History {
         Ok(chosen)
     }
 
-    /// Remove versions: the objects first, then the rows.
+    /// Remove versions, objects first: a crash in between leaves rows that
+    /// [`Self::sweep_orphans`] removes.
     pub(super) fn drop_versions(&self, versions: &[(i64, String)]) -> Result<()> {
         let Some(conn) = &self.conn else {
             return Ok(());
@@ -230,13 +203,12 @@ impl History {
         Ok(())
     }
 
-    /// Throw away objects nobody claims and rows whose object is gone.
+    /// Remove objects without a row, which a crash between the clone and its row
+    /// leaves, and rows whose object is gone.
     ///
-    /// A crash between the clone and the row leaves a file holding disk space
-    /// that nothing else would ever free. The shards' listings answer both
-    /// questions: a lookup per version costs seconds of a cold disk at every
-    /// start. A shard that cannot be listed stops the sweep, since its versions
-    /// would otherwise read as gone.
+    /// Listing the shards answers both: a lookup per version costs seconds on a
+    /// cold disk. A shard that cannot be listed stops the sweep, since its versions
+    /// would read as gone.
     pub(crate) fn sweep_orphans(&mut self) -> Result<()> {
         let Some(conn) = &self.conn else {
             return Ok(());
@@ -277,12 +249,9 @@ impl History {
     }
 }
 
-/// Which coarse slot in time a version falls in, so only one is kept per slot.
-///
-/// Clock hours for the last day, days this week, weeks after that: fixed slots,
-/// since one that moved with `now` would be shared with each new save. Older
-/// versions are worth keeping further apart: nobody wants the eleven o'clock and
-/// the noon copies of something they wrote three weeks ago.
+/// The slot of time a version falls in, one version kept per slot: clock hours
+/// for the last day, days for the last week, then weeks. Slots are fixed, since
+/// one that moved with `now` would be shared with each new save.
 fn time_bucket(now: i64, saved_at: i64) -> i64 {
     let age = now - saved_at;
     if age < DAY {
@@ -302,8 +271,6 @@ fn day_bucket(saved_at: i64) -> i64 {
 mod tests {
     use super::*;
 
-    /// Ten saves in five minutes share one slot, so they cannot push out
-    /// yesterday's version, which sits in a slot of its own.
     #[test]
     fn save_burst_keeps_yesterday() {
         let now = 1_800_000_000 + HOUR / 2;
@@ -317,22 +284,17 @@ mod tests {
         assert_ne!(buckets[0], yesterday);
     }
 
-    /// Older versions are kept further apart: hours today, days this week,
-    /// weeks after that.
     #[test]
     fn versions_thin_out_with_age() {
         let now = 1_800_000_000;
-        // Two saves three hours ago and two hours ago are different slots.
         assert_ne!(
             time_bucket(now, now - 3 * HOUR),
             time_bucket(now, now - 2 * HOUR)
         );
-        // Two saves an hour apart, three days ago, are the same slot.
         assert_eq!(
             time_bucket(now, now - 3 * DAY),
             time_bucket(now, now - 3 * DAY - HOUR)
         );
-        // Two saves a day apart, three weeks ago, are the same slot.
         assert_eq!(
             time_bucket(now, now - 21 * DAY),
             time_bucket(now, now - 21 * DAY - DAY)

@@ -1,5 +1,5 @@
 //! Documents that leave the path their versions are kept under: deleted,
-//! renamed, or taken away by an editor that puts the new state in their place.
+//! renamed, or replaced by an editor that writes the new state in their place.
 use super::History;
 use super::disk::FileIdentity;
 use super::eligibility::eligible_name;
@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-/// A document heard leaving its path.
+/// When a document was heard leaving its path.
 pub(super) struct Departure {
     /// What was heard leaving: the document or a folder above it.
     pub(super) left: PathBuf,
@@ -35,17 +35,16 @@ impl History {
             .is_some_and(|departure| departure.left != folder && departure.left.starts_with(folder))
     }
 
-    /// How late the document of a row left its path, to compare two rows: one
-    /// known behind a link last, then by when it was heard leaving, then by when
-    /// it was found gone.
+    /// Sorts rows by how late their document left its path: when it was heard
+    /// leaving, else when it was found gone. One known behind a link sorts last.
     pub(super) fn departure_order(&self, kept: &Kept) -> (bool, Option<Instant>, Option<i64>) {
         let heard = self.gone.get(&kept.id).map(|departure| departure.heard);
         let behind_link = kept.missing_since == Some(BEHIND_LINK);
         (behind_link, heard, kept.missing_since)
     }
 
-    /// The rows a rename moves, each with the path its file would be at; and
-    /// those already at its destination or below it.
+    /// The rows a rename moves, each with its path after the rename, and the rows
+    /// already at the destination or below it.
     pub(super) fn rows_met_by_rename(
         &self,
         from: &Path,
@@ -62,9 +61,9 @@ impl History {
         Ok((moved, at_destination.collect()))
     }
 
-    /// Note that what was at `path`, a document or a folder of them, left it.
-    /// `heard` is when: a row a restore kept its undo in since then belongs
-    /// to a document that arrived meanwhile.
+    /// Note that what was at `path`, a document or a folder of them, left it at
+    /// `heard`. A row in which a restore kept its undo since then belongs to a
+    /// document that arrived meanwhile.
     pub fn note_gone(&mut self, path: &Path, heard: Instant) -> Result<()> {
         let Some(conn) = &self.conn else {
             return Ok(());
@@ -80,10 +79,10 @@ impl History {
         Ok(())
     }
 
-    /// [`super::SharedHistory::note_rename`], given the `missing_since` that the disk
-    /// says of the [`Self::rows_met_by_rename`]: none for one whose own file
-    /// arrived, [`BEHIND_LINK`] for one whose path leads through a link. A row
-    /// saved since it was read is for another file than the disk was asked of.
+    /// [`super::SharedHistory::note_rename`], given the `missing_since` each of the
+    /// [`Self::rows_met_by_rename`] takes: none when its own file arrived,
+    /// [`BEHIND_LINK`] when its path leads through a link. A row changed since it
+    /// was `observed` is ignored: the disk was asked about another file.
     pub(super) fn note_rename(
         &mut self,
         from: &Path,
@@ -112,10 +111,10 @@ impl History {
                 Some((kept.id, path, moved))
             })
             .collect();
-        // One deleted before its folder moved is not in the folder that arrived.
+        // A document deleted before its folder moved did not arrive with it.
         moves.retain(|(id, _, _)| settled.contains_key(id) || !self.left_before(*id, from));
-        // Where a document had left both names of a link, the link stands for
-        // the last to leave.
+        // Where a document had left both names of a renamed link, the new name
+        // keeps the last to leave.
         let at_destination: BTreeMap<PathBuf, Kept> = kept_under(conn, to)?.into_iter().collect();
         moves.retain(|(id, _, moved)| {
             !at_destination.get(moved).is_some_and(|there| {
@@ -123,11 +122,9 @@ impl History {
                     && self.departure_order(there) > self.departure_order(&rows[id])
             })
         });
-        // Only to a place the versions could be asked for again. A document
-        // renamed into a hidden name is on its way out: a file manager deletes
-        // for good with one rename to `.something-delete-...` and then an
-        // unlink, and following it there would file the history under a name
-        // nobody can type, out of reach of the request to forget it.
+        // A document renamed to a name that earns no versions counts as deleted:
+        // a file manager deletes for good by renaming to `.name-delete-...` before
+        // the unlink, and a forget could not reach a history kept there.
         for (id, _, moved) in &moves {
             if eligible_name(moved).is_ok() {
                 self.gone.remove(id);
@@ -140,14 +137,13 @@ impl History {
             }
         }
         moves.retain(|(id, _, _)| !self.gone.contains_key(id));
-        // rename(2) moves a folder only onto an empty one, so a row below the
-        // destination is a document's that left it, parked and never handed to
-        // one arriving there, or that of a document that arrived with the
-        // folder and was restored before the rename was heard here. Below a
-        // link it is a moved document's, which the link leads to.
+        // rename(2) moves a folder only onto an empty one, so a vacant row below
+        // the destination belongs to a document that left it before, and is parked.
+        // A row still in use there arrived with the folder and was restored before
+        // the rename was heard. Below a link, a row is a moved document's.
         let transaction = conn.unchecked_transaction()?;
         for (path, kept) in at_destination {
-            // A document's row, its versions join those of what arrived over it.
+            // `follow_renames` joins or parks the row a document arrives over.
             if path == to && moves.iter().any(|(_, _, moved)| moved == to) {
                 continue;
             }
@@ -176,7 +172,6 @@ impl History {
         Ok(())
     }
 
-    /// The row kept under `path`, none in a store turned off.
     pub(super) fn row_at(&self, path: &Path) -> Result<Option<Kept>> {
         match &self.conn {
             Some(conn) => kept_at(conn, path),
@@ -184,8 +179,8 @@ impl History {
         }
     }
 
-    /// Give the row `kept` to `file`, heard arriving at its path, or park it
-    /// when its document was found gone.
+    /// Give the row `kept` to `file`, heard arriving at its path, or park it when
+    /// its own document was found gone.
     pub(super) fn settle_row(&self, kept: &Kept, (fs, ino, born): FileIdentity) -> Result<()> {
         let Some(conn) = &self.conn else {
             return Ok(());
