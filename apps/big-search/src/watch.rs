@@ -775,16 +775,14 @@ impl WatchLoop<'_> {
         None
     }
 
-    /// Reconcile one batch, commit the name index and persist the catalogue
-    /// when they changed, and hand the saves it saw to the versions worker.
+    /// Hand the saves one batch saw to the versions worker, reconcile it, and
+    /// commit the name index and persist the catalogue when they changed.
     fn apply_batch(&mut self, mut batch: WatchBatch) -> Result<()> {
         self.pass_on_origins(&mut batch);
-        // Reconciled first, history second: the search never waits on this. The
-        // worker is told of the saves even when the index failed on them.
-        let history_events = std::mem::take(&mut batch.history_events);
-        let reconciled = self.reconcile_heard(batch.paths, &batch.folders);
-        self.send_history(history_events, batch.history_missed);
-        let mut outcome = reconciled?;
+        // Before the index, which may take long or fail: a save falls due for
+        // the worker meanwhile, and the document may have left its path.
+        self.send_history(batch.history_events, batch.history_missed);
+        let mut outcome = self.reconcile_heard(batch.paths, &batch.folders)?;
         if batch.history_overflow {
             self.begin_versions_pass();
         }

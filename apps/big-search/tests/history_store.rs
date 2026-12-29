@@ -86,6 +86,7 @@ fn versions_survive_replacing_saves() {
     non_documents_never_kept(&history, &home);
     leased_document_kept_once_released(&history, &home);
     due_save_follows_its_folder(&history, &home);
+    due_save_waits_for_rename(&history, &home);
 }
 
 /// The service started again: its store opened anew and the paths it keeps
@@ -844,4 +845,30 @@ fn due_save_follows_its_folder(history: &SharedHistory, home: &Path) {
             is_kept(history, &renamed.join("nota.odt"))
         });
     });
+}
+
+/// A document renamed, and another given its name, before its save is due but
+/// heard after it: each path lists no version of the other's document.
+fn due_save_waits_for_rename(history: &SharedHistory, home: &Path) {
+    let at = |name: &str| home.join("Documentos").join(name);
+    let (saved, renamed, other) = (at("ata.odt"), at("ata-final.odt"), at("outra.odt"));
+    std::fs::write(&saved, "ata").expect("write");
+    std::fs::write(&other, "outra reunião").expect("write");
+    with_worker(history, |events| {
+        let tell = |event| events.send(event).expect("the worker listens");
+        tell(HistoryEvent::Changed(saved.clone()));
+        std::thread::sleep(Duration::from_secs(1));
+        std::fs::rename(&saved, &renamed).expect("rename the document");
+        std::fs::rename(&other, &saved).expect("give its name to another");
+        std::thread::sleep(Duration::from_secs(3));
+        tell(HistoryEvent::Renamed(saved.clone(), renamed.clone()));
+        tell(HistoryEvent::Renamed(other, saved.clone()));
+        wait_until("both versions", || {
+            is_kept(history, &renamed) && is_kept(history, &saved)
+        });
+    });
+    for document in [&renamed, &saved] {
+        let earlier = listed_objects(history, document);
+        assert!(earlier.is_empty(), "{}: {earlier:?}", document.display());
+    }
 }
