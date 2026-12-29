@@ -658,8 +658,10 @@ impl History {
     fn note_refusal(&mut self, metadata: &std::fs::Metadata, refusal: Refusal) {
         match refusal {
             Refusal::Store(reason) => {
-                self.unavailable = Some(reason);
-                log::info!("earlier versions are not kept here: {}", reason.as_str());
+                // Two copies may be refused at once, outside the lock.
+                if self.unavailable.replace(reason).is_none() {
+                    log::info!("earlier versions are not kept here: {}", reason.as_str());
+                }
             }
             Refusal::Device => self.hopeless_devices.push(device(metadata)),
             // This file cannot be cloned (`nodatacow`, an immutable flag, a file

@@ -472,13 +472,13 @@ fn versions_reply(history: &SharedHistory, request: PathRequest) -> Reply {
             was_named: version.was_named,
         })
         .collect();
-    // Read before the lock: a `stat` on a network mount that stopped answering would
-    // hold it.
-    let file = spellings
-        .get(1)
+    // Clients show the reason in place of the list. The file is looked at before the
+    // lock, which a network mount that stopped answering would hold.
+    let file = (versions.is_empty())
+        .then(|| spellings.get(1))
+        .flatten()
         .and_then(|resolved| std::fs::symlink_metadata(resolved).ok());
     let store = history.lock();
-    // Clients show the reason in place of the list.
     let unavailable = store
         .unavailable_for(file.as_ref())
         .filter(|_| versions.is_empty());
