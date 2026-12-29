@@ -1,7 +1,6 @@
 use super::*;
 use crate::test_env::{fake_programs, scratch_dir};
 
-/// What a program `name` running `script` says of a document, up to 1 MiB.
 fn output_of(script: &str) -> Option<String> {
     let _programs = fake_programs(&[("antiword", script)]);
     let dir = scratch_dir("bs-external");
@@ -19,8 +18,8 @@ fn output_read_up_to_cap() {
     assert!(text.bytes().all(|byte| byte == b'a'));
 }
 
-/// The loop ends by itself past the limit, so a missing one shows in the text
-/// and not in a time the machine's load decides.
+/// The loop ends by itself past the limit: a missing limit shows in the text, whatever
+/// the machine's load.
 #[test]
 fn spinning_program_stopped_by_cpu_time() {
     let text = output_of(
@@ -36,8 +35,8 @@ fn program_runs_under_limits() {
     assert_eq!(text, Some(format!("{memory_kib}\n2\n")));
 }
 
-/// How `script` ends under a deadline of 300 ms. `pause` waits a tenth of a
-/// second without starting a process, whose time would count as progress.
+/// How `script` ends under a deadline of 300 ms. `pause` waits without starting a
+/// process, whose time would count as progress.
 fn end_under_deadline(script: &str) -> std::process::ExitStatus {
     let mut child = Command::new("bash")
         .arg("-c")
@@ -53,8 +52,8 @@ fn end_under_deadline(script: &str) -> std::process::ExitStatus {
     status
 }
 
-/// A busy machine gives an idle-priority extractor little CPU, and a slow
-/// disk keeps it waiting for its file: neither is a hang.
+/// An idle-priority extractor on a busy machine and one waiting for a slow disk are not
+/// hung.
 #[test]
 fn working_extractor_outlives_deadline() {
     for work in [

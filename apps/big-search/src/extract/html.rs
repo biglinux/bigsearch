@@ -1,7 +1,10 @@
-//! HTML as text: what web pages, EPUB chapters and mail parts are indexed as,
-//! and the title and first heading a page is described by.
+//! HTML as text: what web pages, EPUB chapters and mail parts are indexed as, and the
+//! title and first heading of a page.
+//!
+//! Markup is matched by bytes with ASCII case ignored. Every byte looked for is ASCII,
+//! so each position found is a char boundary.
 
-/// The text of the first `<tag>…</tag>` of an HTML page, tags inside removed.
+/// The text of the first `<tag>` element, on one line.
 pub(super) fn html_element(html: &str, tag: &str) -> Option<String> {
     let bytes = html.as_bytes();
     let open = find_ignore_ascii_case(bytes, format!("<{tag}").as_bytes())?;
@@ -12,8 +15,7 @@ pub(super) fn html_element(html: &str, tag: &str) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-/// Whether `name`, lowercase, is an element that sits inside a line of text:
-/// the others separate words.
+/// `name` is lowercase. Any element not listed separates words.
 fn is_inline_element(name: &[u8]) -> bool {
     matches!(
         name,
@@ -45,7 +47,6 @@ fn is_inline_element(name: &[u8]) -> bool {
     )
 }
 
-/// Whether `tag` names an element that ends the word before it.
 fn separates_words(tag: &[u8]) -> bool {
     let name_start = tag
         .iter()
@@ -56,7 +57,7 @@ fn separates_words(tag: &[u8]) -> bool {
         .iter()
         .position(|b| !b.is_ascii_alphanumeric())
         .unwrap_or(name.len())];
-    // No inline element's name is longer than the buffer.
+    // Longer than every inline element's name.
     let mut lowered = [0u8; 8];
     let inline = name.len() <= lowered.len() && {
         let lowered = &mut lowered[..name.len()];
@@ -67,23 +68,21 @@ fn separates_words(tag: &[u8]) -> bool {
     !name.is_empty() && !inline
 }
 
-/// Openings, lowercase, of the elements that end a line: a prefix, so `<h`
-/// also takes `<head>` and `<hr>`.
+/// Elements that end a line, by lowercase prefix: `<h` also takes `<head>` and `<hr>`.
 const BLOCK_TAG_OPENINGS: &[&[u8]] = &[
     b"<p", b"</p", b"<br", b"<div", b"</div", b"<h", b"</h", b"<li", b"<tr", b"<title", b"</title",
 ];
 
-/// Elements whose content is not text, by opening and closing prefix,
-/// lowercase.
+/// Elements whose content is not text, by lowercase opening and closing prefix.
 const SKIPPED_ELEMENTS: [(&[u8], &[u8]); 2] = [(b"<script", b"</script"), (b"<style", b"</style")];
 
-/// Elements whose content holds no markup, by opening, cut to the bytes
-/// compared, and closing prefix, lowercase.
+/// Elements whose content holds no markup, by lowercase opening (cut to the eight bytes
+/// compared) and closing prefix.
 const PLAIN_TEXT_ELEMENTS: [(&[u8], &[u8]); 2] =
     [(b"<title", b"</title"), (b"<textare", b"</textarea")];
 
-/// Where the comment opened at `open` ends: past `-->` or `--!>`, whose dashes
-/// `<!--` may share, or at the end of the page when nothing closes it.
+/// Past the `-->` or `--!>` of the comment opened at `open`, whose dashes `<!--` may
+/// share; the end of the page when nothing closes it.
 fn comment_end(bytes: &[u8], open: usize) -> usize {
     let dashes = open + 2;
     memchr::memchr_iter(b'>', &bytes[dashes..])
@@ -95,8 +94,8 @@ fn comment_end(bytes: &[u8], open: usize) -> usize {
         .map_or(bytes.len(), |end| end + 1)
 }
 
-/// First position of `needle` in `haystack`, ASCII case ignored. The first
-/// byte of `needle` has no case, so a byte search finds every candidate.
+/// The first byte of `needle` must have no case: a byte search on it finds every
+/// candidate.
 fn find_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     memchr::memchr_iter(needle[0], haystack).find(|&at| {
         haystack
@@ -105,22 +104,18 @@ fn find_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     })
 }
 
-/// The readable text of HTML: scripts and styles dropped, block elements as
-/// line breaks, entities decoded. Enough to read a saved page's
-/// title and dates, not a renderer.
-///
-/// Markup is matched by bytes with ASCII case ignored: every byte it looks for
-/// is ASCII, so each position found is a char boundary.
+/// The readable text of a page: scripts and styles dropped, `alt` and `title` text
+/// kept, block elements as line breaks, entities decoded.
 pub fn html_text(html: &str) -> String {
     let bytes = html.as_bytes();
-    // What is kept is cut from the page, so its length nearly always fits.
+    // The text is cut from the page, so its length nearly always fits.
     let mut out = String::with_capacity(html.len());
     let mut at = 0;
-    // Where the title or text area being read ends: no comment opens inside.
+    // Where the title or text area being read ends: no comment opens inside one.
     let mut plain_until = 0;
     while let Some(open) = memchr::memchr(b'<', &bytes[at..]).map(|i| at + i) {
         let is_comment = bytes[open..].starts_with(b"<!--");
-        // Only these open markup; any other `<` is text, as in `a < b`.
+        // Any other `<` is text, as in `a < b`.
         let is_markup = bytes
             .get(open + 1)
             .is_some_and(|&next| next.is_ascii_alphabetic() || matches!(next, b'/' | b'!' | b'?'));
@@ -136,14 +131,14 @@ pub fn html_text(html: &str) -> String {
         }
         let tag_end = memchr::memchr(b'>', &bytes[open..]).map_or(html.len(), |i| open + i + 1);
         let tag = &bytes[open..tag_end];
-        // The tag's start, lowercased once: every opening compared fits in it,
-        // and the NUL padding of a shorter tag matches none of them.
+        // Every opening compared fits in these bytes, and the NUL padding of a shorter
+        // tag matches none of them.
         let mut head = [0u8; 8];
         let head_len = tag.len().min(head.len());
         head[..head_len].copy_from_slice(&tag[..head_len]);
         head.make_ascii_lowercase();
-        // An unclosed script or style runs to the end, as in a browser; searching
-        // again from every later opener would make the scan quadratic.
+        // An unclosed script or style runs to the end, as in a browser; searching again
+        // from every later opener would make the scan quadratic.
         let skip_to = SKIPPED_ELEMENTS.iter().find_map(|&(opening, closing)| {
             head.starts_with(opening).then(|| {
                 find_ignore_ascii_case(&bytes[tag_end..], closing)
@@ -164,7 +159,6 @@ pub fn html_text(html: &str) -> String {
         if block {
             out.push('\n');
         } else if skip_to.is_none() && separates_words(tag) {
-            // A table cell, a list or any other box ends the word before it.
             out.push(' ');
         }
         at = skip_to.unwrap_or(tag_end).min(html.len());
@@ -173,8 +167,7 @@ pub fn html_text(html: &str) -> String {
     decode_entities(out)
 }
 
-/// What an image or a link says of itself, the quoted `alt` and `title` of
-/// `tag`, each between spaces; the rest of the markup is not text.
+/// Appends the quoted `alt` and `title` of `tag`, each between spaces.
 fn push_described_text(tag: &str, out: &mut String) {
     for attribute in [&b" alt="[..], b" title="] {
         let Some(found) = find_ignore_ascii_case(tag.as_bytes(), attribute) else {
@@ -191,8 +184,8 @@ fn push_described_text(tag: &str, out: &mut String) {
     }
 }
 
-/// `&amp;`, `&nbsp;`, `&#8212;`, `&#x2014;` and the like as characters, a
-/// number without its `;` too; text without an `&` is returned as it is.
+/// Decodes named and numeric references; the `;` of a number may be missing. Text
+/// without an `&` is returned as it is.
 pub(super) fn decode_entities(text: String) -> String {
     let Some(first) = memchr::memchr(b'&', text.as_bytes()) else {
         return text;
@@ -208,8 +201,8 @@ pub(super) fn decode_entities(text: String) -> String {
             rest = after;
             continue;
         }
-        // Only as far as the longest HTML5 name: a search to the end for every
-        // `&` is quadratic. `;` is ASCII, so its index is a char boundary.
+        // Only as far as the longest HTML5 name: a search to the end for every `&` is
+        // quadratic. `;` is ASCII, so its index is a char boundary.
         let entity = rest.as_bytes()[1..]
             .iter()
             .take(33)
@@ -227,8 +220,8 @@ pub(super) fn decode_entities(text: String) -> String {
     out
 }
 
-/// The code point a numeric reference stands for: pages written in Windows-1252
-/// number its characters by byte, and HTML reads 0x80 to 0x9F so.
+/// Pages written in Windows-1252 number its characters by byte, and HTML reads 0x80 to
+/// 0x9F that way.
 fn windows_1252_reference(code: u32) -> u32 {
     const FROM_0X80: [u16; 32] = [
         0x20AC, 0x81, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160,
@@ -240,8 +233,7 @@ fn windows_1252_reference(code: u32) -> u32 {
         .map_or(code, |&mapped| u32::from(mapped))
 }
 
-/// The character of the reference whose digits open `number`, and the text after
-/// them and the `;` that may be missing.
+/// The character whose digits open `number`, and the text after them and their `;`.
 fn numeric_reference(number: &str) -> Option<(char, &str)> {
     let (digits, radix) = match number.strip_prefix(['x', 'X']) {
         Some(hex) => (hex, 16),
@@ -264,8 +256,8 @@ fn numeric_reference(number: &str) -> Option<(char, &str)> {
     Some((c, after.trim_prefix(';')))
 }
 
-/// Pushes the character an entity's name (between `&` and `;`) stands for;
-/// false, pushing nothing, when it stands for none.
+/// `entity` is the name between `&` and `;`. Returns false and pushes nothing when it
+/// is unknown.
 fn push_entity(entity: &str, out: &mut String) -> bool {
     if entity == "nbsp" {
         out.push(' ');

@@ -1,5 +1,5 @@
-//! The ZIP archives and XML parts that office documents and EPUB books are made
-//! of, read within caps: every size in them is the document's own claim.
+//! The ZIP archives and XML parts of office documents and EPUB books, read within caps:
+//! every size in them is the document's own claim.
 use super::{exceeds_cap, max_extract_bytes};
 use crate::regular_file::{self, OpenedFile};
 use crate::settings::office_max_input_bytes;
@@ -9,16 +9,15 @@ use std::io::{BufReader, Read, Seek};
 use std::path::Path;
 use zip::ZipArchive;
 
-/// Entries an office archive may declare before we refuse it. Generous against
-/// real documents (a heavy pptx is a few hundred), tight against a bomb.
+/// A heavy pptx holds a few hundred entries.
 pub(super) const MAX_ZIP_ENTRIES: usize = 4_096;
 
-/// Markup read from one office archive, in extraction caps.
+/// Markup inflated from one archive, in extraction caps: parts of markup alone yield no
+/// text, so the output cap never stops them.
 pub(super) const ARCHIVE_MARKUP_CAPS: usize = 4;
 
-/// An office or EPUB archive, refused past [`MAX_ZIP_ENTRIES`]. `ZipArchive::new`
-/// has read every entry by then: the cap bounds the work on the parts, and the
-/// size of `reader` bounds the list itself.
+/// `None` past [`MAX_ZIP_ENTRIES`]. `ZipArchive::new` has read every entry by then: the
+/// cap bounds the work on the parts, and the size of `reader` bounds the list itself.
 #[expect(
     clippy::disallowed_methods,
     reason = "the owner of opening an archive with its entry cap"
@@ -28,7 +27,7 @@ pub(super) fn capped_zip<R: Read + Seek>(reader: R) -> Option<ZipArchive<R>> {
     (zip.len() <= MAX_ZIP_ENTRIES).then_some(zip)
 }
 
-/// The archive at `path`, within the input cap, as [`capped_zip`] accepts it.
+/// `None` past the office input cap, or when [`capped_zip`] refuses it.
 pub(super) fn open_archive(path: &Path) -> Option<ZipArchive<BufReader<OpenedFile>>> {
     if exceeds_cap(path, office_max_input_bytes()) {
         return None;
@@ -36,10 +35,9 @@ pub(super) fn open_archive(path: &Path) -> Option<ZipArchive<BufReader<OpenedFil
     capped_zip(BufReader::new(regular_file::open(path)?))
 }
 
-/// Entry `name` of `zip`, matched on the bytes it is stored under, so that a
-/// missing name costs one hash lookup: on a miss, `ZipArchive::by_name`
-/// decodes every entry's name, which a crafted archive would repeat for each
-/// name its manifest asks for.
+/// Matched on the stored bytes, so a miss costs one hash lookup. `ZipArchive::by_name`
+/// decodes every entry's name on a miss, which a crafted archive repeats for each name
+/// its manifest asks for.
 pub(super) fn zip_entry<'a, R: Read + Seek>(
     zip: &'a mut ZipArchive<R>,
     name: &str,
@@ -50,10 +48,9 @@ pub(super) fn zip_entry<'a, R: Read + Seek>(
     zip.by_index(index)
 }
 
-/// The first `cap` bytes of `entry`, fewer when `budget` holds less, or `None`
-/// when it is damaged. `budget` pays for what the part yields, and for its
-/// compressed size when that is more: blocks that inflate to nothing take as
-/// long to read.
+/// The first `cap` bytes of `entry`, fewer when `budget` holds less; `None` when it is
+/// damaged. `budget` pays for the larger of what the part yields and its compressed
+/// size, since blocks that inflate to nothing take as long to read.
 pub(super) fn read_part<R: Read>(
     mut entry: zip::read::ZipFile<'_, R>,
     cap: usize,
@@ -73,7 +70,7 @@ pub(super) fn read_part<R: Read>(
     Some(bytes)
 }
 
-/// Bytes of a zip entry (capped), or `None`.
+/// The first bytes of an entry, up to the extraction cap.
 pub(super) fn zip_entry_bytes(path: &Path, name: &str) -> Option<Vec<u8>> {
     let cap = max_extract_bytes();
     let mut zip = open_archive(path)?;
@@ -83,9 +80,8 @@ pub(super) fn zip_entry_bytes(path: &Path, name: &str) -> Option<Vec<u8>> {
     Some(xml)
 }
 
-/// The attributes of an element that read well. A repeated name is not looked
-/// for: telling it costs a comparison with every name before it, minutes of a
-/// CPU for a crafted element.
+/// Skips attributes that do not parse. Repeated names are not looked for: quick-xml
+/// compares each name with every one before it, minutes of CPU for a crafted element.
 #[expect(
     clippy::disallowed_methods,
     reason = "the owner of reading attributes without that check"
@@ -96,12 +92,9 @@ pub(super) fn attributes<'a>(element: &'a BytesStart<'_>) -> impl Iterator<Item 
     attributes.flatten()
 }
 
-/// The text of a text event or an entity reference, appended as written.
-///
-/// quick-xml reports `&amp;` and `&#243;` as events of their own, between the
-/// text around them. The reader stops at bytes that are not valid UTF-8; an
-/// office part is UTF-8 by specification, so only a damaged file loses the text
-/// after the damage.
+/// Appends a text event or an entity reference; quick-xml reports `&amp;` and `&#243;`
+/// as events of their own. The reader stops at invalid UTF-8, so a damaged part loses
+/// the text after the damage.
 pub(super) fn push_xml_text(event: &Event<'_>, out: &mut String) {
     match event {
         Event::Text(t) => out.push_str(t),

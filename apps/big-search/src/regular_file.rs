@@ -1,14 +1,14 @@
-//! Opening a file someone else controls: only a regular one, without waiting on
-//! a FIFO, a device or another process's lease, and telling a file with nothing
-//! to read from one that could not be read.
+//! Opening a path someone else controls: only a regular file, without waiting on a
+//! FIFO, a device or another process's lease. It also tells a file with nothing to read
+//! from one that could not be read.
 use std::cell::Cell;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
 use std::path::Path;
 
-/// `path` opened for reading when it is a regular file, a link followed: the
-/// readers' one way to a file's bytes. A `stat` taken before cannot see a FIFO
-/// renamed into place since, and a plain open of one waits for a writer.
+/// `path` opened for reading when it is a regular file, links followed; every reader of
+/// a document opens it here. A `stat` taken before cannot see a FIFO renamed into place
+/// since, and a plain open of one waits for a writer.
 pub fn open(path: &Path) -> Option<OpenedFile> {
     match open_with(path, 0, OnLease::Fail) {
         Ok(file) => Some(OpenedFile(file)),
@@ -21,27 +21,27 @@ pub fn open(path: &Path) -> Option<OpenedFile> {
 }
 
 thread_local! {
-    /// What last kept a reader on this thread from the bytes of its file.
+    /// What last kept a reader on this thread from its file's bytes.
     static FAULT: Cell<Option<Unopened>> = const { Cell::new(None) };
 }
 
-/// What `read` gives, or the fault that kept it from the bytes of a file, which
-/// the readers themselves answer like a file without text.
+/// What `read` returns, or the fault that kept it from a file's bytes: the readers
+/// themselves answer both cases as a file without text.
 pub(crate) fn unless_faulted<T>(read: impl FnOnce() -> T) -> Result<T, Unopened> {
     FAULT.set(None);
     let answer = read();
     FAULT.take().map_or(Ok(answer), Err)
 }
 
-/// Notes for [`unless_faulted`] an `error` that is a shortage of descriptors,
-/// memory or processes. A program that is not installed is none.
+/// Records an `error` that is a shortage of descriptors, memory or processes; a program
+/// that is not installed is no fault.
 pub(crate) fn note_shortage(error: &io::Error) {
     if let fault @ Unopened::Busy = error.into() {
         FAULT.set(Some(fault));
     }
 }
 
-/// A regular file whose failed reads [`unless_faulted`] reports.
+/// Its failed reads are reported by [`unless_faulted`].
 pub(crate) struct OpenedFile(File);
 
 impl Read for OpenedFile {
@@ -54,8 +54,8 @@ impl Read for OpenedFile {
     }
 }
 
-/// A failed seek is no fault: a damaged archive asks for an offset before the
-/// start of its file.
+/// A failed seek is no fault: a damaged archive asks for an offset before the start of
+/// its file.
 impl io::Seek for OpenedFile {
     fn seek(&mut self, to: io::SeekFrom) -> io::Result<u64> {
         self.0.seek(to)
@@ -78,14 +78,13 @@ impl OpenedFile {
     }
 }
 
-/// What kept a file from being opened or read to its end.
 pub(crate) enum Unopened {
-    /// Not a regular file: it has no text.
+    /// It has no text.
     NotAFile,
-    /// The disk, the network or its permissions refused it.
+    /// The disk, the network or the permissions refused it.
     Unreadable,
-    /// Under another process's write lease, no descriptor or memory free, or a
-    /// network handle gone stale: a later pass may read it.
+    /// Under another process's write lease, no descriptor or memory free, or a stale
+    /// network handle: a later pass may read it.
     Busy,
 }
 
@@ -106,21 +105,20 @@ impl From<&io::Error> for Unopened {
     }
 }
 
-/// Set once a reopen has found no `/proc/self/fd`.
 static PROC_FD_MISSING_REPORTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// What to do about another process's write lease on the file.
+/// What to do when another process holds a write lease on the file.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OnLease {
-    /// Give [`Unopened::Busy`] at once.
+    /// Return [`Unopened::Busy`] at once.
     Fail,
-    /// Wait for the holder to give it up, which the kernel enforces within
+    /// Wait for the holder to release it, which the kernel enforces within
     /// `/proc/sys/fs/lease-break-time` seconds.
     Wait,
 }
 
-/// [`open`] with `flags` added to the first open, such as `O_NOFOLLOW`.
+/// `flags` apply to the first open of `path`, such as `O_NOFOLLOW`.
 pub(crate) fn open_with(
     path: &Path,
     flags: libc::c_int,
@@ -128,7 +126,7 @@ pub(crate) fn open_with(
 ) -> Result<File, Unopened> {
     use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::OpenOptionsExt as _;
-    // `O_PATH` runs no FIFO or device open.
+    // `O_PATH` does not open the FIFO or the device itself.
     let handle = OpenOptions::new()
         .read(true)
         .custom_flags(flags | libc::O_PATH)
@@ -140,8 +138,8 @@ pub(crate) fn open_with(
     let reopened = if on_lease == OnLease::Wait {
         File::open(&reopen_path)
     } else {
-        // The non-blocking reopen fails at once under a write lease and, while
-        // open, bars one, so the blocking reopen beside it cannot wait.
+        // The non-blocking reopen fails at once under a write lease and bars a new one
+        // while it is open, so the blocking reopen beside it cannot wait.
         OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK)

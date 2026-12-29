@@ -17,8 +17,7 @@ fn only_regular_files_opened() {
     assert!(open(&dir).is_none());
 }
 
-/// A write lease held by another process (a Samba oplock, an NFS delegation)
-/// skips the file at once instead of waiting `lease-break-time` for its break.
+/// Samba oplocks and NFS delegations hold such leases.
 #[test]
 fn leased_file_passed_over() {
     let dir = scratch_dir("bs-lease");
