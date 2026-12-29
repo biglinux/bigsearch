@@ -68,7 +68,7 @@ pub(super) fn watch_initial_dirs(
         ),
     };
     log::info!("watching {watched} visible directories");
-    let unwatched = watches.failed.load(Ordering::Relaxed);
+    let unwatched = watches.status.unwatched_dirs.load(Ordering::Relaxed);
     if unwatched > 0 {
         log::warn!(
             "{unwatched} directories could not be watched; raise fs.inotify.max_user_watches"

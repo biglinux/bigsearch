@@ -725,6 +725,29 @@ fn pending_catalog_batch_with_byte_limit(
     Ok(selection.finish())
 }
 
+/// How many files after `cursor` a pass over the whole catalogue has still to
+/// read, by their names: one gone since is counted too.
+pub(crate) fn count_unread_after(mut cursor: CatalogCursor) -> Result<usize> {
+    let catalogue =
+        catalogue::State::open(&crate::config::state_db_path(), catalogue::NAME_NAMESPACE)?;
+    let mut unread = 0;
+    loop {
+        let page = catalogue.entries_stale_against(
+            catalogue::CONTENT_NAMESPACE,
+            cursor.as_deref(),
+            CATALOG_PATH_BATCH,
+        )?;
+        let Some((last, _, _)) = page.last() else {
+            return Ok(unread);
+        };
+        cursor = Some(last.to_string_lossy().into_owned());
+        unread += page
+            .iter()
+            .filter(|(path, _, _)| is_extraction_candidate(path))
+            .count();
+    }
+}
+
 /// One catalogue batch being filled while the pass walks stale entries in
 /// path order; `after` is the cursor of the last entry handled.
 struct CatalogSelection {

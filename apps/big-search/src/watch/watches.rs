@@ -2,13 +2,14 @@
 //! lets the next start trust the saved list instead of walking.
 
 use crate::catalogue::State;
+use crate::daemon_status::DaemonStatus;
 use crate::epoch::epoch_secs;
 use anyhow::Result;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// `meta` keys of the last run's record: the [`fingerprint`] its watches were
@@ -64,10 +65,12 @@ pub fn forget_saved_run(watch_list: &State) -> Result<()> {
     watch_list.set_meta(RUN_FINGERPRINT, None)
 }
 
-/// The watcher and how many watches it failed to place, shared with `status`.
+/// The watcher, and the folders it watches.
 pub(super) struct Watches {
     pub(super) watcher: RecommendedWatcher,
-    pub(super) failed: Arc<AtomicU64>,
+    /// Counts the watches that could not be placed. A paused watcher drops
+    /// events, so no run it records would be covered.
+    pub(super) status: Arc<DaemonStatus>,
     /// Every folder watched, kept in the state database for the next start
     /// with its inode in the size column.
     pub(super) dirs: State,
@@ -83,29 +86,25 @@ pub(super) struct Watches {
     /// made readable is watched and walked when the catch-up or an event
     /// reaches it.
     pub(super) unreadable: HashSet<PathBuf>,
-    /// Set by the IPC thread; a paused watcher drops events, so no run it
-    /// records would be covered.
-    pub(super) paused: Arc<AtomicBool>,
 }
 
 impl Watches {
     /// No watch placed yet; `dirs` holds the list saved for the next start.
     pub(super) fn new(
         watcher: RecommendedWatcher,
-        runtime: &super::WatchRuntime,
+        status: &Arc<DaemonStatus>,
         dirs: State,
         fingerprint: Option<i64>,
     ) -> Self {
         Self {
             watcher,
-            failed: Arc::clone(&runtime.unwatched_dirs),
+            status: Arc::clone(status),
             dirs,
             fingerprint,
             recorded: true,
             run_started: None,
             missed: false,
             unreadable: HashSet::new(),
-            paused: Arc::clone(&runtime.paused),
         }
     }
 
@@ -159,7 +158,7 @@ impl Watches {
             self.dirs.remove(dir);
         }
         if !matches!(error.kind, notify::ErrorKind::PathNotFound)
-            && self.failed.fetch_add(1, Ordering::Relaxed) == 0
+            && self.status.unwatched_dirs.fetch_add(1, Ordering::Relaxed) == 0
         {
             log::warn!(
                 "cannot watch {}: {error}; changes in it and in other unwatched \
@@ -239,7 +238,7 @@ impl Watches {
     /// failed watch or a missed folder it first drops the run record, so a
     /// kill after that leaves a walk, never a list short of a folder.
     pub(super) fn persist(&mut self) -> Result<()> {
-        if self.failed.load(Ordering::Relaxed) > 0 || self.missed {
+        if self.status.unwatched_dirs.load(Ordering::Relaxed) > 0 || self.missed {
             self.forget_run()?;
         }
         self.dirs.persist()?;
@@ -261,9 +260,9 @@ impl Watches {
         let Some(fingerprint) = self.fingerprint else {
             return Ok(());
         };
-        if self.failed.load(Ordering::Relaxed) > 0
+        if self.status.unwatched_dirs.load(Ordering::Relaxed) > 0
             || self.missed
-            || self.paused.load(Ordering::Relaxed)
+            || self.status.is_paused()
         {
             return Ok(());
         }
@@ -277,7 +276,7 @@ impl Watches {
     /// Before a walk: it places every watch and reads every folder again, so
     /// the failures counted so far are counted again by it.
     pub(super) fn walk_begins(&mut self) -> Result<()> {
-        self.failed.store(0, Ordering::Relaxed);
+        self.status.unwatched_dirs.store(0, Ordering::Relaxed);
         self.missed = false;
         self.forget_run()
     }

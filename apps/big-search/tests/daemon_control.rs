@@ -237,7 +237,7 @@ fn content_off_named() {
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
-        String::from_utf8_lossy(&output.stderr).contains("content search is off")
+        String::from_utf8_lossy(&output.stderr).contains("config preset balanced")
     };
     assert!(content_search("1"), "no daemon, names only");
     assert!(!content_search("0"), "no daemon, content on");

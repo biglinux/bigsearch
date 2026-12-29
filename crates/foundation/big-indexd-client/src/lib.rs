@@ -288,11 +288,9 @@ pub struct QueryOutcome {
     pub total: usize,
     /// Offset to request next, or `None` at the end.
     pub next_offset: Option<usize>,
-    /// Approximate number of files whose content is not yet (re-)extracted
-    /// because they changed recently or another program held them busy. `> 0`
-    /// on a content/both query means results may be incomplete; the daemon has
-    /// already been nudged to extract them, so a retry shortly will see them
-    /// ("loading" hint for UIs).
+    /// About how many files have text still to be read, in the `content` and
+    /// `both` modes: with any, matches may be missing. The query itself asks
+    /// for them to be read at once, the ones just edited too.
     #[serde(default)]
     pub content_pending: u64,
     /// The search stopped at [`CANDIDATE_CEILING`] candidates before the
@@ -652,8 +650,8 @@ pub struct Status {
     /// Optional features this daemon answers, such as [`KIND_FILTER`]: a
     /// request field it does not list is ignored by it.
     pub capabilities: Vec<String>,
-    /// Files whose content extraction is still deferred: changed recently, or
-    /// held busy by another program.
+    /// About how many files have text still to be read: not reached yet, just
+    /// edited, or held busy by another program.
     pub pending_content: u64,
     /// Live document count in the content index.
     pub content_docs: u64,

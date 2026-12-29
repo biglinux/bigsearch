@@ -2,8 +2,9 @@
 //! writers and the daemon lock.
 
 use super::*;
+use big_search::daemon_status::{Activity, DaemonStatus};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8};
+use std::sync::atomic::AtomicBool;
 
 pub(super) fn cmd_reindex(tokens: &[String]) -> Result<()> {
     let roots = arguments::operands(tokens)?;
@@ -291,18 +292,11 @@ pub(super) fn cmd_daemon() -> Result<()> {
         }
     }
 
-    // `paused` and `activity` mirror indexing state for `status`; the channel
-    // carries both fs events and lifecycle commands so the watcher reacts without
-    // a polling timer. `pending_content` counts deferred extractions.
+    // Carries what the watcher hears and what the socket asks for, so it wakes for
+    // either without a timer.
     let (commands, rx) = std::sync::mpsc::channel::<watch::WatchMessage>();
-    let control = ipc::Control {
-        commands,
-        paused: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        activity: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(watch::ACTIVITY_INDEXING)),
-        pending_content: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        unwatched_dirs: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-    };
-    stop_on_signal(control.commands.clone(), control.activity.clone())?;
+    let status = Arc::new(DaemonStatus::starting());
+    stop_on_signal(commands.clone(), Arc::clone(&status))?;
     // One versions store shared by the watcher (writes) and IPC (answers).
     let history = big_search::history::SharedHistory::new(big_search::history::History::open(
         &settings::read_config().history,
@@ -324,11 +318,18 @@ pub(super) fn cmd_daemon() -> Result<()> {
         let points = table.points()?;
         Ok((table, points))
     });
-    spawn_watcher(&index, &content_index, &control, rx, &history, available)?;
+    spawn_watcher(
+        &index,
+        &content_index,
+        (commands.clone(), rx),
+        Arc::clone(&status),
+        &history,
+        available,
+    )?;
     match mounts {
         Ok((table, points)) => spawn_mount_watch(
-            control.commands.clone(),
-            control.activity.clone(),
+            commands.clone(),
+            Arc::clone(&status),
             started,
             table,
             points,
@@ -340,7 +341,8 @@ pub(super) fn cmd_daemon() -> Result<()> {
     let server = ipc::Server {
         names,
         contents,
-        control,
+        commands,
+        status,
         origin_db: config::origin_db_path(),
         state_db: config::state_db_path(),
         history,
@@ -361,7 +363,7 @@ const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// arrived while nothing watched.
 fn stop_on_signal(
     commands: std::sync::mpsc::Sender<watch::WatchMessage>,
-    activity: Arc<AtomicU8>,
+    status: Arc<DaemonStatus>,
 ) -> Result<()> {
     let mut signals = signal_hook::iterator::Signals::new([
         signal_hook::consts::SIGTERM,
@@ -373,7 +375,7 @@ fn stop_on_signal(
         .spawn(move || {
             if let Some(signal) = signals.forever().next() {
                 log::info!("stopping on signal {signal}");
-                stop(&commands, &activity, 0);
+                stop(&commands, &status, 0);
             }
         })
         .context("start the stop thread")?;
@@ -384,21 +386,25 @@ fn stop_on_signal(
 /// end it here after [`STOP_WAIT`] if the watcher has not.
 fn stop(
     commands: &std::sync::mpsc::Sender<watch::WatchMessage>,
-    activity: &AtomicU8,
-    status: i32,
+    status: &DaemonStatus,
+    exit_status: i32,
 ) -> ! {
-    let taken = commands.send(watch::WatchMessage::Stop(status)).is_ok();
-    // A watcher that took an earlier stop may still be saving versions; after a
-    // failure there is nothing to wait for.
-    if taken || activity.load(Ordering::Relaxed) != watch::ACTIVITY_FAILED {
+    let taken = commands
+        .send(watch::WatchMessage::Stop(exit_status))
+        .is_ok();
+    // A watcher that took an earlier stop may still be saving versions.
+    if taken || status.activity() != Activity::Failed {
         std::thread::sleep(STOP_WAIT);
         log::warn!("the watcher did not stop within {STOP_WAIT:?}; exiting without it");
+    } else {
+        // It ended after a failure: a disk full then may have refused this.
+        forget_saved_run();
     }
     #[expect(
         clippy::exit,
         reason = "the service manager stops or restarts the unit with this status"
     )]
-    std::process::exit(status)
+    std::process::exit(exit_status)
 }
 
 /// Follow the mount table. A disk mounted or unmounted inside a source asks the
@@ -409,7 +415,7 @@ fn stop(
 /// new set.
 fn spawn_mount_watch(
     commands: std::sync::mpsc::Sender<watch::WatchMessage>,
-    activity: Arc<AtomicU8>,
+    status: Arc<DaemonStatus>,
     started: Vec<PathBuf>,
     mut table: mounts::MountTable,
     mut before: Vec<(PathBuf, u64)>,
@@ -432,7 +438,7 @@ fn spawn_mount_watch(
                     log::info!(
                         "a source came or went; stopping with status {EXIT_RESTART} for the service manager to start it again"
                     );
-                    stop(&commands, &activity, EXIT_RESTART);
+                    stop(&commands, &status, EXIT_RESTART);
                 }
                 // The rules are compiled at a change inside a source: the
                 // watcher writes them at its start, after this thread began.
@@ -479,30 +485,26 @@ fn queue_mount_walk(
 fn spawn_watcher(
     index: &tantivy::Index,
     content_index: &tantivy::Index,
-    control: &ipc::Control,
-    rx: std::sync::mpsc::Receiver<watch::WatchMessage>,
+    (commands, rx): (
+        std::sync::mpsc::Sender<watch::WatchMessage>,
+        std::sync::mpsc::Receiver<watch::WatchMessage>,
+    ),
+    status: Arc<DaemonStatus>,
     history: &big_search::history::SharedHistory,
     available: Vec<&'static settings::Source>,
 ) -> Result<()> {
     // notify's reader thread takes its creator's class: started on a lowered
     // thread, it reads the kernel's queue in the indexer's idle class.
     let roots = available.iter().map(|source| source.path.clone()).collect();
-    let commands = control.commands.clone();
     let inotify = throttle::spawn_lowered(|| watch::start_inotify(commands, roots))
         .context("start the file watch")??;
     let watch_history = history.clone();
-    let watch_paused = control.paused.clone();
-    let watch_activity = control.activity.clone();
-    let watch_pending_content = control.pending_content.clone();
-    let watch_unwatched_dirs = control.unwatched_dirs.clone();
     let watch_index = index.clone();
     let watch_content_index = content_index.clone();
     std::thread::Builder::new()
         .name("watcher".into())
         .spawn(move || {
-            let _watcher_exit_guard = WatcherExitGuard {
-                activity: watch_activity.clone(),
-            };
+            let _watcher_exit_guard = WatcherExitGuard(Arc::clone(&status));
             throttle::lower_priority();
             let watched =
                 startup_sync(&available, &watch_index, &watch_content_index).and_then(|start| {
@@ -519,12 +521,7 @@ fn spawn_watcher(
                             fingerprint: start.fingerprint,
                         },
                         start.state,
-                        watch::WatchRuntime::new(
-                            watch_paused,
-                            watch_activity,
-                            watch_pending_content,
-                            watch_unwatched_dirs,
-                        ),
+                        status,
                         inotify,
                         rx,
                         watch_history,
@@ -787,30 +784,28 @@ fn open_query_readers() -> Result<(tantivy::IndexReader, tantivy::IndexReader)> 
 
 /// Ends the daemon when its watcher thread does, a start or a panic that
 /// failed included, once searches were answered for [`watch::failure_wait`].
-struct WatcherExitGuard {
-    activity: std::sync::Arc<std::sync::atomic::AtomicU8>,
-}
+struct WatcherExitGuard(Arc<DaemonStatus>);
 
 impl Drop for WatcherExitGuard {
     fn drop(&mut self) {
         let wait = watch::failure_wait();
         log::error!("watcher thread exited; the daemon exits for restart in {wait:?}");
-        self.activity
-            .store(watch::ACTIVITY_FAILED, std::sync::atomic::Ordering::Relaxed);
+        self.0.set_activity(Activity::Failed);
         // The batch it failed on may be lost: the next start walks.
-        let forget_run = || {
-            let forgotten =
-                catalogue::State::open(&config::state_db_path(), catalogue::WATCH_NAMESPACE)
-                    .and_then(|watch_list| watch::forget_saved_run(&watch_list));
-            if let Err(e) = forgotten {
-                log::error!("forget the saved folders: {e:#}");
-            }
-        };
-        forget_run();
+        forget_saved_run();
         std::thread::sleep(wait);
         // Again: a disk full at the failure may have refused it.
-        forget_run();
+        forget_saved_run();
         std::process::exit(1);
+    }
+}
+
+/// Have the next start walk every source, whatever this run recorded.
+fn forget_saved_run() {
+    let forgotten = catalogue::State::open(&config::state_db_path(), catalogue::WATCH_NAMESPACE)
+        .and_then(|watch_list| watch::forget_saved_run(&watch_list));
+    if let Err(e) = forgotten {
+        log::error!("forget the saved folders: {e:#}");
     }
 }
 

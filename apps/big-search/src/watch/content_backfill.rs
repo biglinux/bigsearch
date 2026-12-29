@@ -6,12 +6,13 @@
 use super::{close_index_writer, open_content_writer};
 use crate::catalogue::MAX_LISTED;
 use crate::content;
+use crate::daemon_status::DaemonStatus;
 use crate::index::ContentFields;
 use anyhow::{Context, Result};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tantivy::{Index, IndexWriter};
 /// Longest wait after content backfill batches keep failing (a full disk, a
@@ -73,12 +74,10 @@ pub(super) struct ContentBackfill {
     /// Passes in a row that left files busy and settled none; each one doubles
     /// the wait before the next.
     busy_passes: u32,
-    /// Time until the earliest file this pass deferred leaves its cooldown.
-    pass_retry_in: Option<Duration>,
-    /// Shared gauge read by the IPC thread: files whose text waits for a pass
-    /// to reach it, for the cooldown or for a process that holds them busy (the
-    /// "content results may be incomplete" hint).
-    deferred_gauge: Arc<AtomicU64>,
+    /// When the earliest file this pass deferred leaves its cooldown.
+    pass_retry_at: Option<Instant>,
+    /// Told how many files wait, for a search to say its matches may not be all.
+    status: Arc<DaemonStatus>,
     /// Documents may be left behind by deletions that were not listed (a whole
     /// folder, or too many): the next pass compares every content row with the
     /// catalogue.
@@ -88,7 +87,7 @@ pub(super) struct ContentBackfill {
 }
 
 impl ContentBackfill {
-    pub(super) fn new(deferred_gauge: Arc<AtomicU64>) -> Self {
+    pub(super) fn new(status: Arc<DaemonStatus>) -> Self {
         Self {
             batch_limit: content::daemon_batch_limit(),
             idle_delay: content::daemon_idle_delay(),
@@ -108,8 +107,8 @@ impl ContentBackfill {
             pass_unread: Some(BTreeSet::new()),
             pass_settled_any: false,
             busy_passes: 0,
-            pass_retry_in: None,
-            deferred_gauge,
+            pass_retry_at: None,
+            status,
             // The first pass after a start compares everything: files may have
             // changed or gone while the daemon was down.
             deletion_seen: true,
@@ -126,7 +125,7 @@ impl ContentBackfill {
         self.cursor = None;
         self.pass_deferred = 0;
         self.pass_busy = 0;
-        self.pass_retry_in = None;
+        self.pass_retry_at = None;
         self.request();
         self.failures = self.failures.saturating_add(1);
         self.snooze_until = Some(Instant::now() + self.doubled_delay(self.failures));
@@ -171,16 +170,18 @@ impl ContentBackfill {
             && std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
         {
             self.changed_unread += 1;
-            self.deferred_gauge.fetch_add(1, Ordering::Relaxed);
+            self.status.pending_content.fetch_add(1, Ordering::Relaxed);
         }
         self.cap_listed();
         self.request();
     }
 
-    /// Files known to hold text not read yet. A pass over the whole catalogue
-    /// counts only what it has passed.
-    fn unread(&self) -> usize {
-        self.pass_deferred + self.pass_busy + self.pass_ahead + self.changed_unread
+    /// Publish how many files are known to hold text not read yet.
+    fn publish_unread(&self) {
+        let unread = self.pass_deferred + self.pass_busy + self.pass_ahead + self.changed_unread;
+        self.status
+            .pending_content
+            .store(unread as u64, Ordering::Relaxed);
     }
 
     fn clear_changed(&mut self) {
@@ -251,7 +252,7 @@ impl ContentBackfill {
         self.pass_ahead = 0;
         self.pass_unread = Some(BTreeSet::new());
         self.pass_settled_any = false;
-        self.pass_retry_in = None;
+        self.pass_retry_at = None;
         self.pass.take()
     }
 
@@ -271,9 +272,9 @@ impl ContentBackfill {
         true
     }
 
-    /// End of a pass that left files unread: stay pending and sleep for
-    /// `retry_in`.
-    fn finish_pass_deferred(&mut self, retry_in: Duration) {
+    /// End of a pass that left files unread: stay pending and sleep until
+    /// `retry_at`.
+    fn finish_pass_deferred(&mut self, retry_at: Instant) {
         let fresh = self.has_fresh_work();
         // What the pass left unread is read again by the next one. Too many
         // to list, the next pass compares the whole catalogue; no deletion
@@ -293,11 +294,11 @@ impl ContentBackfill {
         if fresh {
             return; // the next idle tick runs at normal cadence
         }
-        self.snooze_until = Some(Instant::now() + retry_in.max(self.idle_delay));
+        self.snooze_until = Some(retry_at.max(Instant::now() + self.idle_delay));
     }
 
-    pub(super) fn should_run_when_idle(&self, paused: &AtomicBool) -> bool {
-        self.is_pending && !paused.load(Ordering::Relaxed)
+    pub(super) fn should_run_when_idle(&self, paused: bool) -> bool {
+        self.is_pending && !paused
     }
 
     /// Whether every file left is put off for longer than `wait`.
@@ -351,9 +352,7 @@ pub(super) fn run_content_backfill_batch(
     } else {
         0
     };
-    content_backfill
-        .deferred_gauge
-        .store(content_backfill.unread() as u64, Ordering::Relaxed);
+    content_backfill.publish_unread();
     let work = started.elapsed();
     // Mid-pass the writer stays open, so a batch costs its own commit and not a
     // wait for every merge the pass has started so far; the rest before the
@@ -385,6 +384,7 @@ fn next_batch(content_backfill: &mut ContentBackfill) -> Result<content::Pending
     } else {
         crate::settings::content_cooldown()
     };
+    let begins = content_backfill.pass.is_none();
     let pass = content_backfill.pass.get_or_insert_with(|| {
         if std::mem::take(&mut content_backfill.full) {
             Pass::Catalogue
@@ -399,13 +399,21 @@ fn next_batch(content_backfill: &mut ContentBackfill) -> Result<content::Pending
         Pass::Catalogue => content::pending_catalog_batch_after(cursor, limit, cooldown)?,
         Pass::Listed(paths) => content::pending_listed_batch(paths, cursor, limit, cooldown)?,
     };
+    // A pass over the whole catalogue seldom has more to read than one batch:
+    // only the rest of a longer one is worth counting.
+    if begins && batch.has_more && matches!(pass, Pass::Catalogue) {
+        content_backfill.pass_ahead = batch.files.len()
+            + batch.deferred.len()
+            + content::count_unread_after(next_cursor.clone())?;
+        content_backfill.publish_unread();
+    }
     content_backfill.cursor = next_cursor;
     content_backfill.pass_deferred += batch.deferred.len();
     content_backfill.leave_unread(&batch.deferred);
-    content_backfill.pass_retry_in = content_backfill
-        .pass_retry_in
+    content_backfill.pass_retry_at = content_backfill
+        .pass_retry_at
         .into_iter()
-        .chain(batch.retry_in)
+        .chain(batch.retry_in.map(|wait| Instant::now() + wait))
         .min();
     content::record_skipped_candidates(&batch.non_candidates)
         .context("record policy-skipped entries")?;
@@ -483,18 +491,19 @@ fn end_pass(
         // A busy file is tried again after the idle delay, doubled for each pass
         // in a row that settled nothing; a deferred one once the earliest leaves
         // its cooldown. A file change or a content search asks again sooner.
-        let busy_retry_in =
-            (busy > 0).then(|| content_backfill.doubled_delay(content_backfill.busy_passes));
-        let retry_in = busy_retry_in
+        let now = Instant::now();
+        let busy_retry_at =
+            (busy > 0).then(|| now + content_backfill.doubled_delay(content_backfill.busy_passes));
+        let retry_at = busy_retry_at
             .into_iter()
-            .chain(content_backfill.pass_retry_in)
+            .chain(content_backfill.pass_retry_at)
             .min()
-            .unwrap_or(content_backfill.idle_delay);
+            .unwrap_or(now);
         log::info!(
             "content backfill: {deferred} file(s) deferred by edit cooldown, {busy} busy in another process; retry in ~{}s",
-            retry_in.as_secs()
+            retry_at.saturating_duration_since(now).as_secs()
         );
-        content_backfill.finish_pass_deferred(retry_in);
+        content_backfill.finish_pass_deferred(retry_at);
         return Ok(false);
     }
     if content_backfill.finish_pass() {
@@ -595,8 +604,9 @@ mod tests {
         let index =
             crate::index::open_content_or_create(&crate::config::content_index_dir()).unwrap();
         let f = crate::index::content_fields(&index).unwrap();
-        let gauge = Arc::new(AtomicU64::new(0));
-        let mut backfill = ContentBackfill::new(gauge.clone());
+        let status: Arc<DaemonStatus> = Arc::default();
+        let unread = || status.pending_content.load(Ordering::Relaxed);
+        let mut backfill = ContentBackfill::new(Arc::clone(&status));
         backfill.request();
         let mut writer = None;
 
@@ -616,11 +626,11 @@ mod tests {
             second_wait > first_wait,
             "{second_wait:?} after {first_wait:?}"
         );
-        assert_eq!(gauge.load(Ordering::Relaxed), 1);
-        assert!(backfill.should_run_when_idle(&AtomicBool::new(false)));
+        assert_eq!(unread(), 1);
+        assert!(backfill.should_run_when_idle(false));
 
         assert!(run_content_backfill_batch(&index, &mut writer, &f, &mut backfill).unwrap());
-        assert_eq!(gauge.load(Ordering::Relaxed), 0);
+        assert_eq!(unread(), 0);
         let hits = crate::query::search_content(&index.reader().unwrap(), "leased", 10).unwrap();
         assert_eq!(hits.len(), 1);
     }
@@ -642,18 +652,45 @@ mod tests {
         let index =
             crate::index::open_content_or_create(&crate::config::content_index_dir()).unwrap();
         let f = crate::index::content_fields(&index).unwrap();
-        let gauge = Arc::new(AtomicU64::new(0));
-        let mut backfill = ContentBackfill::new(gauge.clone());
+        let status: Arc<DaemonStatus> = Arc::default();
+        let unread = || status.pending_content.load(Ordering::Relaxed);
+        let mut backfill = ContentBackfill::new(Arc::clone(&status));
         backfill.full = false;
         for path in [&files[0], &files[1], &files[0], &folder] {
             backfill.touch(path);
         }
-        assert_eq!(gauge.load(Ordering::Relaxed), 2);
+        assert_eq!(unread(), 2);
         let mut writer = None;
-        for unread in [1, 0] {
+        for left in [1, 0] {
             run_content_backfill_batch(&index, &mut writer, &f, &mut backfill).unwrap();
-            assert_eq!(gauge.load(Ordering::Relaxed), unread);
+            assert_eq!(unread(), left);
         }
+    }
+
+    /// A pass over the whole catalogue counts the files it has not reached, so a
+    /// search during the first index tells that matches may be missing.
+    #[test]
+    fn catalogue_pass_counts_files_ahead() {
+        let _lock = env_lock();
+        let base = crate::test_env::scratch_dir("bs-backfill-ahead");
+        let _env = backfill_env(&base, "1", "0");
+        let files = ["a.md", "b.md", "c.md", "d.o"].map(|name| base.join(name));
+        for path in &files {
+            std::fs::write(path, b"note body").unwrap();
+        }
+        catalogue_files(&files);
+        let index =
+            crate::index::open_content_or_create(&crate::config::content_index_dir()).unwrap();
+        let f = crate::index::content_fields(&index).unwrap();
+        let status: Arc<DaemonStatus> = Arc::default();
+        let mut backfill = ContentBackfill::new(Arc::clone(&status));
+        backfill.request();
+        let mut writer = None;
+        let left = [(); 3].map(|()| {
+            run_content_backfill_batch(&index, &mut writer, &f, &mut backfill).unwrap();
+            status.pending_content.load(Ordering::Relaxed)
+        });
+        assert_eq!(left, [2, 1, 0]);
     }
 
     /// A file the cooldown deferred in an early batch of a pass still keeps the
@@ -681,15 +718,16 @@ mod tests {
         let index =
             crate::index::open_content_or_create(&crate::config::content_index_dir()).unwrap();
         let f = crate::index::content_fields(&index).unwrap();
-        let gauge = Arc::new(AtomicU64::new(0));
-        let mut backfill = ContentBackfill::new(gauge.clone());
+        let status: Arc<DaemonStatus> = Arc::default();
+        let unread = || status.pending_content.load(Ordering::Relaxed);
+        let mut backfill = ContentBackfill::new(Arc::clone(&status));
         backfill.request();
         let mut writer = None;
 
         assert!(!run_content_backfill_batch(&index, &mut writer, &f, &mut backfill).unwrap());
         assert!(!run_content_backfill_batch(&index, &mut writer, &f, &mut backfill).unwrap());
-        assert_eq!(gauge.load(Ordering::Relaxed), 1);
-        assert!(backfill.should_run_when_idle(&AtomicBool::new(false)));
+        assert_eq!(unread(), 1);
+        assert!(backfill.should_run_when_idle(false));
     }
 
     /// A pass over the whole catalogue that the cooldown leaves unfinished is
@@ -925,7 +963,7 @@ mod tests {
     /// or the bodies they ask for are never extracted.
     #[test]
     fn repeated_warm_keeps_the_deadline() {
-        let mut backfill = ContentBackfill::new(Arc::new(AtomicU64::new(0)));
+        let mut backfill = ContentBackfill::new(Arc::default());
         backfill.request();
         backfill.warm();
         let first = backfill.wait_before_batch();

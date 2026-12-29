@@ -2,6 +2,7 @@
 //! peers, parse newline-delimited versioned requests, and reply. The wire types
 //! and the client live in the shared `big-indexd-client` crate; this module
 //! only serves.
+use crate::daemon_status::{Activity, DaemonStatus};
 use crate::history::SharedHistory;
 use crate::watch::{WatchControlCommand, WatchMessage};
 use crate::{catalogue, config, index, origin, query, settings};
@@ -16,29 +17,17 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::Sender;
 use tantivy::IndexReader;
-
-/// Handle the IPC thread uses to drive the watcher: deliver lifecycle commands and
-/// read the live `paused` flag for `status`.
-pub struct Control {
-    pub commands: Sender<WatchMessage>,
-    pub paused: Arc<AtomicBool>,
-    pub activity: Arc<AtomicU8>,
-    /// Files whose content extraction is deferred by the edit cooldown or by
-    /// another process holding them busy; query and status replies carry it
-    /// so a client can say content is still being indexed.
-    pub pending_content: Arc<AtomicU64>,
-    /// Folders the watcher could not watch.
-    pub unwatched_dirs: Arc<AtomicU64>,
-}
 
 /// What the daemon answers from, shared by every connection.
 pub struct Server {
     pub names: IndexReader,
     pub contents: IndexReader,
-    pub control: Control,
+    /// Where the watcher takes its commands.
+    pub commands: Sender<WatchMessage>,
+    pub status: Arc<DaemonStatus>,
     pub origin_db: PathBuf,
     pub state_db: PathBuf,
     /// The versions writer's own: only it knows whether reflinks work and
@@ -142,24 +131,35 @@ impl Server {
         Ok(())
     }
 
-    fn status(&self) -> Reply {
-        let control = &self.control;
-        let paused = control.paused.load(Ordering::Relaxed);
+    /// Queue `command` for the watcher. The reply says it was taken, not that it
+    /// is done.
+    fn command(&self, command: WatchControlCommand) -> Reply {
+        if self.status.activity() == Activity::Failed
+            && matches!(
+                command,
+                WatchControlCommand::Rebuild | WatchControlCommand::ReindexPath(_)
+            )
+        {
+            return failure("indexing failed; ask again after the service starts anew");
+        }
+        match self.commands.send(WatchMessage::ControlCommand(command)) {
+            Ok(()) => ok(),
+            Err(_) => failure("watcher thread is gone; daemon is shutting down"),
+        }
+    }
+
+    fn status_reply(&self) -> Reply {
         Reply::Status {
             v: PROTOCOL_VERSION,
             indexed: index::document_count(&self.names),
-            paused,
-            activity: crate::watch::activity_label(
-                paused,
-                control.activity.load(Ordering::Relaxed),
-            )
-            .to_string(),
+            paused: self.status.is_paused(),
+            activity: self.status.label().to_string(),
             capabilities: daemon_capabilities(&self.contents),
-            pending_content: control.pending_content.load(Ordering::Relaxed),
+            pending_content: self.status.pending_content.load(Ordering::Relaxed),
             content_docs: index::document_count(&self.contents),
             name_index_bytes: flat_directory_file_bytes(&config::index_dir()),
             content_index_bytes: flat_directory_file_bytes(&config::content_index_dir()),
-            unwatched_dirs: control.unwatched_dirs.load(Ordering::Relaxed),
+            unwatched_dirs: self.status.unwatched_dirs.load(Ordering::Relaxed),
             version: env!("CARGO_PKG_VERSION").to_string(),
         }
     }
@@ -330,7 +330,7 @@ impl Connection {
 
     // shape: maps fields: each request to the reply that answers it.
     fn answer(&self, body: RequestBody) -> Reply {
-        let control = &self.server.control;
+        let server = &self.server;
         let history = &self.server.history;
         match body {
             RequestBody::Query(request) => self.query(&request),
@@ -355,29 +355,25 @@ impl Connection {
                     writer.register_created(Path::new(&path), app_id.as_deref())
                 })
             }
-            RequestBody::Status => self.server.status(),
+            RequestBody::Status => server.status_reply(),
             // The watcher applies a command between two batches, so the reply says
             // it was taken, not that it is done. The flag changes here: a request
             // right after this one sees the new state.
             RequestBody::Pause => {
-                control.paused.store(true, Ordering::Relaxed);
-                send_control_command(control, WatchControlCommand::Pause)
+                server.status.set_paused(true);
+                server.command(WatchControlCommand::Pause)
             }
             RequestBody::Resume => {
-                control.paused.store(false, Ordering::Relaxed);
-                send_control_command(control, WatchControlCommand::Resume)
+                server.status.set_paused(false);
+                server.command(WatchControlCommand::Resume)
             }
-            RequestBody::Rescan | RequestBody::Rebuild
-                if control.paused.load(Ordering::Relaxed) =>
-            {
-                refusal(
-                    ErrorCode::Paused,
-                    "indexing is paused; run `big-search resume` first",
-                )
-            }
-            RequestBody::Rescan => send_control_command(control, WatchControlCommand::Rescan),
-            RequestBody::Rebuild => send_control_command(control, WatchControlCommand::Rebuild),
-            RequestBody::Reindex(request) => reindex_reply(control, request),
+            RequestBody::Rescan | RequestBody::Rebuild if server.status.is_paused() => refusal(
+                ErrorCode::Paused,
+                "indexing is paused; run `big-search resume` first",
+            ),
+            RequestBody::Rescan => server.command(WatchControlCommand::Rescan),
+            RequestBody::Rebuild => server.command(WatchControlCommand::Rebuild),
+            RequestBody::Reindex(request) => reindex_reply(server, request),
             // Done here so the reply says whether the rows are gone.
             RequestBody::ClearOrigin => clear_origin_reply(),
             RequestBody::Versions(request) => versions_reply(history, request),
@@ -402,14 +398,12 @@ impl Connection {
     }
 
     fn query(&self, request: &QueryRequest) -> Reply {
-        let control = &self.server.control;
+        let server = &self.server;
         let wants_content = matches!(request.mode, Mode::Content | Mode::Both);
         if wants_content {
             // A content search is the strongest signal that deferred bodies
             // are wanted now: nudge the watcher to extract them, cooldown-free.
-            let _ = control.commands.send(WatchMessage::ControlCommand(
-                WatchControlCommand::WarmContent,
-            ));
+            let _ = server.command(WatchControlCommand::WarmContent);
         }
         let indexes = query::QueryIndexes {
             name: &self.server.names,
@@ -427,7 +421,7 @@ impl Connection {
         ) {
             Ok(mut outcome) => {
                 if wants_content {
-                    outcome.content_pending = control.pending_content.load(Ordering::Relaxed);
+                    outcome.content_pending = server.status.pending_content.load(Ordering::Relaxed);
                 }
                 Reply::Query {
                     v: PROTOCOL_VERSION,
@@ -450,8 +444,8 @@ fn register_pair(
     register_origin(|writer| register(writer, Path::new(src), Path::new(dst), app_id.as_deref()))
 }
 
-fn reindex_reply(control: &Control, request: PathRequest) -> Reply {
-    if control.paused.load(Ordering::Relaxed) {
+fn reindex_reply(server: &Server, request: PathRequest) -> Reply {
+    if server.status.is_paused() {
         return refusal(ErrorCode::Paused, "indexing is paused");
     }
     // A forced read walks and watches the path: never one the person
@@ -459,7 +453,7 @@ fn reindex_reply(control: &Control, request: PathRequest) -> Reply {
     let Some(path) = settings::sources().resolved_client_path(Path::new(&request.path)) else {
         return outside_sources(&request.path, "is not in a searched folder");
     };
-    send_control_command(control, WatchControlCommand::ReindexPath(path))
+    server.command(WatchControlCommand::ReindexPath(path))
 }
 
 fn clear_origin_reply() -> Reply {
@@ -600,24 +594,6 @@ fn register_origin(f: impl FnOnce(&origin::OriginWriter) -> Result<()>) -> Reply
     match origin::OriginWriter::open(config::origin_db_path()).and_then(|writer| f(&writer)) {
         Ok(()) => ok(),
         Err(e) => failure(format!("origin registration failed: {e:#}")),
-    }
-}
-
-fn send_control_command(control: &Control, control_command: WatchControlCommand) -> Reply {
-    if control.activity.load(Ordering::Relaxed) == crate::watch::ACTIVITY_FAILED
-        && matches!(
-            control_command,
-            WatchControlCommand::Rebuild | WatchControlCommand::ReindexPath(_)
-        )
-    {
-        return failure("indexing failed; ask again after the service starts anew");
-    }
-    match control
-        .commands
-        .send(WatchMessage::ControlCommand(control_command))
-    {
-        Ok(()) => ok(),
-        Err(_) => failure("watcher thread is gone; daemon is shutting down"),
     }
 }
 

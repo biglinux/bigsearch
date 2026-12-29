@@ -14,12 +14,14 @@
 //! - `query`, `ipc`: answering searches, in-process and over the socket.
 //! - `origin`, `browser_downloads`, `history`: where a file came from and its
 //!   earlier versions.
+//! - `daemon_status`: what the running service says it is doing.
 //! - `throttle`: staying out of the person's way.
 pub mod browser_downloads;
 pub mod catalogue;
 pub mod cjk_tokenizer;
 pub mod config;
 pub mod content;
+pub mod daemon_status;
 pub mod epoch;
 pub mod extract;
 mod extract_mail;

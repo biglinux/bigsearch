@@ -305,7 +305,7 @@ fn cmd_status() -> Result<()> {
         println!(
             "{}",
             yellow(&format!(
-                "content pending: {} file(s) recently edited or busy in another program",
+                "content pending: {} file(s) whose text is still to be read",
                 status.pending_content
             ))
         );
@@ -573,11 +573,9 @@ fn print_search_notes(words: &str, outcome: &big_indexd_client::QueryOutcome, co
             "the search read only the first {CANDIDATE_CEILING} matches, so some may be missing; add words to narrow it"
         ));
     }
-    // "Loading" hint: files recently edited or busy in another program are not
-    // extracted yet (this very search already told the daemon to try them now).
     if outcome.content_pending > 0 {
         print_note(&format!(
-            "the content of {} file(s) recently edited or busy in another program is not indexed yet; search again in a moment",
+            "the text of {} file(s) is still to be read, so some matches may be missing",
             outcome.content_pending
         ));
     }

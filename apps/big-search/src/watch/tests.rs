@@ -53,7 +53,7 @@ fn paused_loop_keeps_history_events() {
     let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
     let roots = [base.join("docs")];
     let (watch_loop, tx, history_rx) = stopping_loop(&base, &roots);
-    watch_loop.runtime.paused.store(true, Ordering::Relaxed);
+    watch_loop.status.set_paused(true);
     let saved = roots[0].join("a.odt");
     let (from, to) = (roots[0].join("b.odt"), roots[0].join("c.odt"));
     let renamed = notify::Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
@@ -388,7 +388,7 @@ fn overtaken_pause_forgets_the_run() {
     let inotify = start_inotify(std::sync::mpsc::channel().0, roots.to_vec()).unwrap();
     watch_loop.watches = Watches::new(
         inotify.watcher,
-        &watch_loop.runtime,
+        &watch_loop.status,
         watch_list.unwrap(),
         Some(7),
     );
@@ -406,7 +406,11 @@ fn overtaken_pause_forgets_the_run() {
     assert!(recorded(&watch_loop));
     watch_loop.watches.walk_begins().unwrap();
     assert!(!recorded(&watch_loop));
-    watch_loop.watches.failed.store(1, Ordering::Relaxed);
+    watch_loop
+        .watches
+        .status
+        .unwatched_dirs
+        .store(1, Ordering::Relaxed);
     watch_loop.watches.record_run(SystemTime::now()).unwrap();
     assert!(!recorded(&watch_loop));
 }
@@ -424,7 +428,7 @@ fn pause_stops_indexing() {
     std::fs::write(&file, "alpha").unwrap();
     let (mut watch_loop, _tx, _history_rx) = stopping_loop(&base, &roots);
     for paused in [true, false] {
-        watch_loop.runtime.paused.store(paused, Ordering::Relaxed);
+        watch_loop.status.set_paused(paused);
         watch_loop.heard.hear(Ok(created(file.clone())));
         watch_loop.handle(WatchMessage::Heard).unwrap();
         assert_eq!(watch_loop.state.contains(&file).unwrap(), !paused);
@@ -449,7 +453,7 @@ fn overtaken_rebuild_runs_on_resume() {
         .unwrap();
     writer.commit().unwrap();
     let mut documents_after = |paused, command| {
-        watch_loop.runtime.paused.store(paused, Ordering::Relaxed);
+        watch_loop.status.set_paused(paused);
         watch_loop
             .handle(WatchMessage::ControlCommand(command))
             .unwrap();
@@ -481,7 +485,7 @@ fn failed_index_passes_saves_on() {
         .execute_batch("DROP TABLE file_state")
         .unwrap();
     let heard = Arc::clone(&watch_loop.heard);
-    let activity = Arc::clone(&watch_loop.runtime.activity);
+    let status = Arc::clone(&watch_loop.status);
     heard.hear(Ok(created(during.clone())));
     let mut batch = heard.take().unwrap();
     batch.folders.insert(roots[0].clone());
@@ -489,9 +493,9 @@ fn failed_index_passes_saves_on() {
 
     tx.send(WatchMessage::ControlCommand(WatchControlCommand::Rescan))
         .unwrap();
-    let (late_save, late_activity) = (after.clone(), Arc::clone(&activity));
+    let (late_save, late_status) = (after.clone(), Arc::clone(&status));
     let late = std::thread::spawn(move || {
-        while late_activity.load(Ordering::Relaxed) != ACTIVITY_FAILED {
+        while late_status.activity() != Activity::Failed {
             std::thread::sleep(Duration::from_millis(5));
         }
         heard.hear(Ok(created(late_save)));
@@ -537,12 +541,12 @@ fn failed_start_forgets_saved_run() {
     let disk = crate::sqlite::open_store(&state_db, Duration::ZERO).unwrap();
     disk.execute_batch(FILL_DISK).unwrap();
 
-    let activity = Arc::new(AtomicU8::new(ACTIVITY_INDEXING));
+    let status = Arc::new(DaemonStatus::starting());
     let (tx, rx) = std::sync::mpsc::channel();
     let inotify = start_inotify(tx.clone(), roots.to_vec()).unwrap();
-    let seen = Arc::clone(&activity);
+    let seen = Arc::clone(&status);
     let stop = std::thread::spawn(move || {
-        while seen.load(Ordering::Relaxed) != ACTIVITY_FAILED {
+        while seen.activity() != Activity::Failed {
             std::thread::sleep(Duration::from_millis(5));
         }
         disk.execute_batch(FREE_DISK).unwrap();
@@ -560,7 +564,7 @@ fn failed_start_forgets_saved_run() {
             fingerprint: Some(1),
         },
         state,
-        WatchRuntime::new(Arc::default(), activity, Arc::default(), Arc::default()),
+        status,
         inotify,
         rx,
         crate::history::SharedHistory::new(crate::history::History::open(
@@ -667,15 +671,10 @@ fn stopping_loop<'a>(
     let state_db = base.join("state.db");
     let (tx, rx) = std::sync::mpsc::channel();
     let (history_tx, history_rx) = std::sync::mpsc::channel();
-    let runtime = WatchRuntime::new(
-        Arc::default(),
-        Arc::default(),
-        Arc::default(),
-        Arc::default(),
-    );
+    let status: Arc<DaemonStatus> = Arc::default();
     let watch_list = State::open(&state_db, crate::catalogue::WATCH_NAMESPACE).unwrap();
     let inotify = start_inotify(tx.clone(), roots.to_vec()).unwrap();
-    let watches = Watches::new(inotify.watcher, &runtime, watch_list, None);
+    let watches = Watches::new(inotify.watcher, &status, watch_list, None);
     let watch_loop = WatchLoop {
         content_backfill: ContentBackfill::new(Arc::default()),
         stop_status: None,
@@ -694,7 +693,7 @@ fn stopping_loop<'a>(
         content_fields: content_fields(&content_index).unwrap(),
         f: fields(&index).unwrap(),
         rx,
-        runtime,
+        status,
         state: State::open(&state_db, crate::catalogue::NAME_NAMESPACE).unwrap(),
         roots,
         content_index,
@@ -750,7 +749,7 @@ fn mount_walk_clears_its_request() {
     let (mut watch_loop, _tx, _history_rx) = stopping_loop(&base, &roots);
     let pending = Arc::new(AtomicBool::new(true));
     // Paused, the request is let go without a walk: resume walks.
-    watch_loop.runtime.paused.store(true, Ordering::Relaxed);
+    watch_loop.status.set_paused(true);
     watch_loop
         .handle(WatchMessage::MountsChanged(Arc::clone(&pending)))
         .unwrap();
@@ -765,7 +764,7 @@ fn mount_walk_clears_its_request() {
             .unwrap(),
         "a paused watcher walked"
     );
-    watch_loop.runtime.paused.store(false, Ordering::Relaxed);
+    watch_loop.status.set_paused(false);
     pending.store(true, Ordering::Relaxed);
     watch_loop
         .handle(WatchMessage::MountsChanged(Arc::clone(&pending)))
