@@ -162,9 +162,9 @@ fn run() -> Result<()> {
 }
 
 fn prepare_data_dir() {
-    // tantivy logs every segment it maps at info.
+    // symphonia warns of every odd byte in a person's music.
     env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or("info,tantivy=warn"),
+        env_logger::Env::default().default_filter_or("warn,big_search=info,symphonia=off"),
     )
     .init();
 
