@@ -828,9 +828,10 @@ D-Bus. `deny.toml` admits crates.io only, and `Cargo.lock` is committed.
   worker and no thread). A start from the saved folder list does not walk the
   catalogue to give every document its first version: that pass runs after a
   walking start (the first one included), on `big-search rescan`, on resume
-  and after an inotify overflow. A document created while the service was
-  stopped, or present when versions are turned on, gets its first version at
-  the next rescan or its first heard save. One another program holds when its
+  and after an inotify overflow. A document saved while the service was
+  stopped, or in a folder before it was watched, gets its version once the
+  walk of that folder finds it; one there when versions are turned on, at the
+  next rescan or its first heard save. One another program holds when its
   version is due is tried again every 3 seconds for a minute. Origin and
   browser downloads are optional the same way (`origin`,
   `origin-browser-history`).

@@ -235,7 +235,7 @@ pub(super) fn catch_up_at_start(
             watches,
             state,
             path_scope,
-            entries,
+            &entries,
             Some(&catch_up.watched),
         )?);
     }
@@ -278,7 +278,7 @@ fn read_replaced_anew(
             watches,
             state,
             path_scope,
-            HashSet::from([dir]),
+            &HashSet::from([dir]),
             None,
         )?);
     }

@@ -21,7 +21,7 @@ pub(super) fn reconcile_batch(
     watches: &mut Watches,
     state: &mut State,
     scope: &scan::Scope,
-    batch: HashSet<PathBuf>,
+    batch: &HashSet<PathBuf>,
     watched: Option<&HashSet<PathBuf>>,
 ) -> Result<scan::ReconcileOutcome> {
     let mut pass = ReconcilePass {
@@ -34,7 +34,7 @@ pub(super) fn reconcile_batch(
         offline_sources: None,
     };
     for path in batch {
-        pass.path(watches, state, &path)?;
+        pass.path(watches, state, path)?;
     }
     // A folder the pass could not read leaves this run unable to vouch for it.
     watches.missed |= pass.outcome.unread;

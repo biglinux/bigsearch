@@ -25,6 +25,7 @@ use event_batch::{Heard, MAX_FOLDERS, Rescan, WatchBatch, observe_origin_batch};
 use notify::{Config, EventKindMask, RecommendedWatcher, Watcher};
 use reconcile::{evict, reconcile_batch, reconcile_forced};
 use start::{catch_up_at_start, watch_initial_dirs};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -210,16 +211,16 @@ pub fn run(
             )?;
             watches.record_run(scope.started)
         });
-    // The first pass compares the whole catalogue: the catch-up's list adds
-    // nothing to it.
-    let _ = state.take_changes();
+    // The first content pass compares the whole catalogue: only the versions
+    // worker needs the catch-up's list.
+    let changes = state.take_changes();
     let origin_writer = open_origin_writer();
 
     let mut content_backfill = ContentBackfill::new(runtime.pending_content.clone());
     content_backfill.request();
     runtime.activity.store(ACTIVITY_IDLE, Ordering::Relaxed);
 
-    let watch_loop = WatchLoop {
+    let mut watch_loop = WatchLoop {
         content_backfill,
         stop_status: None,
         rebuild_on_resume: false,
@@ -244,7 +245,10 @@ pub fn run(
         index,
     };
     let status = match caught_up {
-        Ok(()) => watch_loop.run_until_stopped(),
+        Ok(()) => {
+            watch_loop.send_unheard_saves(&changes, &HashSet::new());
+            watch_loop.run_until_stopped()
+        }
         // The folders are watched: their saves are heard until the end, as after
         // a batch that failed.
         Err(error) => {
@@ -794,7 +798,7 @@ impl WatchLoop<'_> {
         // Before the index, which may take long or fail: a save falls due for
         // the worker meanwhile, and the document may have left its path.
         self.send_history(batch.history_events, batch.history_missed);
-        let mut outcome = self.reconcile_heard(batch.paths, &batch.folders)?;
+        let mut outcome = self.reconcile_heard(&batch.paths, &batch.folders)?;
         if batch.history_overflow {
             self.begin_versions_pass();
         }
@@ -811,12 +815,12 @@ impl WatchLoop<'_> {
         } else {
             None
         };
-        self.finish_batch(outcome, walk_started)
+        self.finish_batch(outcome, &batch.paths, walk_started)
     }
 
     fn reconcile_heard(
         &mut self,
-        paths: std::collections::HashSet<PathBuf>,
+        paths: &HashSet<PathBuf>,
         folders: &std::collections::BTreeSet<PathBuf>,
     ) -> Result<scan::ReconcileOutcome> {
         let mut outcome = reconcile_batch(
@@ -854,6 +858,28 @@ impl WatchLoop<'_> {
         }
     }
 
+    /// Tell the versions worker of the documents in `changes` that no event
+    /// told, not being in `heard`: saved before the service started, or before
+    /// their folder was watched.
+    fn send_unheard_saves(
+        &mut self,
+        changes: &crate::catalogue::Changes,
+        heard: &HashSet<PathBuf>,
+    ) {
+        let unheard: Vec<_> = changes
+            .set
+            .iter()
+            .filter(|path| !heard.contains(*path) && crate::history::may_be_a_document(path))
+            .cloned()
+            .map(crate::history::HistoryEvent::Changed)
+            .collect();
+        if changes.overflow || unheard.len() > WatchBatch::HISTORY_LIMIT {
+            self.begin_versions_pass();
+        } else {
+            self.send_history(unheard, false);
+        }
+    }
+
     /// Walk every source against the catalogue on request, as one batch.
     fn walk_sources(&mut self) -> Result<()> {
         self.runtime
@@ -861,7 +887,7 @@ impl WatchLoop<'_> {
             .store(ACTIVITY_INDEXING, Ordering::Relaxed);
         let mut outcome = scan::ReconcileOutcome::default();
         let started = self.rescan_sources(&mut outcome)?;
-        self.finish_batch(outcome, Some(started))?;
+        self.finish_batch(outcome, &HashSet::new(), Some(started))?;
         self.runtime
             .activity
             .store(ACTIVITY_IDLE, Ordering::Relaxed);
@@ -914,10 +940,12 @@ impl WatchLoop<'_> {
 
     /// Commit the name index and persist the catalogue when `outcome` changed
     /// them, and after a walk of the sources that began at `walk_started`,
-    /// record the run for the next start.
+    /// record the run for the next start. `heard` holds the paths the events
+    /// of the batch named.
     fn finish_batch(
         &mut self,
         outcome: scan::ReconcileOutcome,
+        heard: &HashSet<PathBuf>,
         walk_started: Option<SystemTime>,
     ) -> Result<()> {
         if outcome.index_changed {
@@ -930,8 +958,12 @@ impl WatchLoop<'_> {
         self.watches.persist()?;
         if outcome.any() {
             self.state.persist()?;
-            self.content_backfill
-                .note_changes(self.state.take_changes());
+            let changes = self.state.take_changes();
+            // The versions pass that goes with a walk covers its saves.
+            if walk_started.is_none() {
+                self.send_unheard_saves(&changes, heard);
+            }
+            self.content_backfill.note_changes(changes);
             crate::throttle::release_idle_memory();
         }
         if let Some(started) = walk_started {

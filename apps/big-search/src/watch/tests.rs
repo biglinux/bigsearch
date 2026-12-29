@@ -787,6 +787,36 @@ fn mount_walk_clears_its_request() {
     );
 }
 
+/// A document written in a new folder before the folder was watched is told to
+/// the versions worker too, and one its event told is not told twice.
+#[test]
+fn unheard_saves_reach_versions() {
+    let _lock = env_lock();
+    let base = scratch_dir("bs-unheard-saves");
+    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
+    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let roots = [base.join("docs")];
+    let folder = roots[0].join("new");
+    std::fs::create_dir_all(&folder).unwrap();
+    let (mut watch_loop, _tx, history_rx) = stopping_loop(&base, &roots);
+    let (heard, unheard) = (roots[0].join("heard.odt"), folder.join("unheard.odt"));
+    for path in [&heard, &unheard, &folder.join("program.o")] {
+        std::fs::write(path, "text").unwrap();
+    }
+    watch_loop.heard.hear(Ok(created(heard.clone())));
+    watch_loop.heard.hear(Ok(created(folder)));
+    let batch = watch_loop.heard.take().unwrap();
+    watch_loop.apply_batch(batch).unwrap();
+    let told: Vec<PathBuf> = history_rx
+        .try_iter()
+        .map(|event| match event {
+            HistoryEvent::Changed(path) => path,
+            _ => panic!("not a save"),
+        })
+        .collect();
+    assert_eq!(told, [heard, unheard]);
+}
+
 /// Saves lost with an overflowed kernel queue are offered again by the
 /// versions pass the rescan begins.
 #[test]

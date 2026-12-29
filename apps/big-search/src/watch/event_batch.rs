@@ -187,7 +187,7 @@ impl WatchBatch {
 
     /// Most files one batch offers the versions worker; the catalogue pass
     /// covers the rest of a large burst (e.g. an unpacked archive).
-    const HISTORY_LIMIT: usize = 512;
+    pub(super) const HISTORY_LIMIT: usize = 512;
 
     /// Note what may have been saved, what left its path, and the renames as
     /// pairs: the save that usually follows a rename replaces the inode, so
