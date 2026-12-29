@@ -310,12 +310,17 @@ fn candidates(text: &str) -> Vec<Found> {
         }
     }
     for c in DAY_MONTH_YEAR.captures_iter(text) {
-        if let Some(m) = month(&c[2]) {
+        if let Some(m) = month(&c[2])
+            && !opens_postal_code(text, &c)
+        {
             push_calendar_date(&mut out, &c[3], m, &c[1], span(&c));
         }
     }
     for c in MONTH_DAY_YEAR.captures_iter(text) {
-        if let Some(m) = month(&c[1]) {
+        if let Some(m) = month(&c[1])
+            && opens_a_date(&c[1])
+            && !opens_postal_code(text, &c)
+        {
             push_calendar_date(&mut out, &c[3], m, &c[2], span(&c));
         }
     }
@@ -331,6 +336,72 @@ fn candidates(text: &str) -> Vec<Found> {
     }
     formal_candidates(text, &mut out);
     out
+}
+
+/// Whether a date may open with the month `name`, as in English: its names, and
+/// the whole ones of Spanish and Portuguese. Any other there is a word: "iPad
+/// Pro 11 2024".
+fn opens_a_date(name: &str) -> bool {
+    matches!(
+        fold_lower(name).as_str(),
+        "jan"
+            | "january"
+            | "enero"
+            | "janeiro"
+            | "feb"
+            | "february"
+            | "febrero"
+            | "fevereiro"
+            | "mar"
+            | "march"
+            | "marzo"
+            | "marco"
+            | "apr"
+            | "april"
+            | "abril"
+            | "may"
+            | "mayo"
+            | "maio"
+            | "jun"
+            | "june"
+            | "junio"
+            | "junho"
+            | "jul"
+            | "july"
+            | "julio"
+            | "julho"
+            | "aug"
+            | "august"
+            | "agosto"
+            | "sep"
+            | "sept"
+            | "september"
+            | "septiembre"
+            | "setiembre"
+            | "setembro"
+            | "oct"
+            | "october"
+            | "octubre"
+            | "outubro"
+            | "nov"
+            | "november"
+            | "noviembre"
+            | "novembro"
+            | "dec"
+            | "december"
+            | "diciembre"
+            | "dezembro"
+    )
+}
+
+/// Whether the year `date` ends on is half a Portuguese postal code: "Rua 5 de
+/// Outubro 1050-047 Lisboa".
+fn opens_postal_code(text: &str, date: &regex::Captures<'_>) -> bool {
+    let (at, len) = span(date);
+    text[at + len..].strip_prefix('-').is_some_and(|rest| {
+        let digits = rest.bytes().take(4).take_while(u8::is_ascii_digit);
+        digits.count() == 3
+    })
 }
 
 /// Byte offset and length of the whole match.
@@ -714,6 +785,31 @@ mod tests {
             ("תל אביב, 4 באוקטובר 2026", "2026-10-04"),
             ("北京，2026年10月4日", "2026-10-04"),
             ("서울, 2026년 10월 4일", "2026-10-04"),
+        ] {
+            assert_eq!(document_date(text).as_deref(), Some(iso), "{text}");
+        }
+    }
+
+    /// A word that is a month name in some language dates nothing where that
+    /// language would not write it, and four digits may open a postal code.
+    #[test]
+    fn words_like_months_are_no_dates() {
+        for text in [
+            "iPad Pro 11 2024",
+            "Windows 10 Pro 2024",
+            "We set 10 2048-bit keys",
+            "The LED 12 2020 model",
+            "Augusta 15 2024",
+            "Intel Core i7 13th Gen 2023",
+            "Rua 25 de Abril 15 1250-096 Lisboa",
+            "Rua 5 de Outubro 1050-047 Lisboa",
+        ] {
+            assert!(candidates(text).is_empty(), "{text}");
+        }
+        for (text, iso) in [
+            ("Bogotá, octubre 4, 2026", "2026-10-04"),
+            ("Roma, 10 set 2026", "2026-09-10"),
+            ("Boston, Sept. 4th 2026", "2026-09-04"),
         ] {
             assert_eq!(document_date(text).as_deref(), Some(iso), "{text}");
         }

@@ -215,7 +215,6 @@ pub const MONTHS: &[(&str, u32)] = &[
     ("paź", 10),
     ("październik", 10),
     ("października", 10),
-    ("pro", 12),
     ("prosinac", 12),
     ("prosinca", 12),
     ("prosince", 12),

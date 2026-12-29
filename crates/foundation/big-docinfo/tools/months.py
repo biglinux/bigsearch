@@ -50,6 +50,8 @@ LANGUAGES = [
     "uk_UA",
 ]
 KEYS = ("mon", "alt_mon", "abmon", "ab_alt_mon")
+# Abbreviations met more often as a product's name: "Windows 10 Pro 2024".
+WORDS = {"pro"}
 FOLD = {
     c: base
     for chars, base in (
@@ -102,7 +104,7 @@ def main():
                 continue
             for month, name in enumerate(values, 1):
                 name = fold(name.strip().rstrip("."))
-                if len(name) >= 3 and name.isalpha():
+                if len(name) >= 3 and name.isalpha() and name not in WORDS:
                     meaning[name].add(month)
                     # Finnish dates take the partitive ("4. lokakuuta"), which glibc lacks.
                     if locale == "fi_FI" and key == "mon":
