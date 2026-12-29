@@ -81,7 +81,7 @@ check() {
 }
 
 package_big-search() {
-    pkgdesc="Lean unprivileged filename + content search daemon for the Linux desktop"
+    pkgdesc="Find files by name and content, kept current as they change, light on old hardware"
     depends=('glibc' 'libgcc' 'sqlite' 'poppler' 'antiword' 'shared-mime-info')
 
     cd "${srcdir}/${pkgbase}" || return
