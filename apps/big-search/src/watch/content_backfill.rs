@@ -508,7 +508,7 @@ fn end_pass(
     }
     if content_backfill.finish_pass() {
         log::info!("content backfill: complete");
-        crate::index::mark_content_state_synced(&crate::config::content_index_dir())
+        crate::index::mark_content_state_synced(&crate::paths::content_index_dir())
             .context("mark content index synced")?;
         return Ok(true);
     }
@@ -582,7 +582,7 @@ mod tests {
 
     fn catalogue_files(files: &[PathBuf]) {
         let mut catalog =
-            catalogue::State::open(&crate::config::state_db_path(), NAME_NAMESPACE).unwrap();
+            catalogue::State::open(&crate::paths::state_db_path(), NAME_NAMESPACE).unwrap();
         for path in files {
             let (mtime, size) = catalogue::meta(path).unwrap();
             catalog.set(path, mtime, size);
@@ -602,7 +602,7 @@ mod tests {
         std::fs::write(&shared, b"leased body").unwrap();
         catalogue_files(std::slice::from_ref(&shared));
         let index =
-            crate::index::open_content_or_create(&crate::config::content_index_dir()).unwrap();
+            crate::index::open_content_or_create(&crate::paths::content_index_dir()).unwrap();
         let f = crate::index::content_fields(&index).unwrap();
         let status: Arc<DaemonStatus> = Arc::default();
         let unread = || status.pending_content.load(Ordering::Relaxed);
@@ -650,7 +650,7 @@ mod tests {
         std::fs::create_dir(&folder).unwrap();
         catalogue_files(&files);
         let index =
-            crate::index::open_content_or_create(&crate::config::content_index_dir()).unwrap();
+            crate::index::open_content_or_create(&crate::paths::content_index_dir()).unwrap();
         let f = crate::index::content_fields(&index).unwrap();
         let status: Arc<DaemonStatus> = Arc::default();
         let unread = || status.pending_content.load(Ordering::Relaxed);
@@ -680,7 +680,7 @@ mod tests {
         }
         catalogue_files(&files);
         let index =
-            crate::index::open_content_or_create(&crate::config::content_index_dir()).unwrap();
+            crate::index::open_content_or_create(&crate::paths::content_index_dir()).unwrap();
         let f = crate::index::content_fields(&index).unwrap();
         let status: Arc<DaemonStatus> = Arc::default();
         let mut backfill = ContentBackfill::new(Arc::clone(&status));
@@ -716,7 +716,7 @@ mod tests {
         }
         catalogue_files(&files);
         let index =
-            crate::index::open_content_or_create(&crate::config::content_index_dir()).unwrap();
+            crate::index::open_content_or_create(&crate::paths::content_index_dir()).unwrap();
         let f = crate::index::content_fields(&index).unwrap();
         let status: Arc<DaemonStatus> = Arc::default();
         let unread = || status.pending_content.load(Ordering::Relaxed);
@@ -751,7 +751,7 @@ mod tests {
             .unwrap();
         catalogue_files(&[edited.clone(), settled]);
         let index =
-            crate::index::open_content_or_create(&crate::config::content_index_dir()).unwrap();
+            crate::index::open_content_or_create(&crate::paths::content_index_dir()).unwrap();
         let f = crate::index::content_fields(&index).unwrap();
         let mut backfill = ContentBackfill::new(Arc::default());
         backfill.request();
@@ -784,7 +784,7 @@ mod tests {
         let base = crate::test_env::scratch_dir("bs-backfill-listed-unread");
         let _env = backfill_env(&base, "250", "3600");
         let index =
-            crate::index::open_content_or_create(&crate::config::content_index_dir()).unwrap();
+            crate::index::open_content_or_create(&crate::paths::content_index_dir()).unwrap();
         let f = crate::index::content_fields(&index).unwrap();
         let mut backfill = ContentBackfill::new(Arc::default());
         let mut writer = None;
@@ -829,7 +829,7 @@ mod tests {
         }
         catalogue_files(&files);
         let index =
-            crate::index::open_content_or_create(&crate::config::content_index_dir()).unwrap();
+            crate::index::open_content_or_create(&crate::paths::content_index_dir()).unwrap();
         let f = crate::index::content_fields(&index).unwrap();
         let mut backfill = ContentBackfill::new(Arc::default());
         let mut writer = None;
@@ -854,7 +854,7 @@ mod tests {
     }
 
     fn name_state() -> catalogue::State {
-        catalogue::State::open(&crate::config::state_db_path(), NAME_NAMESPACE).unwrap()
+        catalogue::State::open(&crate::paths::state_db_path(), NAME_NAMESPACE).unwrap()
     }
 
     fn content_hits(index: &Index, word: &str) -> usize {
@@ -876,7 +876,7 @@ mod tests {
         std::fs::write(&first, b"alpha body").unwrap();
         std::fs::write(&second, b"beta body").unwrap();
         let index =
-            crate::index::open_content_or_create(&crate::config::content_index_dir()).unwrap();
+            crate::index::open_content_or_create(&crate::paths::content_index_dir()).unwrap();
         let f = crate::index::content_fields(&index).unwrap();
         let mut backfill = ContentBackfill::new(Arc::default());
         let mut writer = None;
@@ -908,7 +908,7 @@ mod tests {
         std::fs::write(&back, b"returned body").unwrap();
         catalogue_files(&[gone.clone(), back.clone()]);
         let index =
-            crate::index::open_content_or_create(&crate::config::content_index_dir()).unwrap();
+            crate::index::open_content_or_create(&crate::paths::content_index_dir()).unwrap();
         let f = crate::index::content_fields(&index).unwrap();
         let mut backfill = ContentBackfill::new(Arc::default());
         let mut writer = None;
@@ -946,7 +946,7 @@ mod tests {
         std::fs::write(&second, b"later body").unwrap();
         catalogue_files(&[first, second]);
         let index =
-            crate::index::open_content_or_create(&crate::config::content_index_dir()).unwrap();
+            crate::index::open_content_or_create(&crate::paths::content_index_dir()).unwrap();
         let f = crate::index::content_fields(&index).unwrap();
         let mut backfill = ContentBackfill::new(Arc::default());
         let mut writer = None;

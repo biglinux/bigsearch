@@ -257,7 +257,7 @@ impl OriginWriter {
         };
         let dst = key_under_source(dst)?;
         let src = spelled_source(src)?;
-        let source = crate::settings::sources().owner(&src);
+        let source = crate::sources::configured().owner(&src);
         let (kind, source_device_id, source_device_label) = match source {
             Some(source) if source.removable => (
                 OriginKind::RemovableCopy,
@@ -907,7 +907,7 @@ fn parse_confidence(confidence: u8) -> OriginConfidence {
 /// The key of a file whose origin is recorded: under a source, symlinks
 /// resolved as the catalogue keys it.
 fn key_under_source(path: &Path) -> Result<PathBuf> {
-    crate::settings::sources()
+    crate::sources::configured()
         .resolved_client_path(path)
         .with_context(|| {
             format!(
@@ -935,7 +935,7 @@ fn web_download(path: &Path, domain: &str, downloaded_at: i64) -> Result<OriginR
 /// The file another one came from: anywhere, a device included, keyed as its
 /// row would be so a move finds it.
 fn spelled_source(path: &Path) -> Result<PathBuf> {
-    crate::settings::sources()
+    crate::sources::configured()
         .client_row_key(path)
         .with_context(|| format!("origin source is relative or holds ..: {}", path.display()))
 }

@@ -251,7 +251,7 @@ pub fn start_inotify(wake: Sender<WatchMessage>, roots: Vec<PathBuf>) -> Result<
 
 /// The origin database, with what the browsers already know imported into it.
 fn open_origin_writer() -> origin::OriginWriter {
-    let origin_writer = match origin::OriginWriter::open(crate::config::origin_db_path()) {
+    let origin_writer = match origin::OriginWriter::open(crate::paths::origin_db_path()) {
         Ok(writer) => writer,
         Err(e) => {
             log::warn!("origin watcher disabled: {e:#}");
@@ -624,7 +624,7 @@ impl WatchLoop<'_> {
     fn reindex_path(&mut self, path: PathBuf) -> Result<()> {
         // The socket refuses these; this guards against the sources, or a
         // folder on the way, having changed since.
-        let key = crate::settings::sources()
+        let key = crate::sources::configured()
             .resolved_client_path(&path)
             .filter(|key| self.roots.iter().any(|root| key.starts_with(root)));
         if self.status.is_paused() {
@@ -978,7 +978,7 @@ fn send_history_page(
         .last()
         .map(|(path, _, _)| path.to_string_lossy().into_owned());
     let done = entries.len() < PAGE;
-    crate::throttle::release_page_cache(&crate::config::state_db_path());
+    crate::throttle::release_page_cache(&crate::paths::state_db_path());
     // The catalogue is mostly not documents, and the worker would learn that one
     // path at a time, after a clone and a queue insert each.
     let documents: Vec<(PathBuf, i64, u64)> = entries

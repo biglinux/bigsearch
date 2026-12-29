@@ -52,7 +52,7 @@ pub(super) fn content_hits(
                 path: path.to_string(),
                 name,
                 score: *score,
-                source: crate::settings::source_name(Path::new(path)),
+                source: crate::sources::name_of(Path::new(path)),
                 // Found inside the file, not by its name; a plain `content`
                 // query carries it too, so the GUI can explain the result.
                 match_kind: MatchKind::Body,

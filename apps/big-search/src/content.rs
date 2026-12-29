@@ -59,7 +59,7 @@ pub fn record_skipped_candidates(entries: &[(PathBuf, i64, u64)]) -> Result<()> 
         return Ok(());
     }
     let mut content_state = catalogue::State::open(
-        &crate::config::state_db_path(),
+        &crate::paths::state_db_path(),
         crate::catalogue::CONTENT_NAMESPACE,
     )?;
     for (path, mtime, size) in entries {
@@ -89,12 +89,12 @@ pub type CatalogCursor = Option<String>;
 /// Returns an error when the content index or its state cannot be read, or the deletions
 /// cannot be committed.
 pub fn prune_unreferenced_content_docs(index: &Index) -> Result<usize> {
-    let index_dir = crate::config::content_index_dir();
+    let index_dir = crate::paths::content_index_dir();
     if crate::index::is_unreferenced_pruned(&index_dir) {
         return Ok(0); // swept, and nothing has cleared content state since
     }
     let catalog = catalogue::State::open(
-        &crate::config::state_db_path(),
+        &crate::paths::state_db_path(),
         crate::catalogue::NAME_NAMESPACE,
     )?;
     let mut doomed: Vec<PathBuf> = Vec::new();
@@ -154,7 +154,7 @@ pub fn prune_orphaned_content(index: &Index, limit: usize) -> Result<(usize, boo
     const FLUSH_EVERY: usize = 16 * ORPHAN_PRUNE_BATCH;
 
     let mut content_state = catalogue::State::open(
-        &crate::config::state_db_path(),
+        &crate::paths::state_db_path(),
         crate::catalogue::CONTENT_NAMESPACE,
     )?;
     let f = content_fields(index)?;
@@ -303,7 +303,7 @@ pub(crate) fn index_content(
     files: Vec<PathBuf>,
 ) -> Result<BatchRead> {
     let mut content_state = catalogue::State::open(
-        &crate::config::state_db_path(),
+        &crate::paths::state_db_path(),
         crate::catalogue::CONTENT_NAMESPACE,
     )?;
     let queue = Arc::new(Mutex::new(files.into_iter()));
@@ -391,7 +391,7 @@ fn run_extraction_worker(
 /// The indexed body of one file: its text and/or media metadata, as the
 /// policy for its path asks.
 fn extract_body(path: &Path) -> Option<String> {
-    let (do_content, do_metadata) = crate::settings::policy_for(path);
+    let (do_content, do_metadata) = crate::sources::policy_for(path);
     // The parsers read untrusted bytes. A panic in one costs this
     // file its body, not the worker and the rest of its queue; the
     // state row is still written, so the file waits until it changes.
@@ -482,7 +482,7 @@ pub(crate) fn pending_catalog_batch_after(
         return Ok((PendingContentBatch::empty(), None));
     }
     let catalog_state = catalogue::State::open(
-        &crate::config::state_db_path(),
+        &crate::paths::state_db_path(),
         crate::catalogue::NAME_NAMESPACE,
     )?;
     pending_catalog_batch_with_byte_limit(
@@ -506,7 +506,7 @@ pub(crate) fn pending_listed_batch(
     if !crate::settings::content_index_enabled() || limit == 0 {
         return Ok((PendingContentBatch::empty(), None));
     }
-    let db_path = crate::config::state_db_path();
+    let db_path = crate::paths::state_db_path();
     let catalog_state = catalogue::State::open(&db_path, crate::catalogue::NAME_NAMESPACE)?;
     let content_state = catalogue::State::open(&db_path, crate::catalogue::CONTENT_NAMESPACE)?;
     let mut selection =
@@ -542,7 +542,7 @@ pub(crate) fn prune_gone_paths(
     fields: &ContentFields,
     paths: &BTreeSet<String>,
 ) -> Result<usize> {
-    let db_path = crate::config::state_db_path();
+    let db_path = crate::paths::state_db_path();
     let catalog_state = catalogue::State::open(&db_path, crate::catalogue::NAME_NAMESPACE)?;
     let mut content_state = catalogue::State::open(&db_path, crate::catalogue::CONTENT_NAMESPACE)?;
     let mut removed = 0;
@@ -591,7 +591,7 @@ const STALE_CONTENT: (i64, u64) = (i64::MIN, 0);
 /// reads it again.
 pub(crate) fn mark_content_stale(path: &Path) -> Result<()> {
     let mut content_state = catalogue::State::open(
-        &crate::config::state_db_path(),
+        &crate::paths::state_db_path(),
         crate::catalogue::CONTENT_NAMESPACE,
     )?;
     if !content_state.contains(path)? {
@@ -621,7 +621,7 @@ const REREAD_EXTENSIONS: [&str; 13] = [
 pub fn mark_older_readings_stale() -> Result<()> {
     const PAGE: usize = 2048;
     let mut content_state = catalogue::State::open(
-        &crate::config::state_db_path(),
+        &crate::paths::state_db_path(),
         crate::catalogue::CONTENT_NAMESPACE,
     )?;
     if content_state.meta(READERS_VERSION_KEY)? == Some(READERS_VERSION) {
@@ -656,9 +656,9 @@ pub fn mark_older_readings_stale() -> Result<()> {
 pub fn clear_content_state(kept: &[PathBuf]) -> Result<()> {
     // These rows are the only thing referencing the content documents, so
     // dropping them is exactly what strands documents. Re-arm the sweep.
-    crate::index::clear_unreferenced_pruned(&crate::config::content_index_dir());
+    crate::index::clear_unreferenced_pruned(&crate::paths::content_index_dir());
     let mut content_state = catalogue::State::open(
-        &crate::config::state_db_path(),
+        &crate::paths::state_db_path(),
         crate::catalogue::CONTENT_NAMESPACE,
     )?;
     content_state.clear_except(kept);
@@ -729,7 +729,7 @@ fn pending_catalog_batch_with_byte_limit(
 /// read, by their names: one gone since is counted too.
 pub(crate) fn count_unread_after(mut cursor: CatalogCursor) -> Result<usize> {
     let catalogue =
-        catalogue::State::open(&crate::config::state_db_path(), catalogue::NAME_NAMESPACE)?;
+        catalogue::State::open(&crate::paths::state_db_path(), catalogue::NAME_NAMESPACE)?;
     let mut unread = 0;
     loop {
         let page = catalogue.entries_stale_against(
@@ -890,7 +890,7 @@ fn estimated_read_bytes(path: &Path, size: u64) -> u64 {
 }
 
 pub(crate) fn is_extraction_candidate(path: &Path) -> bool {
-    let (do_content, do_metadata) = crate::settings::policy_for(path);
+    let (do_content, do_metadata) = crate::sources::policy_for(path);
     (do_content && extract::is_content_path(path))
         || (do_metadata && crate::meta::is_meta_candidate(path))
 }

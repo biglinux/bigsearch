@@ -280,7 +280,7 @@ mod tests {
             EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap()),
             EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap()),
         ];
-        let rules = crate::config::effective_ignore();
+        let rules = crate::paths::effective_ignore();
         std::fs::create_dir_all(rules.parent().unwrap()).unwrap();
         std::fs::write(&rules, "build/\n").unwrap();
         (lock, env, crate::scan::Scope::compile())

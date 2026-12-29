@@ -90,7 +90,7 @@ A query never waits for extraction, and indexing yields the CPU to queries
 | `ipc.rs` | the socket server |
 | `throttle.rs` | background priority, the indexer's cgroup, backfill pacing |
 | `history.rs`, `origin.rs`, `browser_downloads.rs` | earlier versions and where a file came from |
-| `settings.rs`, `config.rs` | configuration and XDG paths |
+| `settings.rs`, `sources.rs`, `paths.rs` | the settings in force, the folders to index, where the data lives |
 | `recovery.rs` | bringing the indexes and the catalogue back in line after a crash |
 | `bin/big-search/` | the command line: `daemon.rs` and `daemon/startup.rs`, `reindex_cmd.rs`, `config_cmd.rs`; `index_lock.rs` lets one process write the indexes |
 
@@ -602,7 +602,7 @@ A start walks when:
 - the clock reads earlier than the last run's start (a clock set back during a
   run moves the record's start back with it at the next save);
 - a source that may change where this machine does not see it is available
-  (`settings::is_detachable`): one marked removable or network, or one on or
+  (`Source::is_detachable`): one marked removable or network, or one on or
   holding a FAT, exFAT or network mount or a mount under `/run/media`, `/media`
   or `/mnt/usb`. Folder times there need not move, and FAT inode numbers change
   between mounts. A mount in a folder the walk leaves out, such as a network

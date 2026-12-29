@@ -260,7 +260,7 @@ fn data_dirs() -> Vec<PathBuf> {
         .ok()
         .filter(|dirs| !dirs.is_empty())
         .unwrap_or_else(|| "/usr/local/share:/usr/share".to_string());
-    std::iter::once(crate::config::data_home())
+    std::iter::once(crate::paths::data_home())
         .chain(
             system
                 .split(':')

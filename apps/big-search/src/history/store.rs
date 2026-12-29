@@ -30,7 +30,7 @@ pub(super) fn is_live_session() -> bool {
 /// Without it every backup would carry ten versions of every document.
 pub(super) fn prepare_store(objects: &Path) -> Result<()> {
     std::fs::create_dir_all(objects).with_context(|| format!("create {}", objects.display()))?;
-    let tag = crate::config::history_dir().join("CACHEDIR.TAG");
+    let tag = crate::paths::history_dir().join("CACHEDIR.TAG");
     if !tag.exists() {
         std::fs::write(
             &tag,

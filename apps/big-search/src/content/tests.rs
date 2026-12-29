@@ -68,7 +68,7 @@ fn deleted_files_stop_answering_content_searches() {
     std::fs::write(&removed, b"palavrachave em um arquivo que some").unwrap();
 
     let mut catalog = catalogue::State::open(
-        &crate::config::state_db_path(),
+        &crate::paths::state_db_path(),
         crate::catalogue::NAME_NAMESPACE,
     )
     .unwrap();
@@ -106,7 +106,7 @@ fn deleted_files_stop_answering_content_searches() {
     // watcher and the scan sweeps do on a delete.
     std::fs::remove_file(&removed).unwrap();
     let mut catalog = catalogue::State::open(
-        &crate::config::state_db_path(),
+        &crate::paths::state_db_path(),
         crate::catalogue::NAME_NAMESPACE,
     )
     .unwrap();
@@ -134,13 +134,13 @@ fn unopenable_catalogue_sweeps_nothing() {
         EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap()),
         EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap()),
     ];
-    let index = crate::index::open_content_or_create(&crate::config::content_index_dir()).unwrap();
+    let index = crate::index::open_content_or_create(&crate::paths::content_index_dir()).unwrap();
     let fields = content_fields(&index).unwrap();
     let mut writer = crate::index::background_writer(&index).unwrap();
     upsert_with_body(&writer, &fields, Path::new("/d/a.txt"), "zebra").unwrap();
     writer.commit().unwrap();
     drop(writer);
-    std::fs::create_dir(crate::config::state_db_path()).unwrap();
+    std::fs::create_dir(crate::paths::state_db_path()).unwrap();
     assert!(prune_unreferenced_content_docs(&index).is_err());
     assert_eq!(crate::index::document_count(&index.reader().unwrap()), 1);
 }
@@ -155,7 +155,7 @@ fn clearing_state_rearms_unreferenced_sweep() {
         EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap()),
         EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap()),
     ];
-    let dir = crate::config::content_index_dir();
+    let dir = crate::paths::content_index_dir();
     std::fs::create_dir_all(&dir).unwrap();
 
     crate::index::mark_unreferenced_pruned(&dir).unwrap();
@@ -378,7 +378,7 @@ exit 1
         let hits = crate::query::search_content(&index.reader().unwrap(), "zebra", 10).unwrap();
         assert_eq!(hits.len(), 1);
         let rows = catalogue::State::open(
-            &crate::config::state_db_path(),
+            &crate::paths::state_db_path(),
             crate::catalogue::CONTENT_NAMESPACE,
         )
         .unwrap();
@@ -469,7 +469,7 @@ fn emptied_file_without_row_stops_answering() {
     let index = crate::index::open_content_or_create(&base.join("idx")).unwrap();
     assert_eq!(index_files(&index, vec![note.clone()]).unwrap(), 1);
     let mut rows = catalogue::State::open(
-        &crate::config::state_db_path(),
+        &crate::paths::state_db_path(),
         crate::catalogue::CONTENT_NAMESPACE,
     )
     .unwrap();
@@ -599,7 +599,7 @@ fn catalog_pass_indexes_every_batch() {
     std::fs::write(&movie, b"not text").unwrap();
 
     let mut catalog = catalogue::State::open(
-        &crate::config::state_db_path(),
+        &crate::paths::state_db_path(),
         crate::catalogue::NAME_NAMESPACE,
     )
     .unwrap();
@@ -621,7 +621,7 @@ fn catalog_pass_indexes_every_batch() {
         "the pass ends in one segment"
     );
     let content_state = catalogue::State::open(
-        &crate::config::state_db_path(),
+        &crate::paths::state_db_path(),
         crate::catalogue::CONTENT_NAMESPACE,
     )
     .unwrap();
@@ -654,7 +654,7 @@ fn unreadable_file_keeps_its_text() {
         std::fs::set_permissions(&path, PermissionsExt::from_mode(mode)).unwrap();
         let (mtime, size) = catalogue::meta(&path).unwrap();
         let mut catalog = catalogue::State::open(
-            &crate::config::state_db_path(),
+            &crate::paths::state_db_path(),
             crate::catalogue::NAME_NAMESPACE,
         )
         .unwrap();
@@ -675,7 +675,7 @@ fn older_readings_read_again_once() {
     let _env = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
     let open = || {
         catalogue::State::open(
-            &crate::config::state_db_path(),
+            &crate::paths::state_db_path(),
             crate::catalogue::CONTENT_NAMESPACE,
         )
         .unwrap()

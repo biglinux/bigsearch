@@ -85,7 +85,7 @@ pub fn import(writer: &OriginWriter) -> usize {
 /// Named exactly, never a walk: profile folders also hold `Cookies` and
 /// `Login Data`.
 fn history_files() -> Vec<PathBuf> {
-    let config = crate::config::config_home();
+    let config = crate::paths::config_home();
     let mut found = Vec::new();
     for browser in CHROMIUM_BROWSERS {
         let root = config.join(browser);

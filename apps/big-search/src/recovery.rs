@@ -2,7 +2,7 @@
 //! power cut or a damaged file left one behind the other. Called with the index
 //! lock held.
 use crate::catalogue::State;
-use crate::{catalogue, config, content, index, scan, watch};
+use crate::{catalogue, content, index, paths, scan, watch};
 use anyhow::{Context, Result};
 use tantivy::Index;
 
@@ -17,7 +17,7 @@ use tantivy::Index;
 ///
 /// Returns an error when the database cannot be opened for another reason than damage.
 pub fn open_sound_name_state(read_all: bool) -> Result<(u64, State)> {
-    let db_path = config::state_db_path();
+    let db_path = paths::state_db_path();
     let open = || {
         let state = State::open(&db_path, catalogue::NAME_NAMESPACE)?;
         if read_all || !watch::run_is_recorded(&state)? {
@@ -31,7 +31,7 @@ pub fn open_sound_name_state(read_all: bool) -> Result<(u64, State)> {
         }
         let aside = catalogue::set_aside(&db_path)?;
         // The content documents have no rows left to find them by.
-        index::clear_unreferenced_pruned(&config::content_index_dir());
+        index::clear_unreferenced_pruned(&paths::content_index_dir());
         log::warn!(
             "the state database was damaged ({error:#}); it is now {}, and every source is read again",
             aside.display()
@@ -60,7 +60,7 @@ pub fn match_name_index(index: &mut Index, catalogued: u64, state: &mut State) -
     log::warn!(
         "the name index holds {indexed} documents for {catalogued} catalogued paths; rebuilding it"
     );
-    *index = index::recreate_on_disk(&config::index_dir())?;
+    *index = index::recreate_on_disk(&paths::index_dir())?;
     state.clear();
     state.persist()
 }
@@ -111,10 +111,10 @@ fn add_missing_names(index: &Index, state: &mut State) -> Result<()> {
 ///
 /// Returns an error when the index or its rows cannot be read or cleared.
 pub fn match_content_state(content_index: &Index) -> Result<()> {
-    if index::is_content_state_synced(&config::content_index_dir()) {
+    if index::is_content_state_synced(&paths::content_index_dir()) {
         return Ok(());
     }
-    let read = State::open(&config::state_db_path(), catalogue::CONTENT_NAMESPACE)?.count()?;
+    let read = State::open(&paths::state_db_path(), catalogue::CONTENT_NAMESPACE)?.count()?;
     // Only an empty index proves the rows lie: a file without text keeps a row
     // and no document, so fewer documents than rows is normal and must not wipe
     // the extraction done so far.
@@ -135,7 +135,7 @@ pub fn clear_content(content_index: &Index) -> Result<()> {
     let mut writer = index::background_writer(content_index).context("content writer")?;
     writer.delete_all_documents()?;
     writer.commit().context("clear content index")?;
-    index::mark_content_state_synced(&config::content_index_dir())
+    index::mark_content_state_synced(&paths::content_index_dir())
 }
 
 #[cfg(test)]

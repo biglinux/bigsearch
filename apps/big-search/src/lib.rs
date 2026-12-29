@@ -2,7 +2,8 @@
 //! re-exported so test and fuzz harnesses can call into them directly (notably
 //! `extract`, the untrusted-document parsing path the fuzz targets exercise).
 //!
-//! - `config`, `settings`: data and runtime paths; the configured sources and policy.
+//! - `paths`, `settings`, `sources`: where the data lives; the settings in force; the
+//!   folders to index.
 //! - `sqlite`, `epoch`: how the stores are opened, and the times they keep.
 //! - `scan`, `scan_roots`, `watch`, `mounts`: walking the sources and following changes.
 //! - `index`, `nosync_dir`, `catalogue`, `recovery`: the tantivy indexes, the state
@@ -19,7 +20,6 @@
 pub mod browser_downloads;
 pub mod catalogue;
 pub mod cjk_tokenizer;
-pub mod config;
 pub mod content;
 pub mod daemon_status;
 pub mod epoch;
@@ -36,6 +36,7 @@ pub mod mime;
 pub mod mounts;
 mod nosync_dir;
 pub mod origin;
+pub mod paths;
 pub mod prominent;
 pub mod query;
 pub mod recovery;
@@ -43,6 +44,7 @@ pub mod scan;
 pub mod scan_roots;
 pub mod settings;
 mod simplified_chinese;
+pub mod sources;
 mod sqlite;
 #[cfg(test)]
 mod test_env;

@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, UNIX_EPOCH};
 
 use big_search::history::{History, Reason, SharedHistory, Support, Unavailable, check_kept_paths};
-use big_search::settings::{normalized_client_path, sources};
+use big_search::sources::{self, normalized_client_path};
 use rusqlite::{Connection, params};
 
 mod scratch;
@@ -246,7 +246,7 @@ impl World {
         Self {
             docs,
             history: Some(history),
-            store: Connection::open(big_search::config::history_db_path())
+            store: Connection::open(big_search::paths::history_db_path())
                 .expect("open the store to check"),
             rng: Rng(0),
             trace: String::new(),
@@ -271,7 +271,7 @@ impl World {
         self.store
             .execute_batch("DELETE FROM versions; DELETE FROM files;")
             .expect("empty the store");
-        let _ = std::fs::remove_dir_all(big_search::config::history_dir().join("objects"));
+        let _ = std::fs::remove_dir_all(big_search::paths::history_dir().join("objects"));
         self.history = Some(started());
         self.rng = Rng(seed);
         self.trace = format!("seed {seed} (HISTORY_SEQUENCES_SEED={seed} runs it alone)\n");
@@ -669,7 +669,7 @@ impl World {
         let Some(spelled) = self.forget_target(tree) else {
             return;
         };
-        let resolved = sources().resolved_client_path(&spelled);
+        let resolved = sources::configured().resolved_client_path(&spelled);
         let spellings: Vec<PathBuf> = std::iter::once(spelled.clone())
             .chain(resolved.clone())
             .collect();
@@ -756,7 +756,7 @@ impl World {
             return;
         };
         let spelled = normalized_client_path(&self.spelling(tree, &document)).expect("absolute");
-        let Some(path) = sources().resolved_client_path(&spelled) else {
+        let Some(path) = sources::configured().resolved_client_path(&spelled) else {
             return;
         };
         let Some(history) = &self.history else {
@@ -845,7 +845,7 @@ impl World {
         }
         let mut referenced = objects(conn, None);
         referenced.sort();
-        let folder = big_search::config::history_dir().join("objects");
+        let folder = big_search::paths::history_dir().join("objects");
         let mut on_disk = Vec::new();
         for shard in std::fs::read_dir(&folder).expect("list the objects") {
             let shard = shard.expect("shard").path();
@@ -908,7 +908,7 @@ impl World {
         let Some(history) = &self.history else {
             return;
         };
-        let folder = big_search::config::history_dir().join("objects");
+        let folder = big_search::paths::history_dir().join("objects");
         for document in documents {
             let lineage = self.lineage[document];
             let listed = history.versions(&[document]).expect("versions");

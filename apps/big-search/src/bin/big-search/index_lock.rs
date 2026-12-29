@@ -1,12 +1,12 @@
 //! Who may write the indexes: one reindex, or one daemon.
 use anyhow::{Context, Result};
-use big_search::config;
+use big_search::paths;
 
-/// Take the lock at [`config::lock_path`] without waiting: `None` when another
+/// Take the lock at [`paths::lock_path`] without waiting: `None` when another
 /// process holds it. Keep the file open for as long as the indexes are used; the
 /// kernel releases the lock with it, also after a crash.
 pub fn acquire_index_lock() -> Result<Option<std::fs::File>> {
-    let path = config::lock_path();
+    let path = paths::lock_path();
     let file = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
@@ -29,7 +29,7 @@ pub fn acquire_index_lock() -> Result<Option<std::fs::File>> {
 pub fn daemon_listens() -> bool {
     /// `__SO_ACCEPTCON`, the flags of a socket that listens.
     const LISTENS: &str = "00010000";
-    let Some(socket) = config::socket_path() else {
+    let Some(socket) = paths::socket_path() else {
         return false;
     };
     std::fs::read_to_string("/proc/net/unix").is_ok_and(|sockets| {

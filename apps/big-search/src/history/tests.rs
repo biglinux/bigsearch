@@ -223,18 +223,18 @@ fn disabled_store_erases_its_files() {
     let _env = crate::test_env::env_lock();
     let xdg_data = crate::test_env::scratch_dir("bs-history-erase");
     let _data_home = crate::test_env::EnvVarGuard::set("XDG_DATA_HOME", xdg_data.to_str().unwrap());
-    let objects = crate::config::history_dir().join("objects/ab");
+    let objects = crate::paths::history_dir().join("objects/ab");
     std::fs::create_dir_all(&objects).unwrap();
     std::fs::write(objects.join("cdef"), "kept").unwrap();
-    drop(open_store(&crate::config::history_db_path()).unwrap());
+    drop(open_store(&crate::paths::history_db_path()).unwrap());
 
     let mut store = History::open(&big_search_config::FileHistory {
         enabled: false,
         ..Default::default()
     });
     store.forget_everything().unwrap();
-    assert!(!crate::config::history_dir().join("objects").exists());
-    assert!(!crate::config::history_db_path().exists());
+    assert!(!crate::paths::history_dir().join("objects").exists());
+    assert!(!crate::paths::history_db_path().exists());
 }
 
 /// Two objects never collide, and each lands in a shard.

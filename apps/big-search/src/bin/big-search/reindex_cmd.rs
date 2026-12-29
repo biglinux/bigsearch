@@ -3,7 +3,9 @@ use crate::arguments;
 use crate::color::{green, yellow};
 use crate::index_lock::{acquire_index_lock, daemon_listens};
 use anyhow::{Context, Result};
-use big_search::{catalogue, config, content, index, recovery, scan, settings, throttle, watch};
+use big_search::{
+    catalogue, content, index, paths, recovery, scan, settings, sources, throttle, watch,
+};
 use std::path::PathBuf;
 use std::time::Instant;
 use tantivy::Index;
@@ -48,8 +50,8 @@ pub(super) fn cmd_reindex(tokens: &[String]) -> Result<()> {
     // reindex before any index is touched.
     let (cached_paths, mut state) = recovery::open_sound_name_state(true)?;
     watch::forget_saved_run(&state)?;
-    let mut index = index::open_or_create(&config::index_dir())?;
-    let mut content_index = index::open_content_or_create(&config::content_index_dir())?;
+    let mut index = index::open_or_create(&paths::index_dir())?;
+    let mut content_index = index::open_content_or_create(&paths::content_index_dir())?;
     scan::write_effective_ignore()?;
 
     let (scan_roots, rebuild_content_from_state) = if explicit_roots.is_empty() {
@@ -76,7 +78,7 @@ pub(super) fn cmd_reindex(tokens: &[String]) -> Result<()> {
             content::clear_content_state(&[])?;
         }
         let indexed = content::index_pending_catalog(&content_index)?;
-        index::mark_content_state_synced(&config::content_index_dir())?;
+        index::mark_content_state_synced(&paths::content_index_dir())?;
         indexed
     } else {
         recovery::clear_content(&content_index)?;
@@ -115,26 +117,25 @@ fn reconcile_plan(
     // Config-driven: reconcile the available sources, keeping offline
     // removable/network sources catalogued (a reindex while a device is
     // unplugged must not drop it). A fresh/recreated index starts empty.
-    let sources = settings::sources();
-    let available: Vec<PathBuf> = settings::available_sources()
+    let available: Vec<PathBuf> = sources::available()
         .iter()
         .map(|s| s.path.clone())
         .collect();
     log::info!(
         "scan sources: {:?} (of {} configured)",
         available,
-        sources.all().len()
+        sources::configured().all().len()
     );
     if index::document_count(&index::fixed_reader(index)?) == 0 {
         state.clear();
-        *content_index = index::recreate_content_on_disk(&config::content_index_dir())?;
+        *content_index = index::recreate_content_on_disk(&paths::content_index_dir())?;
         content::clear_content_state(&[])?;
     } else {
         recovery::match_content_state(content_index)?;
     }
     Ok((
         available,
-        !index::is_content_state_synced(&config::content_index_dir()),
+        !index::is_content_state_synced(&paths::content_index_dir()),
     ))
 }
 
@@ -150,7 +151,7 @@ fn explicit_rebuild_plan(
     let mut writer = index::bulk_writer(index)?;
     writer.delete_all_documents()?;
     writer.commit()?;
-    *content_index = index::recreate_content_on_disk(&config::content_index_dir())?;
+    *content_index = index::recreate_content_on_disk(&paths::content_index_dir())?;
     content::clear_content_state(&[])?;
     Ok((explicit, false))
 }

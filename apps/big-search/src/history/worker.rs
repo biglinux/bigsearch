@@ -514,7 +514,7 @@ fn watch_free_space(history: &SharedHistory) -> Result<()> {
     if history.lock().conn.is_none() {
         return Ok(());
     }
-    let Ok(capacity) = disk_capacity(&crate::config::data_dir()) else {
+    let Ok(capacity) = disk_capacity(&crate::paths::data_dir()) else {
         return Ok(());
     };
     let (paused, cost) = {
@@ -553,7 +553,7 @@ fn give_space_back(history: &SharedHistory, mut available: u64, cost: u64) -> Re
             break;
         }
         drop_in_batches(history, &dropped)?;
-        let Ok(now) = disk_capacity(&crate::config::data_dir()) else {
+        let Ok(now) = disk_capacity(&crate::paths::data_dir()) else {
             break;
         };
         if now.available_bytes <= available {

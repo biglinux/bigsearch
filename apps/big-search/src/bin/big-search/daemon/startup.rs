@@ -1,7 +1,7 @@
 //! What a start does before the watcher runs: find the folders to watch, from
 //! the last run's list or by a walk that brings the catalogue up to date.
 use anyhow::{Context, Result};
-use big_search::{catalogue, config, content, index, recovery, scan, settings, watch};
+use big_search::{catalogue, content, index, paths, recovery, scan, settings, sources, watch};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 use tantivy::Index;
@@ -20,7 +20,7 @@ pub struct StartupSync {
 /// applies, else a walk that reconciles the catalogue with the disk and prunes
 /// stale content.
 pub fn startup_sync(
-    available: &[&settings::Source],
+    available: &[&sources::Source],
     index: &Index,
     content_index: &Index,
 ) -> Result<StartupSync> {
@@ -35,11 +35,11 @@ pub fn startup_sync(
     // folder times need not move (FAT and exFAT written by Windows). The scope
     // is compiled after run_fingerprint writes the rules it reads.
     let scope = scan::Scope::compile();
-    let detachable = available.iter().any(|s| settings::is_detachable(s, &scope));
+    let detachable = available.iter().any(|s| s.is_detachable(&scope));
     let empty = index::document_count(&index::fixed_reader(index)?) == 0;
     let mut state = startup_name_state(empty, content_index)?;
     let mut watch_list =
-        catalogue::State::open(&config::state_db_path(), catalogue::WATCH_NAMESPACE)?;
+        catalogue::State::open(&paths::state_db_path(), catalogue::WATCH_NAMESPACE)?;
     // The walk reads the metadata of every entry of the sources. An index
     // whose last run watched every folder, under the same available sources
     // and ignore rules, watches that list again instead; `big-search rescan`
@@ -81,7 +81,7 @@ fn run_fingerprint(roots: &[PathBuf]) -> Result<Option<i64>> {
     let rules = match scan::write_effective_ignore() {
         Ok(rules) => rules,
         // With no rules written before, a walk would index what they exclude.
-        Err(e) if !config::effective_ignore().exists() => return Err(e.context("ignore rules")),
+        Err(e) if !paths::effective_ignore().exists() => return Err(e.context("ignore rules")),
         Err(e) => {
             log::warn!("ignore file: {e:#}");
             return Ok(None);
@@ -170,7 +170,7 @@ fn startup_name_state(empty: bool, content_index: &Index) -> Result<catalogue::S
     if let Err(e) = content::mark_older_readings_stale() {
         log::warn!("mark documents to read again: {e:#}");
     }
-    let mut state = catalogue::State::open(&config::state_db_path(), catalogue::NAME_NAMESPACE)?;
+    let mut state = catalogue::State::open(&paths::state_db_path(), catalogue::NAME_NAMESPACE)?;
     if empty {
         state.clear();
     }

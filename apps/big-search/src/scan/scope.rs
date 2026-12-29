@@ -96,7 +96,7 @@ const USER_IGNORE_TEMPLATE: &str = "\
 ///
 /// When the file cannot be written.
 pub fn seed_user_ignore() -> std::io::Result<()> {
-    big_search_config::seed(&crate::config::user_ignore(), USER_IGNORE_TEMPLATE)
+    big_search_config::seed(&crate::paths::user_ignore(), USER_IGNORE_TEMPLATE)
 }
 
 /// Whether a file or folder of this name is hidden, and so never indexed.
@@ -114,12 +114,12 @@ pub(crate) fn is_hidden(name: &OsStr) -> bool {
 /// the user's file exists but cannot be read: the rules written before, if any,
 /// stay.
 pub fn write_effective_ignore() -> Result<String> {
-    let path = crate::config::effective_ignore();
+    let path = crate::paths::effective_ignore();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
     let mut content = String::from(DEFAULT_IGNORE);
-    let user = crate::config::user_ignore();
+    let user = crate::paths::user_ignore();
     // ast-grep-ignore: document-open-regular (the person's own rules, not a document)
     match std::fs::read(&user) {
         Ok(rules) => {
@@ -160,7 +160,7 @@ pub struct Scope {
 
 impl Scope {
     pub fn compile() -> Self {
-        Self::from_rules(&crate::config::effective_ignore())
+        Self::from_rules(&crate::paths::effective_ignore())
     }
 
     pub(super) fn from_rules(rules: &Path) -> Self {
@@ -206,7 +206,7 @@ impl Scope {
 
     /// The decision as one walk from `root` takes it, entry by entry.
     pub(super) fn walk_filter(&self, root: &Path) -> WalkFilter {
-        let nested_sources = crate::settings::sources()
+        let nested_sources = crate::sources::configured()
             .all()
             .iter()
             .map(|source| source.path.clone())
@@ -585,7 +585,7 @@ fn read_git_pointer(file: &Path) -> Option<String> {
 /// source inside a folder the rules name (`/home/build`, `~/out/docs`) is still
 /// indexed. `/` for a path no source holds.
 fn rules_root(path: &Path) -> &'static Path {
-    crate::settings::sources()
+    crate::sources::configured()
         .owner(path)
         .map_or(Path::new("/"), |source| &source.path)
 }

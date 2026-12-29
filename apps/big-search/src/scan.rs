@@ -59,7 +59,7 @@ pub(crate) fn add_name_only(
         document.add_text(f.path, path.to_string_lossy());
         document.add_text(f.name, crate::index::name_text(name));
         document.add_text(f.stem, crate::index::stem_key(name));
-        document.add_text(f.source, crate::settings::source_name(path));
+        document.add_text(f.source, crate::sources::name_of(path));
         // The root holds everything: a term for it would only cost postings.
         for dir in path
             .ancestors()
@@ -305,7 +305,7 @@ pub(crate) fn reconcile_folder(
 ) -> Result<ReconcileOutcome> {
     let mut roots = vec![folder.to_path_buf()];
     roots.extend(
-        crate::settings::available_sources()
+        crate::sources::available()
             .into_iter()
             .map(|source| source.path.clone())
             .filter(|source| source != folder && source.starts_with(folder)),
@@ -488,10 +488,10 @@ fn apply_scan_change(
 }
 
 pub(crate) fn retained_offline_roots() -> Vec<PathBuf> {
-    crate::settings::sources()
+    crate::sources::configured()
         .all()
         .iter()
-        .filter(|s| s.retained_when_unavailable() && !crate::settings::is_available(s))
+        .filter(|s| s.retained_when_unavailable() && !s.is_available())
         .map(|s| s.path.clone())
         .collect()
 }
@@ -953,7 +953,7 @@ mod tests {
         let base = crate::test_env::scratch_dir("lsearch-ignore");
         let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.to_str().unwrap());
 
-        let path = crate::config::user_ignore();
+        let path = crate::paths::user_ignore();
         assert!(!path.exists());
         seed_user_ignore().unwrap();
         assert!(path.exists(), "template seeded on first run");
@@ -976,7 +976,7 @@ mod tests {
         let base = scratch_dir("lsearch-ignore-examples");
         let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.to_str().unwrap());
         seed_user_ignore().unwrap();
-        let path = crate::config::user_ignore();
+        let path = crate::paths::user_ignore();
         let seeded = std::fs::read_to_string(&path).unwrap();
         std::fs::write(
             &path,
@@ -1029,7 +1029,7 @@ mod tests {
         // byte that is not UTF-8 spoils only its own line, and a byte order mark
         // is no part of the first one.
         std::fs::create_dir_all(home.join("Private/diary")).unwrap();
-        let user = crate::config::user_ignore();
+        let user = crate::paths::user_ignore();
         std::fs::create_dir_all(user.parent().unwrap()).unwrap();
         std::fs::write(
             &user,
@@ -1094,7 +1094,7 @@ mod tests {
         assert!(Scope::compile().walk_skips(&home.join("kernel/pkg"), true));
 
         std::fs::create_dir_all(config.join("big-search")).unwrap();
-        std::fs::write(crate::config::user_ignore(), "!src/\n").unwrap();
+        std::fs::write(crate::paths::user_ignore(), "!src/\n").unwrap();
         let dirs = walked();
         assert!(dirs.contains(&home.join("kernel/src/linux")), "{dirs:?}");
         assert!(!dirs.contains(&home.join("kernel/pkg")), "{dirs:?}");

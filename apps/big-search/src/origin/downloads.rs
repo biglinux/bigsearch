@@ -38,8 +38,8 @@ fn is_regular_file(path: &Path) -> bool {
 fn downloads_dir() -> PathBuf {
     downloads_dir_from(
         std::env::var_os("XDG_DOWNLOAD_DIR").map(PathBuf::from),
-        &crate::config::config_home(),
-        &crate::config::home_dir(),
+        &crate::paths::config_home(),
+        &crate::paths::home_dir(),
     )
 }
 

@@ -14,9 +14,7 @@ use arguments::{
     parse_search, path_from_cwd, usage_error,
 };
 use big_indexd_client::{CANDIDATE_CEILING, Client, ClientError, MAX_QUERY_CHARS, Mode};
-use big_search::{
-    catalogue, config, epoch, extract, index, origin, query, settings, terminal_text,
-};
+use big_search::{catalogue, epoch, extract, index, origin, paths, query, settings, terminal_text};
 use color::{bold, dim, green, print_note, yellow};
 use config_cmd::{cmd_config, format_bytes};
 use daemon::cmd_daemon;
@@ -171,22 +169,22 @@ fn prepare_data_dir() {
     // Every command may write the data folder, and the shell's umask would
     // leave it readable by other accounts. The daemon refuses to start on this
     // error; elsewhere a warning is enough.
-    if let Err(error) = config::ensure_private_data_dir() {
-        log::warn!("data directory {}: {error}", config::data_dir().display());
+    if let Err(error) = paths::ensure_private_data_dir() {
+        log::warn!("data directory {}: {error}", paths::data_dir().display());
     }
 
     // The unit's sandbox makes every folder SQLite would spill to read-only,
     // which fails a large scan with SQLITE_IOERR_GETTEMPPATH.
     // SAFETY: called before any thread is spawned; the logger starts none.
     unsafe {
-        std::env::set_var("SQLITE_TMPDIR", config::data_dir());
+        std::env::set_var("SQLITE_TMPDIR", paths::data_dir());
     }
 }
 
 /// `count`: how many entries are catalogued, in all or under a folder.
 fn cmd_count(tokens: &[String]) -> Result<()> {
     let search = parse_listing("count", tokens, COUNT_OPTIONS)?;
-    let reader = index::fixed_reader(&index::open_read_only(&config::index_dir())?)?;
+    let reader = index::fixed_reader(&index::open_read_only(&paths::index_dir())?)?;
     let count = match search.under.as_deref() {
         None => query::count(&reader),
         Some(dir) => query::list_paths(&reader, usize::MAX, Some(dir))?.len() as u64,
@@ -198,7 +196,7 @@ fn cmd_count(tokens: &[String]) -> Result<()> {
 /// `list`: every catalogued path, sorted, with or without the service.
 fn cmd_list(tokens: &[String]) -> Result<()> {
     let search = parse_listing("list", tokens, LIST_OPTIONS)?;
-    let reader = index::fixed_reader(&index::open_read_only(&config::index_dir())?)?;
+    let reader = index::fixed_reader(&index::open_read_only(&paths::index_dir())?)?;
     let limit = search.limit.unwrap_or(usize::MAX);
     let paths = query::list_paths(&reader, limit, search.under.as_deref())?;
     print_paths(paths.iter().map(String::as_str), search.null)
@@ -237,7 +235,7 @@ fn parse_listing(command: &str, tokens: &[String], accepted: &[&str]) -> Result<
 /// `/tmp`: that directory is world-writable, so another local account could put
 /// a socket there first and answer in the daemon's place.
 fn daemon_client() -> Result<Client> {
-    let socket = config::socket_path()
+    let socket = paths::socket_path()
         .context("this session has no XDG_RUNTIME_DIR, so there is no daemon socket")?;
     Ok(Client::new(socket))
 }
@@ -337,7 +335,7 @@ fn cmd_origin(tokens: &[String]) -> Result<()> {
     let origin = match daemon_client()?.origin(&asked) {
         Ok(origin) => origin,
         Err(ClientError::Io(_)) => {
-            origin::OriginReader::new(config::origin_db_path()).origin(Path::new(&asked))?
+            origin::OriginReader::new(paths::origin_db_path()).origin(Path::new(&asked))?
         }
         Err(error) => return Err(daemon_error(error)),
     };
@@ -516,7 +514,7 @@ fn cmd_search(tokens: &[String], mode: Mode) -> Result<()> {
 
     // Prefer the warm daemon; open the index read-only when none is listening,
     // as in a session without a runtime directory (cron, `su`).
-    let client = config::socket_path().map(Client::new);
+    let client = paths::socket_path().map(Client::new);
     let daemon_query = client.as_ref().map(|client| {
         let outcome = if s.include_origin {
             client.query_with_origin(&s.query, mode, filter.clone(), page.clone())
@@ -589,19 +587,19 @@ fn query_without_daemon(
     filter: &query::Filter,
     page: &query::Page,
 ) -> Result<big_indexd_client::QueryOutcome> {
-    let index = index::open_for_queries(&config::index_dir())?;
+    let index = index::open_for_queries(&paths::index_dir())?;
     let content_index = matches!(mode, Mode::Content | Mode::Both)
-        .then(|| index::open_for_queries(&config::content_index_dir()))
+        .then(|| index::open_for_queries(&paths::content_index_dir()))
         .transpose()?;
     let origin_reader = s
         .include_origin
-        .then(|| origin::OriginReader::new(config::origin_db_path()));
+        .then(|| origin::OriginReader::new(paths::origin_db_path()));
     let name_reader = index::query_reader(&index)?;
     let content_reader = content_index
         .as_ref()
         .map(index::query_reader)
         .transpose()?;
-    let catalogue = catalogue::CatalogueReader::new(&config::state_db_path());
+    let catalogue = catalogue::CatalogueReader::new(&paths::state_db_path());
     query::run_query(
         query::QueryIndexes {
             name: &name_reader,

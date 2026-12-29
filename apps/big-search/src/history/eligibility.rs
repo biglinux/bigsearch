@@ -103,7 +103,7 @@ pub(super) fn eligible_name(path: &Path) -> Result<(), &'static str> {
     if scope().excluded(path, false) {
         return Err("an exclusion rule covers it");
     }
-    if crate::settings::sources().owner(path).is_none() {
+    if crate::sources::configured().owner(path).is_none() {
         return Err("it is not in a searched folder");
     }
     Ok(())
@@ -117,7 +117,7 @@ fn scope() -> &'static crate::scan::Scope {
 /// The nearest work-tree root above `path` ([`crate::scan::work_tree_root`]),
 /// looked for no higher than the source that owns `path`.
 pub(super) fn work_tree(path: &Path) -> Option<&Path> {
-    let top = crate::settings::sources()
+    let top = crate::sources::configured()
         .owner(path)
         .map(|source| source.path.as_path());
     for dir in path.ancestors().skip(1) {

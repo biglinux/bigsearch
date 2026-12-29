@@ -5,7 +5,7 @@
 use crate::daemon_status::{Activity, DaemonStatus};
 use crate::history::SharedHistory;
 use crate::watch::{WatchControlCommand, WatchMessage};
-use crate::{catalogue, config, index, origin, query, settings};
+use crate::{catalogue, index, origin, paths, query, settings, sources};
 use anyhow::{Context, Result};
 use big_indexd_client::{
     ErrorCode, FileVersion, IndexedRoot, Mode, PROTOCOL_VERSION, PairRequest, PathRequest,
@@ -157,8 +157,8 @@ impl Server {
             capabilities: daemon_capabilities(&self.contents),
             pending_content: self.status.pending_content.load(Ordering::Relaxed),
             content_docs: index::document_count(&self.contents),
-            name_index_bytes: flat_directory_file_bytes(&config::index_dir()),
-            content_index_bytes: flat_directory_file_bytes(&config::content_index_dir()),
+            name_index_bytes: flat_directory_file_bytes(&paths::index_dir()),
+            content_index_bytes: flat_directory_file_bytes(&paths::content_index_dir()),
             unwatched_dirs: self.status.unwatched_dirs.load(Ordering::Relaxed),
             version: env!("CARGO_PKG_VERSION").to_string(),
         }
@@ -450,14 +450,14 @@ fn reindex_reply(server: &Server, request: PathRequest) -> Reply {
     }
     // A forced read walks and watches the path: never one the person
     // did not ask to have searched, nor one relative to the daemon.
-    let Some(path) = settings::sources().resolved_client_path(Path::new(&request.path)) else {
+    let Some(path) = sources::configured().resolved_client_path(Path::new(&request.path)) else {
         return outside_sources(&request.path, "is not in a searched folder");
     };
     server.command(WatchControlCommand::ReindexPath(path))
 }
 
 fn clear_origin_reply() -> Reply {
-    match origin::forget_all(&config::origin_db_path()) {
+    match origin::forget_all(&paths::origin_db_path()) {
         Ok(()) => ok(),
         Err(e) => failure(format!("origins could not be forgotten: {e:#}")),
     }
@@ -499,17 +499,17 @@ fn versions_reply(history: &SharedHistory, request: PathRequest) -> Reply {
 /// leads to another document), then resolved inside a source, as
 /// [`save_version_reply`] keys it. `None` when relative or holding `..`.
 fn version_spellings(path: &str) -> Option<Vec<PathBuf>> {
-    let spelled = settings::normalized_client_path(Path::new(path))?;
-    let resolved = settings::sources().resolved_client_path(&spelled);
+    let spelled = sources::normalized_client_path(Path::new(path))?;
+    let resolved = sources::configured().resolved_client_path(&spelled);
     Some(std::iter::once(spelled).chain(resolved).collect())
 }
 
 fn save_version_reply(history: &SharedHistory, request: PathRequest) -> Reply {
     // The copy reads the file: never one outside the searched folders.
-    let Some(path) = settings::sources().resolved_client_path(Path::new(&request.path)) else {
+    let Some(path) = sources::configured().resolved_client_path(Path::new(&request.path)) else {
         return outside_sources(&request.path, "is not in a searched folder");
     };
-    let spelled = settings::normalized_client_path(Path::new(&request.path));
+    let spelled = sources::normalized_client_path(Path::new(&request.path));
     let checked = match spelled.filter(|spelled| *spelled != path) {
         Some(spelled) => history.check_restore_through(&spelled, &path),
         None => Ok(()),
@@ -525,14 +525,14 @@ fn save_version_reply(history: &SharedHistory, request: PathRequest) -> Reply {
 /// is set globally or the source disables extraction.
 fn indexed_roots() -> Vec<IndexedRoot> {
     let names_only = settings::names_only();
-    settings::sources()
+    sources::configured()
         .all()
         .iter()
         .map(|source| IndexedRoot {
             path: source.path.to_string_lossy().into_owned(),
             name: source.name.clone(),
             content: !names_only && source.content,
-            available: settings::is_available(source),
+            available: source.is_available(),
         })
         .collect()
 }
@@ -591,7 +591,7 @@ fn daemon_capabilities(content_index: &IndexReader) -> Vec<String> {
 }
 
 fn register_origin(f: impl FnOnce(&origin::OriginWriter) -> Result<()>) -> Reply {
-    match origin::OriginWriter::open(config::origin_db_path()).and_then(|writer| f(&writer)) {
+    match origin::OriginWriter::open(paths::origin_db_path()).and_then(|writer| f(&writer)) {
         Ok(()) => ok(),
         Err(e) => failure(format!("origin registration failed: {e:#}")),
     }

@@ -56,7 +56,7 @@ fn catalogue_page(
         .into_iter()
         .map(|path| Hit {
             name: file_name(&path),
-            source: crate::settings::source_name(Path::new(&path)),
+            source: crate::sources::name_of(Path::new(&path)),
             path,
             ..Default::default()
         })
@@ -371,7 +371,7 @@ fn enrich_page(hits: &mut Vec<Hit>, names: &tantivy::Searcher, name_fields: &cra
 /// Answers "is this path on a source we keep catalogued while it is unreachable?"
 /// once per source instead of once per hit.
 ///
-/// [`crate::settings::is_available`] reads the source directory, so asking per result
+/// [`crate::sources::Source::is_available`] reads the source directory, so asking per result
 /// would mean a `read_dir` for every missing file in a page.
 #[derive(Default)]
 pub(crate) struct OfflineSources {
@@ -381,7 +381,7 @@ pub(crate) struct OfflineSources {
 
 impl OfflineSources {
     pub(crate) fn is_retained_offline(&mut self, path: &Path) -> bool {
-        let Some(source) = crate::settings::sources().owner(path) else {
+        let Some(source) = crate::sources::configured().owner(path) else {
             return false; // no configured owner → nothing claims it
         };
         if !source.retained_when_unavailable() {
@@ -390,7 +390,7 @@ impl OfflineSources {
         *self
             .answered
             .entry(source.id.clone())
-            .or_insert_with(|| !crate::settings::is_available(source))
+            .or_insert_with(|| !source.is_available())
     }
 }
 

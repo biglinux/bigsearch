@@ -243,7 +243,7 @@ impl History {
     /// Never fails outward: a store that cannot be opened is a feature that does
     /// nothing, not a service that stops.
     pub fn open(settings: &big_search_config::FileHistory) -> Self {
-        let objects = crate::config::history_dir().join("objects");
+        let objects = crate::paths::history_dir().join("objects");
         let store = |conn, support, budget_bytes| Self {
             conn,
             objects: objects.clone(),
@@ -274,7 +274,7 @@ impl History {
             log::warn!("file history disabled: {error:#}");
             return disabled(Unavailable::StoreFailed);
         }
-        let conn = match open_store(&crate::config::history_db_path()) {
+        let conn = match open_store(&crate::paths::history_db_path()) {
             Ok(conn) => conn,
             Err(error) => {
                 log::warn!("file history disabled: {error:#}");
@@ -285,7 +285,7 @@ impl History {
                 });
             }
         };
-        let disk = disk_capacity(&crate::config::data_dir())
+        let disk = disk_capacity(&crate::paths::data_dir())
             .map(|capacity| capacity.total_bytes)
             .unwrap_or(0);
         store(
@@ -321,7 +321,7 @@ impl History {
                 }
                 _ => {}
             }
-            let db = crate::config::history_db_path();
+            let db = crate::paths::history_db_path();
             for suffix in ["", "-wal", "-shm"] {
                 let mut file = db.clone().into_os_string();
                 file.push(suffix);
@@ -359,7 +359,7 @@ impl History {
         let conn = match &self.conn {
             Some(conn) => conn,
             None => {
-                let db = crate::config::history_db_path();
+                let db = crate::paths::history_db_path();
                 if !db.exists() {
                     return Ok(());
                 }

@@ -3,7 +3,7 @@
 use crate::arguments::{operands, usage_error};
 use crate::color::{bold, dim, green, yellow};
 use anyhow::{Context, Result};
-use big_search::{config, index, settings, terminal_text};
+use big_search::{index, paths, settings, sources, terminal_text};
 use big_search_config::string_literal;
 
 /// Printed after a change to the file the service reads only when it starts.
@@ -40,7 +40,7 @@ pub(crate) fn cmd_config(tokens: &[String]) -> Result<()> {
         [] => crate::color::print_help(USAGE),
         ["path"] => {
             seed_template()?;
-            println!("{}", config::config_file().display());
+            println!("{}", paths::config_file().display());
         }
         ["show"] => cmd_config_show(),
         ["set", key, value] => {
@@ -82,7 +82,7 @@ fn cmd_config_show() {
     println!(
         "{} {}",
         bold("Configuration file:"),
-        config::config_file().display()
+        paths::config_file().display()
     );
     println!(
         "{} {}, sized for {} here; the service sizes by its own limit and variables",
@@ -128,7 +128,7 @@ fn cmd_config_show() {
     print_setting("skip_git_repositories", skip_git_repositories, "");
     print_setting("respect_gitignore", respect_gitignore, "");
 
-    for source in settings::sources().all() {
+    for source in sources::configured().all() {
         print_table("[[source]]");
         print_setting("path", string_literal(&source.path.to_string_lossy()), "");
         print_setting("name", string_literal(&source.name), "");
@@ -212,7 +212,7 @@ fn print_setting(key: &str, value: impl std::fmt::Display, note: &str) {
 /// whatever this shell's memory would choose; when there is none to reuse,
 /// the detail a new one would get.
 fn content_index_detail() -> String {
-    let dir = config::content_index_dir();
+    let dir = paths::content_index_dir();
     if !dir.join("meta.json").exists() {
         return new_content_index_detail();
     }
@@ -303,7 +303,7 @@ fn parse_integer_value(value: &str) -> Result<String> {
 /// The documented file, written before the first change so the change lands in it.
 fn seed_template() -> Result<()> {
     settings::seed_config_template()
-        .with_context(|| format!("write {}", config::config_file().display()))
+        .with_context(|| format!("write {}", paths::config_file().display()))
 }
 
 /// Write a yes/no key into the `[history]` or `[origin]` table of the file.
@@ -315,7 +315,7 @@ fn set_table_flag(
     let literal = parse_bool_value(value)?;
     seed_template()?;
     write(&[(key, literal.as_str())])
-        .with_context(|| format!("write {}", config::config_file().display()))
+        .with_context(|| format!("write {}", paths::config_file().display()))
 }
 
 fn set_default_config_value(key: &str, literal: String) -> Result<()> {
@@ -329,7 +329,7 @@ fn apply_config_preset(name: &str) -> Result<()> {
         .ok_or_else(|| usage_error(format!("unknown preset: {name}")))?;
     seed_template()?;
     big_search_config::apply_preset(preset)
-        .with_context(|| format!("write {}", config::config_file().display()))
+        .with_context(|| format!("write {}", paths::config_file().display()))
 }
 
 /// Write settings into `[defaults]`, keeping the person's comments and layout.
@@ -345,5 +345,5 @@ fn set_default_config_literals(values: &[(&str, String)]) -> Result<()> {
         .map(|(key, literal)| (*key, literal.as_str()))
         .collect();
     big_search_config::set_defaults(&pairs)
-        .with_context(|| format!("write {}", config::config_file().display()))
+        .with_context(|| format!("write {}", paths::config_file().display()))
 }

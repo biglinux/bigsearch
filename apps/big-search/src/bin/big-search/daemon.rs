@@ -7,7 +7,9 @@ use anyhow::{Context, Result};
 use big_search::daemon_status::{Activity, DaemonStatus};
 use big_search::history::{History, SharedHistory};
 use big_search::watch::{self, WatchMessage};
-use big_search::{catalogue, config, index, ipc, mounts, recovery, scan, settings, throttle};
+use big_search::{
+    catalogue, index, ipc, mounts, paths, recovery, scan, settings, sources, throttle,
+};
 use startup::startup_sync;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -28,7 +30,7 @@ fn restrict_writes(socket: &Path) -> Result<()> {
     // A rule names an open folder: one missing now could not be written later.
     ipc::ensure_private_socket_dir(socket_dir)?;
     let writable = [
-        config::data_dir(),
+        paths::data_dir(),
         socket_dir.to_path_buf(),
         std::env::temp_dir(),
         // Where the extractors' error output goes.
@@ -51,11 +53,11 @@ fn restrict_writes(socket: &Path) -> Result<()> {
 pub(super) fn cmd_daemon() -> Result<()> {
     // Before anything is written: the data directory must not be readable by
     // other local accounts (it maps the user's whole home).
-    config::ensure_private_data_dir().context("secure data directory")?;
+    paths::ensure_private_data_dir().context("secure data directory")?;
     // No runtime directory means no private place for the socket.
     // Serving from `/tmp` instead would put the index behind a socket any local
     // account can replace, so the service refuses to start at all.
-    let socket_path = config::socket_path()
+    let socket_path = paths::socket_path()
         .context("this session has no XDG_RUNTIME_DIR; refusing to serve from /tmp")?;
     settings::log_faults();
     restrict_writes(&socket_path)?;
@@ -69,8 +71,8 @@ pub(super) fn cmd_daemon() -> Result<()> {
     // An error, so the unit starts again until the reindex is done.
     let _index_lock =
         index_lock.context("a reindex holds the indexes, or another daemon is starting")?;
-    let mut index = index::open_or_create(&config::index_dir())?;
-    let content_index = index::open_content_or_create(&config::content_index_dir())?;
+    let mut index = index::open_or_create(&paths::index_dir())?;
+    let content_index = index::open_content_or_create(&paths::content_index_dir())?;
     match recovery::open_sound_name_state(false) {
         Ok((cached_paths, mut state)) => {
             recovery::match_name_index(&mut index, cached_paths, &mut state)?;
@@ -97,7 +99,7 @@ pub(super) fn cmd_daemon() -> Result<()> {
     }
     // One reading of the sources present, for the walk and the mount watch
     // alike: a source that comes between two readings would be in neither.
-    let available = settings::available_sources();
+    let available = sources::available();
     let started: Vec<PathBuf> = available.iter().map(|s| s.path.clone()).collect();
     // The mount baseline is read before the walk starts: a disk mounted during
     // the walk differs from it and starts a rescan.
@@ -130,8 +132,8 @@ pub(super) fn cmd_daemon() -> Result<()> {
         contents,
         commands,
         status,
-        origin_db: config::origin_db_path(),
-        state_db: config::state_db_path(),
+        origin_db: paths::origin_db_path(),
+        state_db: paths::state_db_path(),
         history,
     };
     server.serve(&socket_path)
@@ -199,7 +201,7 @@ fn spawn_mount_watch(
     mut before: Vec<(PathBuf, u64)>,
 ) {
     let available = || -> Vec<PathBuf> {
-        settings::available_sources()
+        sources::available()
             .iter()
             .map(|s| s.path.clone())
             .collect()
@@ -263,7 +265,7 @@ fn spawn_watcher(
     (commands, rx): (Sender<WatchMessage>, Receiver<WatchMessage>),
     status: Arc<DaemonStatus>,
     history: &SharedHistory,
-    available: Vec<&'static settings::Source>,
+    available: Vec<&'static sources::Source>,
 ) -> Result<()> {
     // notify's reader thread takes its creator's class: started on a lowered
     // thread, it reads the kernel's queue in the indexer's idle class.
@@ -319,10 +321,10 @@ fn open_query_readers() -> Result<(IndexReader, IndexReader)> {
     // daemon's life; tantivy's default `OnCommitWithDelay` reloads them on commit.
     // Their own instances of the indexes, mapped for random reads: the watcher's
     // keep read-ahead for merges and scans (see `index::open_for_queries`).
-    let name_reader = index::open_for_queries(&config::index_dir())
+    let name_reader = index::open_for_queries(&paths::index_dir())
         .and_then(|index| index::query_reader(&index))
         .context("open name index reader")?;
-    let content_reader = index::open_for_queries(&config::content_index_dir())
+    let content_reader = index::open_for_queries(&paths::content_index_dir())
         .and_then(|index| index::query_reader(&index))
         .context("open content index reader")?;
     Ok((name_reader, content_reader))
@@ -348,7 +350,7 @@ impl Drop for WatcherExitGuard {
 
 /// Have the next start walk every source, whatever this run recorded.
 fn forget_saved_run() {
-    let forgotten = catalogue::State::open(&config::state_db_path(), catalogue::WATCH_NAMESPACE)
+    let forgotten = catalogue::State::open(&paths::state_db_path(), catalogue::WATCH_NAMESPACE)
         .and_then(|watch_list| watch::forget_saved_run(&watch_list));
     if let Err(e) = forgotten {
         log::error!("forget the saved folders: {e:#}");
