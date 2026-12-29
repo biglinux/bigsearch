@@ -20,6 +20,7 @@ use config_cmd::{cmd_config, format_bytes};
 use index_cmd::{cmd_daemon, cmd_reindex};
 
 use anyhow::{Context, Result};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::Ordering;
@@ -40,7 +41,7 @@ Usage:
 
 Commands:
   count           count catalogued entries; takes --under DIR
-  list            list paths; takes --under DIR and -n N
+  list            list paths; takes --under DIR, -n N and -0
   daemon          the service: local server and change watcher; run it from
                   big-search.service, which restarts it when a source comes or goes
   status          what the service is doing
@@ -64,6 +65,7 @@ Search:
   -e, --ext EXT      only this extension; may repeat
   -p, --pages        show matching pages or slides of the visible hits
   --origin           show where each file came from
+  -0, --null         paths alone, each ended by a NUL byte, for `xargs -0`
   --                 end of options; the rest is the query, as written
   -h, --help         this text
   -V, --version      print the version
@@ -197,10 +199,23 @@ fn cmd_list(tokens: &[String]) -> Result<()> {
     let search = parse_listing("list", tokens, LIST_OPTIONS)?;
     let reader = index::open_read_only(&config::index_dir())?.reader()?;
     let limit = search.limit.unwrap_or(usize::MAX);
-    for path in query::list_paths(&reader, limit, search.under.as_deref())? {
-        println!("{}", terminal_text(&path));
+    let paths = query::list_paths(&reader, limit, search.under.as_deref())?;
+    print_paths(paths.iter().map(String::as_str), search.null)
+}
+
+/// Print each path on a line for a person, or as it is before a NUL, which no
+/// path holds, for another program.
+fn print_paths<'a>(paths: impl Iterator<Item = &'a str>, null: bool) -> Result<()> {
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    for path in paths {
+        if null {
+            out.write_all(path.as_bytes())?;
+            out.write_all(b"\0")?;
+        } else {
+            writeln!(out, "{}", terminal_text(path))?;
+        }
     }
-    Ok(())
+    Ok(out.flush()?)
 }
 
 /// The options of `count` and `list`, which search for no words.
@@ -530,7 +545,11 @@ fn cmd_search(tokens: &[String], mode: Mode) -> Result<()> {
         Some((_, Err(error))) => return Err(daemon_error(error)),
     };
 
-    print_hits(&s, &outcome);
+    if s.null {
+        print_paths(outcome.hits.iter().map(|hit| hit.path.as_str()), true)?;
+    } else {
+        print_hits(&s, &outcome);
+    }
     print_search_notes(&s.query, &outcome, mode != Mode::Name && !content_on);
     Ok(())
 }

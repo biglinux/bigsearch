@@ -117,9 +117,9 @@ pub(crate) fn no_operands(command: &str, tokens: &[String]) -> Result<()> {
 }
 
 pub(crate) const SEARCH_OPTIONS: &[&str] = &[
-    "-n", "--limit", "--under", "-e", "--ext", "-p", "--pages", "--origin",
+    "-n", "--limit", "--under", "-e", "--ext", "-p", "--pages", "--origin", "-0", "--null",
 ];
-pub(crate) const LIST_OPTIONS: &[&str] = &["-n", "--limit", "--under"];
+pub(crate) const LIST_OPTIONS: &[&str] = &["-n", "--limit", "--under", "-0", "--null"];
 pub(crate) const COUNT_OPTIONS: &[&str] = &["--under"];
 
 /// The options of a search and its words, joined by spaces.
@@ -128,6 +128,8 @@ pub(crate) struct Search {
     pub(crate) limit: Option<usize>,
     pub(crate) pages: bool,
     pub(crate) include_origin: bool,
+    /// Paths alone, unescaped, each ended by a NUL.
+    pub(crate) null: bool,
     pub(crate) under: Option<String>,
     pub(crate) ext: Vec<String>,
     pub(crate) query: String,
@@ -181,8 +183,14 @@ pub(crate) fn parse_search(tokens: &[String], accepted: &[&str]) -> Result<Searc
             }
             "-p" | "--pages" => search.pages = true,
             "--origin" => search.include_origin = true,
+            "-0" | "--null" => search.null = true,
             _ => return Err(unknown_option(token)),
         }
+    }
+    if search.null && (search.pages || search.include_origin) {
+        return Err(usage_error(
+            "--null prints paths alone, without --pages or --origin",
+        ));
     }
     search.query = words.join(" ");
     Ok(search)

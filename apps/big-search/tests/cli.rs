@@ -289,6 +289,16 @@ fn file_names_print_without_control_characters() {
             "{args:?}: {out:?}"
         );
     }
+    // For a program the names come as they are, whatever they hold.
+    for args in [&["-0", "rel"][..], &["list", "--null"][..]] {
+        let out = run(&home, &xdg_storage_home, args);
+        assert!(out.ends_with('\0'), "{args:?}: {out:?}");
+        assert!(
+            out.split('\0')
+                .any(|path| path.ends_with("/rel\u{1b}]0;title\u{7}.txt")),
+            "{args:?}: {out:?}"
+        );
+    }
 }
 
 /// An error exits 1, a command line that is not understood 2; a search with no
