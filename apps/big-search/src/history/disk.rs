@@ -184,13 +184,15 @@ pub(crate) fn clone_file(
     // The file may have been saved again while this ran. `FICLONE` itself is
     // atomic against concurrent writes, but a version captured in the middle of
     // a sequence of saves is a version of a moment nobody meant to keep.
-    let after = std::fs::symlink_metadata(source).map_err(|_| Refusal::File)?;
-    if after.dev() != judged.dev()
-        || after.ino() != judged.ino()
-        || after.len() != judged.len()
-        || after.mtime_nsec() != judged.mtime_nsec()
-        || after.mtime() != judged.mtime()
-    {
+    let unchanged = std::fs::symlink_metadata(source).is_ok_and(|after| {
+        after.dev() == judged.dev()
+            && after.ino() == judged.ino()
+            && after.len() == judged.len()
+            && after.mtime_nsec() == judged.mtime_nsec()
+            && after.mtime() == judged.mtime()
+    });
+    if !unchanged {
+        // No row leads to the copy, so no forget would reach it.
         let _ = std::fs::remove_file(destination);
         return Err(Refusal::File);
     }
