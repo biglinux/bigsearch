@@ -5,7 +5,8 @@ use super::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8};
 
-pub(super) fn cmd_reindex(roots: &[String]) -> Result<()> {
+pub(super) fn cmd_reindex(tokens: &[String]) -> Result<()> {
+    let roots = arguments::operands(tokens)?;
     // A running daemon holds the index writers and the state database, and the
     // recovery below deletes index files from under them.
     let index_lock = acquire_index_lock()?;
@@ -20,7 +21,7 @@ pub(super) fn cmd_reindex(roots: &[String]) -> Result<()> {
     // Resolved before anything is deleted: a mistyped or unreadable root must
     // not empty the index, and a relative one would store paths only this folder can read.
     let explicit_roots = roots
-        .iter()
+        .into_iter()
         .map(|root| {
             let folder = std::fs::canonicalize(root).with_context(|| format!("reindex {root}"))?;
             std::fs::read_dir(&folder).with_context(|| format!("reindex {root}"))?;

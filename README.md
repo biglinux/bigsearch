@@ -89,9 +89,11 @@ big-search origin ~/Downloads/file.zip  # where a file came from
 ```
 
 Queries go to the daemon when it is running and read the index directly
-otherwise. The exit status is 0 on success, a search with no hits included, and
-1 on any error. `big-search --help` lists every command. Output is colored on a
-terminal; `--color never`, `NO_COLOR` and `CLICOLOR` are honored.
+otherwise. The exit status is 0 on success, a search with no hits included, 1 on
+an error and 2 on a command line it does not understand; `--` ends the options,
+for a query that starts with a dash. `big-search --help` lists every command.
+Output is colored on a terminal; `--color never`, `NO_COLOR` and `CLICOLOR` are
+honored.
 
 ## Configuration
 

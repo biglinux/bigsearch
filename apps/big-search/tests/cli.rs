@@ -188,7 +188,7 @@ fn optional_features_switch_by_command() {
     )
     .status()
     .unwrap();
-    assert_eq!(refused.code(), Some(1));
+    assert_eq!(refused.code(), Some(2));
 }
 
 /// `config show` reports the posting detail the content index holds, which
@@ -246,7 +246,8 @@ fn file_names_print_without_control_characters() {
     }
 }
 
-/// An error exits 1; a search with no hits is no error.
+/// An error exits 1, a command line that is not understood 2; a search with no
+/// hits is no error.
 #[test]
 fn exit_status_tells_error_from_empty() {
     let base = scratch::scratch_dir("bs-cli-exit");
@@ -267,7 +268,8 @@ fn exit_status_tells_error_from_empty() {
             .code()
     };
     assert_eq!(status(&["nothing-matches-this"]), Some(0));
-    assert_eq!(status(&["config", "set", "no-such-key", "1"]), Some(1));
+    assert_eq!(status(&["reindex", "/no/such/folder"]), Some(1));
+    assert_eq!(status(&["config", "set", "no-such-key", "1"]), Some(2));
 }
 
 /// `reindex ROOT` stores absolute paths whatever the working directory, and a
@@ -397,16 +399,81 @@ fn stray_arguments_refused() {
         &["-n", "abc", "x"],
         &["list", "--under"],
         &["x", "-e"],
+        &["x", "--ext="],
+        &["versions"],
+        &["config", "show", "extra"],
     ] {
         let output = big_search(&home, &data, args).output().unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.code(), Some(1), "{args:?}");
-        assert!(
-            stderr.contains("takes no argument") || stderr.contains("needs a"),
-            "{args:?}: {stderr}"
-        );
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(output.stdout.is_empty(), "{args:?}");
     }
     assert!(run(&home, &data, &["daemon", "--help"]).contains("Usage"));
+    assert!(run(&home, &data, &["config", "set", "-h"]).contains("Profiles"));
+}
+
+/// An option a command does not know is named, never searched for: a query
+/// would change its meaning the day the option exists.
+#[test]
+fn unknown_options_named() {
+    let base = scratch::scratch_dir("bs-cli-unknown");
+    let (home, data) = (base.join("home"), base.join("data"));
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&data).unwrap();
+    for (args, option) in [
+        (&["invoice", "--limt", "5"][..], "--limt"),
+        (&["content", "invoice", "-x"], "-x"),
+        (&["list", "--ext", "pdf"], "--ext"),
+        (&["count", "-n", "3"], "-n"),
+        (&["versions", "--all"], "--all"),
+        (&["reindex", "--force"], "--force"),
+        (&["config", "path", "--quiet"], "--quiet"),
+        (&["x", "--origin=yes"], "--origin"),
+        (&["--color", "sometimes", "x"], "--color"),
+    ] {
+        let output = big_search(&home, &data, args).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains(option), "{args:?}: {stderr}");
+    }
+}
+
+/// After `--` every argument is the query or the file, whatever it looks like.
+#[test]
+fn text_after_dashes_taken_literally() {
+    let base = scratch::scratch_dir("bs-cli-literal");
+    let (home, data) = (base.join("home"), base.join("data"));
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&data).unwrap();
+    for name in ["about --color.txt", "about --help.txt", "status.txt"] {
+        fs::write(home.join(name), "x").unwrap();
+    }
+    run(&home, &data, &["reindex"]);
+    for (args, name) in [
+        (&["--", "--color"][..], "about --color.txt"),
+        (&["--ext=txt", "--", "--help"], "about --help.txt"),
+        (&["--", "status"], "status.txt"),
+    ] {
+        let found = run(&home, &data, args);
+        assert!(found.ends_with(name), "{args:?}: {found}");
+        assert_eq!(found.lines().count(), 1, "{args:?}: {found}");
+    }
+    assert!(run(&home, &data, &["origin", "--", "--help"]).starts_with("--help"));
+}
+
+/// A name that is not UTF-8 is refused in words, not by a panic.
+#[test]
+fn argument_not_utf8_refused() {
+    use std::os::unix::ffi::OsStrExt;
+    let base = scratch::scratch_dir("bs-cli-bytes");
+    let (home, data) = (base.join("home"), base.join("data"));
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&data).unwrap();
+    let output = big_search(&home, &data, &[])
+        .arg(std::ffi::OsStr::from_bytes(b"caf\xe9"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
 }
 
 /// README: files on an unplugged removable disk stay searchable, whether its
