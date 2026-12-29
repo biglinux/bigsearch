@@ -497,13 +497,16 @@ const ORIGIN_SCHEMA: &str = "
 const WRITER_BUSY_WAIT: Duration = Duration::from_secs(5);
 
 fn open_writer(path: &Path) -> Result<Connection> {
-    let conn = sqlite::open_store(path, WRITER_BUSY_WAIT)?;
+    let conn = sqlite::open_as_found(path, WRITER_BUSY_WAIT)?;
     let version = schema_version(&conn)?;
+    if let Some(newer) = version.filter(|version| *version > SCHEMA_VERSION) {
+        anyhow::bail!(other_format(path, newer));
+    }
+    sqlite::prepare_to_write(&conn)?;
     if version == Some(SCHEMA_VERSION) {
         return Ok(conn);
     }
-    if let Some(version) = version {
-        anyhow::ensure!(version < SCHEMA_VERSION, other_format(path, version));
+    if version.is_some() {
         upgrade_first_format(&conn)?;
     }
     let transaction = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
@@ -727,7 +730,7 @@ fn select_by_identity(conn: &Connection, path: &Path) -> Result<Option<OriginRec
 }
 
 /// Most paths looked up by identity, one `stat` each, per request: a listing
-/// with origins can ask about a hundred thousand.
+/// with origins can ask about thousands.
 const IDENTITY_FALLBACK_LIMIT: usize = 256;
 
 fn select_records(

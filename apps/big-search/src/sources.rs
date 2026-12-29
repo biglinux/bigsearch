@@ -109,13 +109,7 @@ impl Sources {
                 Err(_) => return None,
             }
         };
-        let tail = spelled.strip_prefix(existing).ok()?;
-        // `join` of an empty tail would add a trailing `/` to the key.
-        let key = if tail.as_os_str().is_empty() {
-            resolved
-        } else {
-            resolved.join(tail)
-        };
+        let key = crate::paths::after_rename(&spelled, existing, &resolved)?;
         self.list
             .iter()
             .any(|source| key.starts_with(&source.path))

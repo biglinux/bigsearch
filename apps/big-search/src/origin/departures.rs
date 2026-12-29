@@ -6,6 +6,7 @@
 //! it deleted the original.
 use super::{OriginWriter, path_key};
 use crate::epoch::now_secs;
+use crate::paths;
 use crate::sqlite::subtree_range;
 use anyhow::Result;
 use rusqlite::{Connection, params};
@@ -120,15 +121,10 @@ fn is_vacant(path: &Path) -> bool {
 /// Settle the record at `path`, unless it is newer than the departure: a file
 /// that arrived since has its own departure to settle it.
 fn settle_record(conn: &Connection, path: &str, departure: &Departure) -> Result<()> {
-    let moved = departure.to.as_ref().and_then(|to| {
-        let below = Path::new(path).strip_prefix(&departure.from).ok()?;
-        // Joining an empty path would add a slash, which asks for a folder.
-        Some(if below.as_os_str().is_empty() {
-            to.clone()
-        } else {
-            to.join(below)
-        })
-    });
+    let moved = departure
+        .to
+        .as_ref()
+        .and_then(|to| paths::after_rename(Path::new(path), &departure.from, to));
     if let Some(moved) = moved {
         // The renamed file itself may have been recorded anew at the destination:
         // only a newer record of another file stays there.

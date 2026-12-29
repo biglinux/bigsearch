@@ -748,6 +748,12 @@ fn damaged_catalogue_rebuilds_names() {
 /// As a downgrade finds the stores of a later release.
 #[test]
 fn newer_stores_left_untouched() {
+    for journal in ["WAL", "DELETE"] {
+        newer_stores_untouched(journal);
+    }
+}
+
+fn newer_stores_untouched(journal: &str) {
     let sandbox = Sandbox::new("bs-restart-newer");
     let data_dir = sandbox.data.join("big-search");
     std::fs::create_dir_all(&data_dir).unwrap();
@@ -761,12 +767,11 @@ fn newer_stores_left_untouched() {
     ]
     .map(|(name, schema)| {
         let store = data_dir.join(name);
-        rusqlite::Connection::open(&store)
-            .unwrap()
-            .execute_batch(&format!(
-                "PRAGMA journal_mode = WAL; CREATE TABLE later (x); {schema};"
-            ))
-            .unwrap();
+        let later = rusqlite::Connection::open(&store).unwrap();
+        later.pragma_update(None, "journal_mode", journal).unwrap();
+        later.execute_batch("CREATE TABLE later (x)").unwrap();
+        later.execute_batch(schema).unwrap();
+        later.close().unwrap();
         let bytes = std::fs::read(&store).unwrap();
         (store, bytes)
     });
@@ -791,7 +796,7 @@ fn newer_stores_left_untouched() {
     for (store, bytes) in stores {
         assert!(
             std::fs::read(&store).unwrap() == bytes,
-            "{}",
+            "{journal}: {}",
             store.display()
         );
         let mut log = store.into_os_string();

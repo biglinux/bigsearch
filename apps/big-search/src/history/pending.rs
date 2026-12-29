@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use super::disk::FileIdentity;
 use super::shared_history::identity_at;
-use super::store::path_after_rename;
+use crate::paths;
 
 /// Quiet time before a version is written, so the repeated writes of an autosave
 /// make one.
@@ -140,7 +140,7 @@ impl Pending {
         for path in below {
             let (Some(mut wait), Some(moved)) = (
                 self.deadlines.remove(&path),
-                path_after_rename(&path, from, to),
+                paths::after_rename(&path, from, to),
             ) else {
                 continue;
             };

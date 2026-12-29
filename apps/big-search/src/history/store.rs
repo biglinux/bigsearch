@@ -61,19 +61,20 @@ const FORMAT: u32 = 1;
 /// The store at `path`, created or brought to [`FORMAT`]. A newer format is left
 /// untouched, with an [`sqlite::OtherFormat`] error.
 pub(super) fn open_store(path: &Path) -> Result<Connection> {
-    let conn = sqlite::open_store(path, Duration::from_secs(1))?;
+    let conn = sqlite::open_as_found(path, Duration::from_secs(1))?;
     let found: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if found == FORMAT {
-        return Ok(conn);
-    }
     anyhow::ensure!(
-        found < FORMAT,
+        found <= FORMAT,
         sqlite::OtherFormat {
             path: path.to_path_buf(),
             found,
             read: FORMAT,
         }
     );
+    sqlite::prepare_to_write(&conn)?;
+    if found == FORMAT {
+        return Ok(conn);
+    }
     conn.execute_batch(&format!(
         "
         CREATE TABLE IF NOT EXISTS files {FILES_COLUMNS};
@@ -202,12 +203,7 @@ pub(super) fn follow_renames<'a>(
             continue;
         }
         let from_id = moved.id;
-        let Some(key) = to.to_str() else {
-            anyhow::bail!(
-                "{} is not UTF-8, which versions are kept under",
-                to.display()
-            );
-        };
+        let key = to.to_str().context("versions are kept under UTF-8 paths")?;
         match kept_at(conn, to)? {
             Some(overwritten)
                 if overwritten.missing_since.is_some() || gone.contains_key(&overwritten.id) =>
@@ -234,17 +230,6 @@ pub(super) fn join_rows(conn: &Connection, into: i64, rows: &[i64]) -> Result<()
         conn.execute("DELETE FROM files WHERE id = ?1", params![row])?;
     }
     Ok(())
-}
-
-/// Where `path` is once `from` is renamed to `to`, if it is `from` or below it.
-pub(super) fn path_after_rename(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
-    let below = path.strip_prefix(from).ok()?;
-    // Joining an empty path would add a slash, which asks for a folder.
-    Some(if below.as_os_str().is_empty() {
-        to.to_path_buf()
-    } else {
-        to.join(below)
-    })
 }
 
 pub(super) fn kept_under(conn: &Connection, path: &Path) -> Result<Vec<(PathBuf, Kept)>> {

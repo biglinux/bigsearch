@@ -1,6 +1,6 @@
 //! Where the indexes, the databases, the configuration and the socket live.
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// `$XDG_DATA_HOME`, or `~/.local/share` when it is unset or relative: the XDG
 /// specification has a relative value ignored, or the index would land in the current
@@ -103,6 +103,17 @@ pub fn socket_path() -> Option<PathBuf> {
 /// without a runtime directory (cron, `su`) reaches the same indexes.
 pub fn lock_path() -> PathBuf {
     data_dir().join("indexd.lock")
+}
+
+/// Where `path` is once `from` is renamed to `to`, if it is `from` or below it.
+pub(crate) fn after_rename(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+    let below = path.strip_prefix(from).ok()?;
+    // Joining an empty path would add a slash, which asks for a folder.
+    Some(if below.as_os_str().is_empty() {
+        to.to_path_buf()
+    } else {
+        to.join(below)
+    })
 }
 
 #[cfg(test)]

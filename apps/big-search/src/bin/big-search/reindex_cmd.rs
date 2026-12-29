@@ -65,7 +65,6 @@ pub(super) fn cmd_reindex(tokens: &[String]) -> Result<()> {
         started.elapsed().as_secs_f64()
     );
     let files_read = read_content(&content_index, rebuild_content_from_state)?;
-    state.persist()?;
     print_reindex_summary(started, files_read);
     Ok(())
 }

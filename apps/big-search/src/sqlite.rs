@@ -8,20 +8,22 @@ use std::time::Duration;
 
 /// Open the database at `path` to write it, creating the file and its folder.
 /// A statement waits up to `busy_wait` for another connection's lock.
+pub(crate) fn open_store(path: &Path, busy_wait: Duration) -> Result<Connection> {
+    let conn = open_as_found(path, busy_wait)?;
+    prepare_to_write(&conn).with_context(|| format!("open {}", path.display()))?;
+    Ok(conn)
+}
+
+/// [`open_store`] before [`prepare_to_write`], which changes the file: a store whose
+/// format another version may have written is checked between the two.
 #[expect(
     clippy::disallowed_methods,
     reason = "the owner of a store's connection"
 )]
-pub(crate) fn open_store(path: &Path, busy_wait: Duration) -> Result<Connection> {
+pub(crate) fn open_as_found(path: &Path, busy_wait: Duration) -> Result<Connection> {
     let open = || -> rusqlite::Result<Connection> {
         let conn = Connection::open(path)?;
         conn.busy_timeout(busy_wait)?;
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             PRAGMA journal_size_limit = 1048576;
-             PRAGMA foreign_keys = ON;",
-        )?;
         limit_memory(&conn)?;
         Ok(conn)
     };
@@ -29,6 +31,15 @@ pub(crate) fn open_store(path: &Path, busy_wait: Duration) -> Result<Connection>
         std::fs::create_dir_all(folder).with_context(|| format!("create {}", folder.display()))?;
     }
     open().with_context(|| format!("open {}", path.display()))
+}
+
+pub(crate) fn prepare_to_write(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA journal_size_limit = 1048576;
+         PRAGMA foreign_keys = ON;",
+    )
 }
 
 /// Open the existing database at `path` to read it, waiting up to `busy_wait` for

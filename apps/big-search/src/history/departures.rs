@@ -3,9 +3,8 @@
 use super::History;
 use super::disk::FileIdentity;
 use super::eligibility::eligible_name;
-use super::store::{
-    BEHIND_LINK, Kept, follow_renames, kept_at, kept_under, park, path_after_rename,
-};
+use super::store::{BEHIND_LINK, Kept, follow_renames, kept_at, kept_under, park};
+use crate::paths;
 use anyhow::Result;
 use rusqlite::{Connection, params};
 use std::collections::{BTreeMap, HashMap};
@@ -29,7 +28,7 @@ fn moves_of_rename(
     let moves = kept_under(conn, from)?
         .into_iter()
         .filter_map(|(path, kept)| {
-            let moved = path_after_rename(&path, from, to)?;
+            let moved = paths::after_rename(&path, from, to)?;
             Some((kept.id, path, moved))
         })
         .collect();
@@ -116,7 +115,7 @@ impl History {
         };
         let moved = kept_under(conn, from)?
             .into_iter()
-            .filter_map(|(path, kept)| Some((kept, path_after_rename(&path, from, to)?)))
+            .filter_map(|(path, kept)| Some((kept, paths::after_rename(&path, from, to)?)))
             .collect();
         let at_destination = kept_under(conn, to)?.into_iter().map(|(_, kept)| kept);
         Ok((moved, at_destination.collect()))
