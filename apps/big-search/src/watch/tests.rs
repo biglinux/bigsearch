@@ -84,38 +84,102 @@ fn paused_loop_keeps_history_events() {
 }
 
 /// What names a document had reaches the versions worker in the order heard: a
-/// rename once, not also as its two halves; an atomic exchange with the save it
-/// is; and a lost event last.
+/// rename once, not also as its two halves or by the folder moved, unless it is
+/// a source; an atomic exchange with the save it is; and a lost event last.
 #[test]
 fn history_events_keep_order() {
     let (wake, _woken) = std::sync::mpsc::channel();
     let heard = Heard::new(vec![PathBuf::from("/d")], wake);
     let name = |mode| EventKind::Modify(ModifyKind::Name(mode));
     let removed = EventKind::Remove(notify::event::RemoveKind::File);
-    for (kind, paths) in [
-        (EventKind::Create(CreateKind::File), vec!["/d/a.odt"]),
-        (EventKind::Create(CreateKind::File), vec!["/d/a.odt"]),
-        (removed, vec!["/d/a.odt"]),
-        (removed, vec!["/d/a.o"]),
-        (name(RenameMode::From), vec!["/d/b.odt"]),
-        (name(RenameMode::To), vec!["/d/a.odt"]),
-        (name(RenameMode::Both), vec!["/d/b.odt", "/d/a.odt"]),
-        (EventKind::Create(CreateKind::File), vec!["/d/a.odt"]),
-        (name(RenameMode::From), vec!["/d/.new"]),
-        (name(RenameMode::To), vec!["/d/c.odt"]),
-        (name(RenameMode::Both), vec!["/d/.new", "/d/c.odt"]),
-        (name(RenameMode::From), vec!["/d/c.odt"]),
-        (name(RenameMode::To), vec!["/d/.new"]),
-        (name(RenameMode::Both), vec!["/d/c.odt", "/d/.new"]),
-        (name(RenameMode::From), vec!["/d/folder"]),
+    // The cookie of a rename, none where a folder tells of its own move.
+    for (kind, cookie, paths) in [
+        (EventKind::Create(CreateKind::File), None, vec!["/d/a.odt"]),
+        (EventKind::Create(CreateKind::File), None, vec!["/d/a.odt"]),
+        (removed, None, vec!["/d/a.odt"]),
+        (removed, None, vec!["/d/a.o"]),
+        (name(RenameMode::From), Some(1), vec!["/d/b.odt"]),
+        (name(RenameMode::To), Some(1), vec!["/d/a.odt"]),
+        (
+            name(RenameMode::Both),
+            Some(1),
+            vec!["/d/b.odt", "/d/a.odt"],
+        ),
+        (EventKind::Create(CreateKind::File), None, vec!["/d/a.odt"]),
+        (name(RenameMode::From), Some(2), vec!["/d/.new"]),
+        (name(RenameMode::To), Some(2), vec!["/d/c.odt"]),
+        (name(RenameMode::Both), Some(2), vec!["/d/.new", "/d/c.odt"]),
+        (name(RenameMode::From), Some(3), vec!["/d/c.odt"]),
+        (name(RenameMode::To), Some(3), vec!["/d/.new"]),
+        (name(RenameMode::Both), Some(3), vec!["/d/c.odt", "/d/.new"]),
+        (name(RenameMode::From), Some(4), vec!["/d/folder"]),
+        (name(RenameMode::From), None, vec!["/d/folder"]),
+        (name(RenameMode::From), None, vec!["/d"]),
     ] {
-        let event = paths.iter().fold(notify::Event::new(kind), |event, path| {
+        let mut event = paths.iter().fold(notify::Event::new(kind), |event, path| {
             event.add_path(PathBuf::from(path))
         });
+        if let Some(cookie) = cookie {
+            event = event.set_tracker(cookie);
+        }
         heard.hear(Ok(event));
     }
     let batch = heard.take().unwrap();
-    let told: Vec<String> = batch
+    assert_eq!(
+        history_told(&batch),
+        [
+            "changed /d/a.odt",
+            "gone /d/a.odt",
+            "renamed /d/b.odt /d/a.odt",
+            "changed /d/a.odt",
+            "renamed /d/.new /d/c.odt",
+            "renamed /d/c.odt /d/.new",
+            "changed /d/c.odt",
+            "gone /d/folder",
+            "gone /d",
+        ]
+    );
+    assert!(!batch.history_missed);
+    heard.hear(Err(notify::Error::generic("lost")));
+    assert!(heard.take().unwrap().history_missed);
+}
+
+/// A rename whose halves a taken batch parts is told by its pair, never as a
+/// save at the new name, where the row of a deleted document may still be. A
+/// file moved in from an unwatched folder has no pair.
+#[test]
+fn parted_rename_told_by_pair() {
+    let (wake, _woken) = std::sync::mpsc::channel();
+    let heard = Heard::new(vec![PathBuf::from("/d")], wake);
+    for (mode, cookie, paths, told) in [
+        (RenameMode::From, 1, vec!["/d/a.odt"], vec!["gone /d/a.odt"]),
+        (RenameMode::To, 1, vec!["/d/b.odt"], vec![]),
+        (
+            RenameMode::Both,
+            1,
+            vec!["/d/a.odt", "/d/b.odt"],
+            vec!["renamed /d/a.odt /d/b.odt"],
+        ),
+        (
+            RenameMode::To,
+            2,
+            vec!["/d/c.odt"],
+            vec!["changed /d/c.odt"],
+        ),
+    ] {
+        let kind = EventKind::Modify(ModifyKind::Name(mode));
+        let event = paths.iter().fold(
+            notify::Event::new(kind).set_tracker(cookie),
+            |event, path| event.add_path(PathBuf::from(path)),
+        );
+        heard.hear(Ok(event));
+        assert_eq!(history_told(&heard.take().unwrap()), told, "{mode:?}");
+    }
+}
+
+/// What `batch` tells the versions worker, one line per event.
+fn history_told(batch: &WatchBatch) -> Vec<String> {
+    batch
         .history_events
         .iter()
         .map(|event| match event {
@@ -126,23 +190,7 @@ fn history_events_keep_order() {
             HistoryEvent::Gone(path, _) => format!("gone {}", path.display()),
             HistoryEvent::Missed | HistoryEvent::Catalogued(_) => "other".to_string(),
         })
-        .collect();
-    assert_eq!(
-        told,
-        [
-            "changed /d/a.odt",
-            "gone /d/a.odt",
-            "renamed /d/b.odt /d/a.odt",
-            "changed /d/a.odt",
-            "renamed /d/.new /d/c.odt",
-            "renamed /d/c.odt /d/.new",
-            "changed /d/c.odt",
-            "gone /d/folder",
-        ]
-    );
-    assert!(!batch.history_missed);
-    heard.hear(Err(notify::Error::generic("lost")));
-    assert!(heard.take().unwrap().history_missed);
+        .collect()
 }
 
 /// Saves past what one batch offers the versions worker are not lost: the
@@ -461,6 +509,72 @@ fn failed_index_passes_saves_on() {
     assert_eq!(kept, [during, after]);
 }
 
+/// Has the state database refuse every change of the run record.
+const FILL_DISK: &str = "
+    CREATE TRIGGER full_for_insert BEFORE INSERT ON meta
+    BEGIN SELECT RAISE(ABORT, 'disk full'); END;
+    CREATE TRIGGER full_for_delete BEFORE DELETE ON meta
+    BEGIN SELECT RAISE(ABORT, 'disk full'); END;";
+const FREE_DISK: &str = "DROP TRIGGER full_for_insert; DROP TRIGGER full_for_delete;";
+
+/// The start after one that a full disk refused walks, also when the disk
+/// refused to forget the saved run until the stop.
+#[test]
+fn failed_start_forgets_saved_run() {
+    let _lock = env_lock();
+    let base = scratch_dir("bs-watch-failed-start");
+    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
+    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let _wait = EnvVarGuard::set("BIG_SEARCH_FAILURE_WAIT_MS", "60000");
+    let roots = [base.join("docs")];
+    std::fs::create_dir_all(&roots[0]).unwrap();
+    let inode = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&roots[0]).unwrap());
+    let state_db = base.join("state.db");
+    let open_state = |namespace| State::open(&state_db, namespace).unwrap();
+    let watch_list = open_state(crate::catalogue::WATCH_NAMESPACE);
+    watch_list.set_meta("watch_fingerprint", Some(1)).unwrap();
+    let state = open_state(crate::catalogue::NAME_NAMESPACE);
+    let disk = crate::sqlite::open_store(&state_db, Duration::ZERO).unwrap();
+    disk.execute_batch(FILL_DISK).unwrap();
+
+    let activity = Arc::new(AtomicU8::new(ACTIVITY_INDEXING));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let inotify = start_inotify(tx.clone(), roots.to_vec()).unwrap();
+    let seen = Arc::clone(&activity);
+    let stop = std::thread::spawn(move || {
+        while seen.load(Ordering::Relaxed) != ACTIVITY_FAILED {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        disk.execute_batch(FREE_DISK).unwrap();
+        tx.send(WatchMessage::Stop(75)).unwrap();
+    });
+    let (index, content_index) = empty_indexes(&base);
+    let status = run(
+        index,
+        content_index,
+        WatchScope {
+            roots: &roots,
+            dirs: StartDirs::Saved(vec![(roots[0].clone(), inode)], SystemTime::now()),
+            watch_list,
+            started: SystemTime::now(),
+            fingerprint: Some(1),
+        },
+        state,
+        WatchRuntime::new(Arc::default(), activity, Arc::default(), Arc::default()),
+        inotify,
+        rx,
+        crate::history::SharedHistory::new(crate::history::History::open(
+            &big_search_config::FileHistory {
+                enabled: false,
+                ..Default::default()
+            },
+        )),
+    );
+    assert_eq!(status.unwrap(), 75);
+    stop.join().unwrap();
+    assert!(!run_is_recorded(&open_state(crate::catalogue::WATCH_NAMESPACE)).unwrap());
+}
+
 /// Guards: privacy: a file deleted while the daemon waits after a failure
 /// takes its recorded origin along.
 #[test]
@@ -532,6 +646,16 @@ fn created(path: PathBuf) -> notify::Event {
     notify::Event::new(EventKind::Create(CreateKind::File)).add_path(path)
 }
 
+/// The name index and the content index, under `base`.
+fn empty_indexes(base: &std::path::Path) -> (Index, Index) {
+    let content_index = crate::index::create_content_fixture(
+        &base.join("content"),
+        tantivy::schema::IndexRecordOption::Basic,
+    );
+    let index = crate::index::open_or_create(&base.join("index"));
+    (index.unwrap(), content_index.unwrap())
+}
+
 /// A watcher loop over `roots` with its index and catalogue under `base`, and
 /// the ends a test drives it through: its message sender and what the
 /// versions worker hears.
@@ -539,12 +663,7 @@ fn stopping_loop<'a>(
     base: &std::path::Path,
     roots: &'a [PathBuf],
 ) -> (WatchLoop<'a>, Sender<WatchMessage>, Receiver<HistoryEvent>) {
-    let index = crate::index::open_or_create(&base.join("index")).unwrap();
-    let content_index = crate::index::create_content_fixture(
-        &base.join("content"),
-        tantivy::schema::IndexRecordOption::Basic,
-    )
-    .unwrap();
+    let (index, content_index) = empty_indexes(base);
     let state_db = base.join("state.db");
     let (tx, rx) = std::sync::mpsc::channel();
     let (history_tx, history_rx) = std::sync::mpsc::channel();

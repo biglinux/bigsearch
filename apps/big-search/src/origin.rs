@@ -27,8 +27,6 @@ use downloads::{read_xdg_origin_domain, should_probe_xdg_origin};
 /// The format this build writes; the store holds it as `schema_version`. A
 /// format older builds cannot write takes the next number.
 const SCHEMA_VERSION: u32 = 2;
-const ORIGIN_CAPABILITY: &str = "file_origin";
-const ORIGIN_REGISTER_CAPABILITY: &str = "file_origin_register";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OriginKind {
@@ -158,9 +156,8 @@ impl OriginRecord {
 #[derive(Debug)]
 pub struct OriginSettings {
     pub enabled: bool,
-    pub xattr_enabled: bool,
+    /// Learn origins from the files that change; off when `enabled` is.
     pub watch_enabled: bool,
-    pub query_enabled: bool,
     /// Read browsers' download lists to learn which site a file came from.
     /// Opt-in: that list belongs to the browser.
     pub browser_history: bool,
@@ -174,20 +171,16 @@ impl OriginSettings {
     /// file, so a value pinned in the service unit would leave that switch wired
     /// to nothing. The variables are for a developer running the service by hand.
     fn load() -> Self {
-        let configured = big_search_config::read().origin;
+        let configured = &crate::settings::read_config().origin;
+        let enabled = env_bool("BIG_SEARCH_ORIGIN", configured.enabled);
         Self {
-            enabled: env_bool("BIG_SEARCH_ORIGIN", configured.enabled),
-            xattr_enabled: env_bool("BIG_SEARCH_ORIGIN_XATTR", true),
-            watch_enabled: env_bool("BIG_SEARCH_ORIGIN_WATCH", configured.enabled),
-            query_enabled: env_bool("BIG_SEARCH_ORIGIN_QUERY", true),
+            enabled,
+            watch_enabled: enabled && env_bool("BIG_SEARCH_ORIGIN_WATCH", true),
             browser_history: env_bool(
                 "BIG_SEARCH_ORIGIN_BROWSER_HISTORY",
                 configured.browser_history,
             ),
-            max_batch: std::env::var("BIG_SEARCH_ORIGIN_MAX_BATCH")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(256),
+            max_batch: 256,
         }
     }
 }
@@ -197,15 +190,9 @@ pub fn settings() -> &'static OriginSettings {
     SETTINGS.get_or_init(OriginSettings::load)
 }
 
-pub fn capabilities() -> Vec<String> {
-    if settings().enabled {
-        vec![
-            ORIGIN_CAPABILITY.to_string(),
-            ORIGIN_REGISTER_CAPABILITY.to_string(),
-        ]
-    } else {
-        Vec::new()
-    }
+/// Whether file origins are recorded and shown.
+pub(crate) fn is_enabled() -> bool {
+    settings().enabled
 }
 
 fn env_bool(name: &str, default: bool) -> bool {
@@ -435,7 +422,7 @@ impl OriginWriter {
     }
 
     pub fn observe_recent_path(&self, path: &Path) {
-        if !settings().enabled || !settings().watch_enabled || !settings().xattr_enabled {
+        if !settings().watch_enabled {
             return;
         }
         if !should_probe_xdg_origin(path) {
@@ -473,7 +460,7 @@ impl OriginReader {
     ///
     /// The store cannot be read, or holds another version's format.
     pub fn origin(&self, path: &Path) -> Result<Option<OriginProvenance>> {
-        if !settings().enabled || !settings().query_enabled {
+        if !settings().enabled {
             return Ok(None);
         }
         let record = self.with_connection(|conn| select_record(conn, &path_key(path)))?;
@@ -481,7 +468,7 @@ impl OriginReader {
     }
 
     pub fn attach_summaries(&self, hits: &mut [Hit]) {
-        if hits.is_empty() || !settings().enabled || !settings().query_enabled {
+        if hits.is_empty() || !settings().enabled {
             return;
         }
         let paths: Vec<String> = hits.iter().map(|hit| hit.path.clone()).collect();

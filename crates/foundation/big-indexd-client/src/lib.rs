@@ -9,7 +9,7 @@
 //! # use std::io::{BufRead, BufReader, Write};
 //! # use std::os::unix::net::UnixListener;
 //! # use std::thread;
-//! use big_indexd_client::{Client, Filter, Page};
+//! use big_indexd_client::{Client, Filter, Mode, Page};
 //! # let socket_path = std::env::temp_dir().join(format!("big-indexd-doc-{}.sock", std::process::id()));
 //! # let _ = std::fs::remove_file(&socket_path);
 //! # let listener = UnixListener::bind(&socket_path)?;
@@ -22,7 +22,7 @@
 //! #     Ok(())
 //! # });
 //! let client = Client::new(socket_path.clone());
-//! let query_page = client.query("relatorio", "both", Filter { ext: vec!["pdf".into()], ..Default::default() }, Page { offset: 0, limit: 50 })?;
+//! let query_page = client.query("relatorio", Mode::Both, Filter { ext: vec!["pdf".into()], ..Default::default() }, Page { offset: 0, limit: 50 })?;
 //! for hit in &query_page.hits {
 //!     println!("{} ({} bytes)", hit.path, hit.size);
 //! }
@@ -52,6 +52,11 @@ pub const PROTOCOL_VERSION: u32 = 2;
 /// figure is stating something nobody established. A `list` or `largest` page
 /// is also at most this long.
 pub const CANDIDATE_CEILING: usize = 5_000;
+
+/// The most characters of [`QueryRequest::q`] the daemon searches for: it stops
+/// at the last whole word within them, so a longer text finds at least what the
+/// whole of it would.
+pub const MAX_QUERY_CHARS: usize = 256;
 
 /// Short origin/provenance summary attached to visible hits only when requested.
 #[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq, Eq)]
@@ -202,17 +207,33 @@ pub enum EntryKind {
     File,
 }
 
-/// The [`Status::capabilities`] entry of a daemon that answers
-/// [`Filter::kind`].
+// The entries of [`Status::capabilities`]. One that ends in `:` is followed by
+// its value.
+
+/// The daemon answers [`RequestBody::Sources`].
+pub const SOURCES: &str = "sources";
+/// [`Mode::List`] obeys [`Filter::under`] and [`Filter::ext`].
+pub const LIST_FILTERED: &str = "list-filtered";
+/// The daemon answers [`Mode::Largest`].
+pub const LIST_LARGEST: &str = "list-largest";
+/// The daemon obeys [`Filter::mime`], and hits carry [`Hit::mime`].
+pub const MIME_FILTER: &str = "mime-filter";
+/// The daemon obeys [`Filter::kind`].
 pub const KIND_FILTER: &str = "kind-filter";
-
-/// The [`Status::capabilities`] entry of a daemon that answers
-/// [`RequestBody::Rescan`].
+/// The daemon answers [`RequestBody::Rescan`].
 pub const RESCAN: &str = "rescan";
-
-/// The [`Status::capabilities`] entry of a daemon that keeps no content
-/// index: its `content` and `both` searches find no file by its text.
+/// The daemon answers [`RequestBody::Origin`].
+pub const FILE_ORIGIN: &str = "file_origin";
+/// The daemon records the origins programs report, such as
+/// [`RequestBody::RegisterCopy`].
+pub const FILE_ORIGIN_REGISTER: &str = "file_origin_register";
+/// The daemon keeps no content index: its [`Mode::Content`] and
+/// [`Mode::Both`] searches find no file by its text.
 pub const NAMES_ONLY: &str = "names-only";
+/// How much the content index records of each word: `freqs` or `basic`.
+pub const CONTENT_INDEX_MODE: &str = "content-index-mode:";
+/// The most text read of one file.
+pub const EXTRACT_CAP: &str = "extract-cap:";
 
 /// Page window for virtual scrolling.
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -298,15 +319,15 @@ pub enum RequestBody {
     /// Search, or list what a filter keeps.
     Query(QueryRequest),
     /// The full origin of one file.
-    Origin(OriginRequest),
+    Origin(PathRequest),
     /// A program copied a file.
-    RegisterCopy(RegisterCopyRequest),
+    RegisterCopy(PairRequest),
     /// A program moved or renamed a file.
-    RegisterMove(RegisterMoveRequest),
+    RegisterMove(PairRequest),
     /// A program made a new file.
     RegisterCreated(RegisterCreatedRequest),
     /// A program made a file out of another, as an archive extracted.
-    RegisterDerived(RegisterDerivedRequest),
+    RegisterDerived(PairRequest),
     /// How big the index is and what the daemon is doing.
     Status,
     /// Stop indexing; queries keep answering from the current index.
@@ -319,8 +340,10 @@ pub enum RequestBody {
     /// Read every catalogued folder from the start: refused while indexing is
     /// paused.
     Rebuild,
-    /// Index one path again.
-    Reindex(ReindexRequest),
+    /// Index one path again although nothing about its size or modification
+    /// time changed: the shape of a tag write, which lives in an extended
+    /// attribute.
+    Reindex(PathRequest),
     /// Which directories this daemon catalogues. See [`IndexedRoot`].
     Sources,
     /// Forget every recorded file origin. Done by the daemon because it holds
@@ -360,23 +383,32 @@ pub struct FileVersion {
     pub was_named: Option<String>,
 }
 
-/// Index one path again although nothing about its size or modification time
-/// changed: the shape of a tag write, which lives in an extended attribute.
-#[derive(Serialize, Deserialize, Debug)]
-pub struct ReindexRequest {
-    pub path: String,
+/// What a query searches, or the order it lists in. The daemon refuses a mode it
+/// does not know.
+#[derive(Serialize, Deserialize, Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    /// The words of [`QueryRequest::q`] in file names.
+    #[default]
+    Name,
+    /// The words in what the files say, their metadata and tags.
+    Content,
+    /// The words in either.
+    Both,
+    /// Everything [`QueryRequest::filter`] keeps, newest first; `q` is not read.
+    List,
+    /// Everything the filter keeps, largest first; `q` is not read. A folder is
+    /// catalogued with its own size, so a [`Filter::size`] floor keeps folders
+    /// out. For daemons with the [`LIST_LARGEST`] capability.
+    Largest,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct QueryRequest {
+    /// The words to search for, up to [`MAX_QUERY_CHARS`].
     pub q: String,
-    /// `name` (the default), `content` or `both` search for the words in `q`;
-    /// `list` and `largest` ignore `q` and list what matches `filter`, newest
-    /// or largest first (daemons with the `list-largest` capability know
-    /// `largest`). A folder is catalogued with its own size, so a `size`
-    /// floor keeps folders out of `largest`.
-    #[serde(default = "default_mode")]
-    pub mode: String,
+    #[serde(default)]
+    pub mode: Mode,
     #[serde(default)]
     pub filter: Filter,
     #[serde(default)]
@@ -385,27 +417,12 @@ pub struct QueryRequest {
     pub include_origin: bool,
 }
 
-fn default_mode() -> String {
-    "name".to_string()
-}
-
+/// A file a program made out of another: copied, moved or derived.
 #[derive(Serialize, Deserialize, Debug)]
-pub struct OriginRequest {
-    pub path: String,
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-pub struct RegisterCopyRequest {
+pub struct PairRequest {
     pub src: String,
     pub dst: String,
-    #[serde(default)]
-    pub app_id: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-pub struct RegisterMoveRequest {
-    pub src: String,
-    pub dst: String,
+    /// The program that did it, by its desktop entry's name.
     #[serde(default)]
     pub app_id: Option<String>,
 }
@@ -413,14 +430,6 @@ pub struct RegisterMoveRequest {
 #[derive(Serialize, Deserialize, Debug)]
 pub struct RegisterCreatedRequest {
     pub path: String,
-    #[serde(default)]
-    pub app_id: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-pub struct RegisterDerivedRequest {
-    pub src: String,
-    pub dst: String,
     #[serde(default)]
     pub app_id: Option<String>,
 }
@@ -466,6 +475,9 @@ pub enum Reply {
         /// Folders the daemon could not watch.
         #[serde(default)]
         unwatched_dirs: u64,
+        /// The daemon's own version; empty from one that does not say.
+        #[serde(default)]
+        version: String,
     },
     /// The answer to [`RequestBody::Origin`].
     Origin {
@@ -482,6 +494,8 @@ pub enum Reply {
     /// [`ClientError::Daemon`].
     Error {
         v: u32,
+        #[serde(default)]
+        code: ErrorCode,
         /// Why, in the daemon's words.
         message: String,
     },
@@ -505,6 +519,27 @@ pub enum Reply {
         #[serde(default)]
         paused_for_space: bool,
     },
+}
+
+/// Why the daemon refused a request, for a client that says it in its own words.
+#[derive(Serialize, Deserialize, Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    /// It speaks another version of the protocol.
+    UnsupportedVersion,
+    /// It does not know the command, or a field has a value it does not take.
+    BadRequest,
+    /// Too many connections are open: a later try may be answered.
+    Busy,
+    /// Indexing is paused, and the command would index.
+    Paused,
+    /// The path is in no searched folder, is relative or holds `..`.
+    OutsideSources,
+    /// It could not do what was asked, for the reason the message gives. Also
+    /// what a code this client does not know, or none, reads as.
+    #[default]
+    #[serde(other)]
+    Failed,
 }
 
 /// Why a machine keeps no earlier versions of documents, when it keeps none.
@@ -630,6 +665,9 @@ pub struct Status {
     /// limit: changes in them are seen only by the next full reconcile. Zero
     /// from a daemon that does not report it.
     pub unwatched_dirs: u64,
+    /// The daemon's own version, as `big-search --version` prints it; empty
+    /// from one that does not say.
+    pub version: String,
 }
 
 /// Errors talking to the daemon.
@@ -640,7 +678,11 @@ pub enum ClientError {
     /// Malformed JSON on the wire.
     Decode(serde_json::Error),
     /// The daemon returned an error reply.
-    Daemon(String),
+    Daemon {
+        code: ErrorCode,
+        /// Why, in the daemon's words.
+        message: String,
+    },
     /// The daemon answered with an unexpected reply kind. A daemon that refuses
     /// the request's protocol version answers with [`ClientError::Daemon`].
     Protocol(String),
@@ -651,7 +693,7 @@ impl std::fmt::Display for ClientError {
         match self {
             ClientError::Io(e) => write!(f, "io: {e}"),
             ClientError::Decode(e) => write!(f, "decode: {e}"),
-            ClientError::Daemon(m) => write!(f, "daemon error: {m}"),
+            ClientError::Daemon { message, .. } => write!(f, "daemon error: {message}"),
             ClientError::Protocol(m) => write!(f, "protocol: {m}"),
         }
     }
@@ -680,7 +722,7 @@ mod tests {
             v: PROTOCOL_VERSION,
             body: RequestBody::Query(QueryRequest {
                 q: "rel".into(),
-                mode: "name".into(),
+                mode: Mode::Name,
                 filter: Filter {
                     ext: vec!["pdf".into()],
                     ..Default::default()
@@ -739,6 +781,23 @@ mod tests {
         match serde_json::from_str::<Reply>(status).unwrap() {
             Reply::Status { activity, .. } => assert_eq!(activity, "idle"),
             other => panic!("wrong kind: {other:?}"),
+        }
+    }
+
+    /// A daemon older than the codes sends none, and a later one may send
+    /// another.
+    #[test]
+    fn unknown_error_code_reads_failed() {
+        for (code, expected) in [
+            ("", ErrorCode::Failed),
+            (r#""code":"paused","#, ErrorCode::Paused),
+            (r#""code":"from_a_later_daemon","#, ErrorCode::Failed),
+        ] {
+            let wire = format!(r#"{{"kind":"error","v":2,{code}"message":"m"}}"#);
+            match serde_json::from_str::<Reply>(&wire).unwrap() {
+                Reply::Error { code, .. } => assert_eq!(code, expected, "{wire}"),
+                other => panic!("wrong kind: {other:?}"),
+            }
         }
     }
 
@@ -870,7 +929,7 @@ mod tests {
     fn origin_commands_serialize_to_wire_shape() {
         let request = Request {
             v: PROTOCOL_VERSION,
-            body: RequestBody::RegisterCopy(RegisterCopyRequest {
+            body: RequestBody::RegisterCopy(PairRequest {
                 src: "/from".into(),
                 dst: "/to".into(),
                 app_id: Some("big-filemanager".into()),

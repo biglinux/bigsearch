@@ -78,6 +78,7 @@ big-search contract                     # file names
 big-search content invoice 2026         # file contents
 big-search both report -n 20            # both, without duplicates
 big-search contract --ext pdf --under ~/Documents
+big-search contract -0 | xargs -0 ls -l  # every path as it is, for a program
 
 big-search status                       # what the daemon is doing
 big-search pause                        # stop indexing; searches still answer
@@ -92,6 +93,7 @@ Queries go to the daemon when it is running and read the index directly
 otherwise. The exit status is 0 on success, a search with no hits included, 1 on
 an error and 2 on a command line it does not understand; `--` ends the options,
 for a query that starts with a dash. `big-search --help` lists every command.
+Control characters in a name are escaped, except with `-0`.
 Output is colored on a terminal; `--color never`, `NO_COLOR` and `CLICOLOR` are
 honored.
 

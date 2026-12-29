@@ -1,9 +1,8 @@
 # systemd user unit: install to ~/.config/systemd/user/big-search.service,
 # then run `systemctl --user enable --now big-search.service`.
 #
-# Runs unprivileged. Indexing threads lower themselves (idle cgroup, SCHED_IDLE,
-# clock clamp, idle I/O; throttle.rs), so the unit sets no Nice,
-# CPUSchedulingPolicy or low CPUWeight: searching runs like a normal program.
+# The indexing threads lower themselves, so the unit sets no Nice,
+# CPUSchedulingPolicy or low CPUWeight: a search runs like any other program.
 [Unit]
 Description=big-search file index daemon
 Documentation=https://github.com/biglinux/bigsearch
@@ -25,20 +24,16 @@ SuccessExitStatus=75
 RestartForceExitStatus=75
 UMask=0077
 Environment=RUST_LOG=info,tantivy=warn,symphonia_core=error,symphonia_format_isomp4=error,symphonia_bundle_mp3=error
-# Provenance (`[origin]`) and metadata extraction (`metadata`) stay out of
-# Environment=: config.toml owns them, and an environment variable would win
-# over the user's config and turn that setting into a no-op.
-# MemoryHigh reclaims page cache first; MemoryMax is the safety net. The
-# extraction pool's bounded queue keeps anonymous memory low.
-# The cpu controller is handed to the daemon, which runs in <unit>/main and puts
-# its indexing threads in a threaded child group with cpu.idle: indexing yields
-# to the daemon's searches. Against other programs the unit as a whole competes
-# at its normal CPU weight, since a lower one slows searches on a busy machine;
-# SCHED_IDLE and cpu.idle count only inside the unit (DESIGN.md, section 7).
+# No BIG_SEARCH_ variable here: it would win over config.toml and leave that
+# setting without effect.
+# The daemon runs in <unit>/main and moves its indexing threads to a child group
+# with cpu.idle, so they yield to its searches. Both cpu.idle and SCHED_IDLE count
+# only inside the unit: a low CPUWeight would slow searches on a busy machine.
 Delegate=cpu
 DelegateSubgroup=main
 IOAccounting=yes
 IOWeight=20
+# MemoryHigh reclaims page cache first; MemoryMax is the safety net.
 MemoryHigh=512M
 MemoryMax=768M
 TasksMax=64
@@ -47,28 +42,20 @@ TasksMax=64
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only
-# Writable paths: only the daemon's data dir (index, state, history and
-# SQLITE_TMPDIR) and the socket dir, the standard paths the CLI finds too.
-# Anything wider lets a parser compromised by an indexed file plant units,
-# .desktop or D-Bus service files that run outside the sandbox. A custom
-# XDG_DATA_HOME in the service environment is not covered.
+# Only the data folder and the socket's. Anything wider lets a parser that an
+# indexed file took over plant units, .desktop or D-Bus service files that run
+# outside the sandbox. An XDG_DATA_HOME of the service's own is not covered.
 ReadWritePaths=%h/.local/share/big-search %t/biglinux
 # Of the runtime directory it sees its own folder and GVfs's network shares: a
-# datagram socket there (an input injector's, a manager's) takes messages without
-# a connect, which the filter below refuses. A share mounted after the start
-# shows only in a folder that was there to bind, and keeps the access it was
-# mounted with, as a disk plugged in after the start does: the daemon's own
-# Landlock rules refuse writes to the files there.
+# datagram socket there takes messages without the connect the filter below
+# refuses. A share or disk mounted after the start keeps the access it was
+# mounted with; the daemon's own Landlock rules refuse writes to its files.
 TemporaryFileSystem=%t:ro
 BindPaths=%t/biglinux
 BindReadOnlyPaths=-%t/gvfs
-# Private writable /tmp: with ProtectSystem=strict and ProtectHome=read-only
-# every default temp dir is read-only, and SQLite cannot spill
-# (SQLITE_IOERR_GETTEMPPATH), which aborts the startup reconcile. The daemon
-# sets SQLITE_TMPDIR to its data dir; this covers any other temp user (poppler).
+# Every other temporary folder is read-only here, and poppler needs one.
 PrivateTmp=yes
-# A cgroup namespace of its own: the daemon sees only its unit's subtree, and may
-# write there to give its indexing threads their idle group (see Delegate=).
+# The daemon sees only its unit's subtree, and may write there for Delegate=.
 ProtectControlGroups=private
 ProtectKernelTunables=yes
 ProtectKernelModules=yes

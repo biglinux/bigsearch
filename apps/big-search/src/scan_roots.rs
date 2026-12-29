@@ -102,7 +102,6 @@ fn resolve_roots_with_mount_classifier(
 /// the source `root` that links to it: hidden files stay out of the index, by
 /// whatever name they are reached.
 fn leads_to_hidden(target: &Path, root: &Path) -> bool {
-    use std::os::unix::ffi::OsStrExt as _;
     let shared = target
         .components()
         .zip(resolved(root).components())
@@ -111,7 +110,7 @@ fn leads_to_hidden(target: &Path, root: &Path) -> bool {
     target
         .components()
         .skip(shared)
-        .any(|part| part.as_os_str().as_bytes().starts_with(b"."))
+        .any(|part| crate::scan::is_hidden(part.as_os_str()))
 }
 
 fn accepted_symlink_targets(
@@ -256,9 +255,7 @@ fn lowercase_file_name(path: &Path) -> Option<String> {
 }
 
 fn is_hidden_path(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.starts_with('.'))
+    path.file_name().is_some_and(crate::scan::is_hidden)
 }
 
 fn mount_kind_for_path(path: &Path) -> MountKind {

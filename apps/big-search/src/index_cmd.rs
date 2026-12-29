@@ -18,6 +18,7 @@ pub(super) fn cmd_reindex(tokens: &[String]) -> Result<()> {
     let _index_lock = index_lock.context(
         "another reindex is running, or the service is starting; try again when it is done",
     )?;
+    settings::log_faults();
     // Resolved before anything is deleted: a mistyped or unreadable root must
     // not empty the index, and a relative one would store paths only this folder can read.
     let explicit_roots = roots
@@ -29,8 +30,16 @@ pub(super) fn cmd_reindex(tokens: &[String]) -> Result<()> {
         })
         .collect::<Result<Vec<PathBuf>>>()?;
     throttle::lower_priority();
-    settings::seed_config_template();
-    scan::seed_user_ignore();
+    // The reindex needs neither file: a configuration folder it may not write
+    // costs a warning.
+    for (name, seeded) in [
+        ("config.toml", settings::seed_config_template()),
+        ("ignore", scan::seed_user_ignore()),
+    ] {
+        if let Err(error) = seeded {
+            log::warn!("could not write the documented {name}: {error}");
+        }
+    }
     // The daemon's folder list does not follow this walk; its next start walks.
     // The first state write, so a database that will not open refuses the
     // reindex before any index is touched.
@@ -258,6 +267,7 @@ pub(super) fn cmd_daemon() -> Result<()> {
     // account can replace, so the service refuses to start at all.
     let socket_path = config::socket_path()
         .context("this session has no XDG_RUNTIME_DIR; refusing to serve from /tmp")?;
+    settings::log_faults();
     restrict_writes(&socket_path)?;
     // A second daemon must refuse, not steal the socket and deadlock the watcher
     // on the Tantivy writer lock. Held for the whole run.
@@ -326,16 +336,16 @@ pub(super) fn cmd_daemon() -> Result<()> {
         Err(e) => log::warn!("mounts are not followed: {e}"),
     }
 
-    let (name_reader, content_reader) = open_query_readers()?;
-    ipc::serve(
-        name_reader,
-        content_reader,
-        &socket_path,
+    let (names, contents) = open_query_readers()?;
+    let server = ipc::Server {
+        names,
+        contents,
         control,
-        config::origin_db_path(),
-        config::state_db_path(),
+        origin_db: config::origin_db_path(),
+        state_db: config::state_db_path(),
         history,
-    )
+    };
+    server.serve(&socket_path)
 }
 
 /// Exit status asking systemd for a restart (`RestartForceExitStatus=`).

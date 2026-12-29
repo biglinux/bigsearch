@@ -194,10 +194,37 @@ pub fn policy_for(path: &Path) -> (bool, bool) {
         .owner(path)
         .map(|s| (s.content, s.metadata))
         .unwrap_or((true, true));
-    (
-        env_bool("BIG_SEARCH_CONTENT").unwrap_or(content),
-        env_bool("BIG_SEARCH_META").unwrap_or(metadata),
-    )
+    (content_or(content), metadata_or(metadata))
+}
+
+fn content_or(configured: bool) -> bool {
+    env_bool("BIG_SEARCH_CONTENT").unwrap_or(configured)
+}
+
+fn metadata_or(configured: bool) -> bool {
+    env_bool("BIG_SEARCH_META").unwrap_or(configured)
+}
+
+/// The configuration as this process applies it: the file's, with the
+/// `BIG_SEARCH_*` variables over it.
+pub fn in_force() -> ConfigFile {
+    let mut config = read_config().clone();
+    let defaults = &mut config.defaults;
+    defaults.names_only = names_only();
+    defaults.content = content_or(defaults.content);
+    defaults.metadata = metadata_or(defaults.metadata);
+    defaults.content_index_mode = content_index_mode();
+    defaults.extract_max_mb = configured_extract_max_mb();
+    defaults.text_max_mb = text_max_input_bytes() / MIB;
+    defaults.office_max_mb = configured_office_max_mb();
+    defaults.pdf_max_mb = pdf_max_input_bytes() / MIB;
+    defaults.pdf_timeout_secs = pdf_timeout_secs();
+    defaults.content_cooldown_secs = content_cooldown().as_secs();
+    defaults.follow_symlinks = resolve_follow(defaults);
+    let origin = crate::origin::settings();
+    config.origin.enabled = origin.enabled;
+    config.origin.browser_history = origin.browser_history;
+    config
 }
 
 /// True when the global profile indexes filenames only and skips the content sidecar.
@@ -307,7 +334,8 @@ pub fn extract_max_bytes() -> usize {
     mb.clamp(1, 128).saturating_mul(MIB) as usize
 }
 
-pub fn extract_max_mb_label() -> String {
+/// The cap as the daemon's `extract-cap:` capability states it.
+pub(crate) fn extract_max_mb_label() -> String {
     let configured_mb = configured_extract_max_mb();
     if configured_mb > 0 {
         format!("{configured_mb} MiB")
@@ -342,9 +370,7 @@ pub fn text_max_input_bytes() -> u64 {
 }
 
 pub fn office_max_input_bytes() -> u64 {
-    let configured_mb = env_u64("BIG_SEARCH_CONTENT_MAX_MB")
-        .or_else(|| env_u64("BIG_SEARCH_OFFICE_MAX_MB"))
-        .unwrap_or_else(|| read_config().defaults.office_max_mb);
+    let configured_mb = configured_office_max_mb();
     let mb = if configured_mb > 0 {
         configured_mb
     } else if low_memory_machine() {
@@ -353,6 +379,11 @@ pub fn office_max_input_bytes() -> u64 {
         256
     };
     mb.saturating_mul(MIB)
+}
+
+/// The office cap asked for, in MiB; 0 asks for the one that fits the machine.
+fn configured_office_max_mb() -> u64 {
+    env_u64("BIG_SEARCH_OFFICE_MAX_MB").unwrap_or_else(|| read_config().defaults.office_max_mb)
 }
 
 pub fn pdf_max_input_bytes() -> u64 {
@@ -411,38 +442,27 @@ pub fn source_name(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// The configuration, read once per process: the service applies a change
-/// when it restarts.
-fn read_config() -> &'static ConfigFile {
-    static CONFIG: OnceLock<ConfigFile> = OnceLock::new();
-    CONFIG.get_or_init(read_config_uncached)
+/// The configuration and what is wrong with its file, read once per process:
+/// the service applies a change when it restarts.
+fn configuration() -> &'static (ConfigFile, Vec<String>) {
+    static CONFIGURATION: OnceLock<(ConfigFile, Vec<String>)> = OnceLock::new();
+    CONFIGURATION.get_or_init(big_search_config::read_reporting)
 }
 
-/// Read the file through `big_search_config`, the same path and parser the
-/// settings window uses.
-///
-/// A malformed or unreadable file keeps the tables that still parse and turns
-/// origin and history off (`big_search_config::read_text`).
-fn read_config_uncached() -> ConfigFile {
-    let path = big_search_config::path();
-    match std::fs::read_to_string(&path) {
-        Ok(text) => {
-            // The only place a typo in a hand-edited file is ever mentioned.
-            if let Err(error) = big_search_config::parse(&text) {
-                log::warn!(
-                    "config.toml: {error}; keeping the tables that parse, origin and history off"
-                );
-            }
-            for choice in big_search_config::unknown_choices(&text) {
-                log::warn!("config.toml: {choice} is not a known value; read as the default");
-            }
-            big_search_config::read_text(&text)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => ConfigFile::default(),
-        Err(error) => {
-            log::warn!("{}: {error}; origin and history off", path.display());
-            big_search_config::read()
-        }
+pub(crate) fn read_config() -> &'static ConfigFile {
+    &configuration().0
+}
+
+/// What is wrong with the configuration file, one line for each fault.
+pub fn faults() -> &'static [String] {
+    &configuration().1
+}
+
+/// Say in the log what is wrong with the configuration file, before work that
+/// lasts depends on it.
+pub fn log_faults() {
+    for fault in faults() {
+        log::warn!("config.toml: {fault}");
     }
 }
 
@@ -469,17 +489,7 @@ pub fn parse_bool(value: &str) -> Option<bool> {
 /// Default source set when config lists none: the home root, symlink-expanded
 /// into extra real-path roots when `follow` is on.
 fn default_sources() -> Vec<SourceConfiguration> {
-    let home = big_search_config::home_dir();
-    vec![SourceConfiguration {
-        path: home,
-        name: None,
-        content: None,
-        metadata: None,
-        follow_symlinks: None,
-        symlink_policy: None,
-        removable: false,
-        network: false,
-    }]
+    vec![SourceConfiguration::new(crate::config::home_dir())]
 }
 
 fn expand_source_configuration(
@@ -543,47 +553,48 @@ fn device_uuid_label(path: &Path) -> (Option<String>, Option<String>) {
     })
 }
 
-/// Documented `config.toml` template, seeded once by the CLI; an existing file
-/// is never replaced by it.
+/// The documented `config.toml`: every key with its default.
 const CONFIG_TEMPLATE: &str = "\
-# big-search configuration. Re-read on the next reindex / daemon start.
-# The service never writes this file. `big-search config` and the settings
-# window change settings in place and keep your comments.
+# big-search settings. The service applies a change two seconds after the file
+# is saved. `big-search config` and the settings window change one setting at a
+# time and keep your comments; `big-search config show` prints what is in force.
 
 [defaults]
-# Quick profiles:
-#   big-search config preset names-only   # filenames only, smallest index
-#   big-search config preset low-memory   # content on, doc-id-only postings
-#   big-search config preset balanced     # automatic defaults
-#   big-search config preset complete     # larger content cap + frequency ranking
-# auto and adaptive (0) values follow the memory the indexer may use: for the
-# service, its own limit (MemoryHigh in big-search.service), not the RAM.
-content = true          # extract file content (text/PDF/office) by default
-metadata = false        # extract metadata (type, audio/video duration, image size)
-names_only = false      # true = only filenames; disables content/metadata sidecar
-content_index_mode = \"auto\" # auto | basic | freqs. auto: basic below 6 GiB, chosen
-                        # when the content index is created
-extract_max_mb = 0      # extracted text per file. 0 = adaptive (4/8/16/32 MiB)
-text_max_mb = 0         # plain text input cap. 0 = no input-size skip; output is capped
-office_max_mb = 0       # Office input cap. 0 = adaptive (64 MiB below 6 GiB, else 256 MiB)
-pdf_max_mb = 0          # PDF input cap. 0 = no input-size skip; timeout/output cap apply
-pdf_timeout_secs = 5    # seconds of work per PDF extraction (CPU time at full clock)
-content_cooldown_secs = 900 # wait this long after a change before re-reading a file's
-                        # content (files being edited are not re-read per save; a
-                        # content search skips the wait). 0 = extract immediately
-follow_symlinks = false # also index top-level symlinked dirs of the home root
-symlink_policy = \"personal-local\" # personal-local | local-exact
+# Ready-made sets, applied with `big-search config preset NAME`:
+#   names-only   names of files and folders only; the smallest index
+#   low-memory   contents too, kept small
+#   balanced     contents, sized for this machine
+#   complete     contents, with more text per file and better ranking
+#
+# Sizes are in MiB. An automatic one follows the memory the service may use
+# (MemoryHigh in big-search.service), not the RAM.
+content = true          # read the text inside files
+metadata = false        # read the kind, length and picture size of files up to
+                        # 64 MiB, and the tags of any file
+names_only = false      # true opens no file, whatever else is set
+content_index_mode = \"auto\" # basic knows which files hold a word; freqs also how
+                        # often, and ranks better. auto takes basic below 6 GiB,
+                        # once, when the index of contents is made
+extract_max_mb = 0      # text kept of each file. 0 = automatic, from 4 to 32
+text_max_mb = 0         # largest plain text file read. 0 = any size
+office_max_mb = 0       # largest office document read. 0 = automatic, 64 or 256
+pdf_max_mb = 0          # largest PDF read. 0 = any size
+pdf_timeout_secs = 5    # seconds of work for one PDF; the text read by then is kept
+content_cooldown_secs = 900 # seconds a changed file rests before its text is read
+                        # again, so one being edited is not read at each save. A
+                        # search of contents does not wait
+follow_symlinks = false # also index the folders that links in the home folder lead to
+symlink_policy = \"personal-local\" # personal-local follows a link only to what looks
+                        # like personal data; local-exact, to any local folder
 
-# Sources = the directories to index. With NONE listed, big-search indexes your
-# home (plus, when follow_symlinks is on, safe personal-local targets of its
-# top-level symlinked dirs). A removable or network source follows links only
-# with a follow_symlinks = true of its own.
+# The folders to index: with none listed, the home folder. Once one is listed,
+# home has to be listed too.
 #
-# Each [[source]] can override content/metadata, and be marked removable or
-# network: those keep their catalogue when unplugged/unmounted, and a hit on an
-# offline source is reported as living on that device.
+# A [[source]] may set content, metadata, follow_symlinks and symlink_policy for
+# itself. One marked removable or network stays in the search while it is away,
+# shown with the name of its disk, and follows links only when it says so itself.
 #
-# Examples — uncomment / adapt:
+# Examples to uncomment and adapt:
 #
 # [[source]]
 # path = \"/home/me\"
@@ -592,50 +603,45 @@ symlink_policy = \"personal-local\" # personal-local | local-exact
 # [[source]]
 # path = \"/mnt/OldHome\"
 # name = \"Old Home\"
-# content = false        # index by name only (still findable), skip content
+# content = false        # names only
 #
 # [[source]]
 # path = \"/home/me/WindowsDiskLink\"
 # name = \"Windows personal files\"
-# follow_symlinks = true
-# symlink_policy = \"personal-local\" # indexes Users/* personal dirs, not Windows/Program Files
+# follow_symlinks = true # the personal folders under Users, not Windows itself
 #
 # [[source]]
 # path = \"/run/media/me/BACKUP\"
 # name = \"Backup USB\"
-# removable = true       # kept in the catalogue when unplugged
-# content = false
+# removable = true
 #
 # [[source]]
 # path = \"/mnt/nas/photos\"
 # name = \"NAS Photos\"
 # network = true
 
-# Where files came from (download URL, the program that saved them).
+# Where files came from: the site of a download, the disk of a copy.
 # [origin]
 # enabled = true          # remember where files came from
-# browser_history = false # also read the web browsers' download lists
+# browser_history = false # also read the download lists of Chromium-based browsers
 
-# Earlier versions of your documents.
+# Earlier versions of your documents, on a disk that can share blocks (Btrfs, XFS).
 # [history]
-# enabled = true          # keep earlier versions where the disk can
-# keep_versions = 10      # most versions kept per document, half for the last day
+# enabled = true          # keep earlier versions
+# keep_versions = 10      # most versions of a document, half of them for the last day
 # keep_days = 30          # days a version is kept after a newer one replaced it
-# max_total_gib = 0       # disk the history may use. 0 = 1/20 of the disk, at most 10 GiB
-# skip_git_repositories = true # keep nothing inside a git or jj work tree
-# respect_gitignore = true     # when not skipped, still skip what .gitignore excludes
+# max_total_gib = 0       # disk they may use, in GiB. 0 = a twentieth of it, at most 10
+# skip_git_repositories = true # keep none inside a git or jj work tree
+# respect_gitignore = true     # otherwise skip there what .gitignore excludes
 ";
 
-pub fn seed_config_template() {
-    let path = crate::config::config_file();
-    if path.exists() {
-        return;
-    }
-    let Some(parent) = path.parent() else { return };
-    if std::fs::create_dir_all(parent).is_err() {
-        return;
-    }
-    let _ = std::fs::write(&path, CONFIG_TEMPLATE);
+/// Write [`CONFIG_TEMPLATE`] where the configuration goes, unless a file is there.
+///
+/// # Errors
+///
+/// When the file cannot be written.
+pub fn seed_config_template() -> std::io::Result<()> {
+    big_search_config::seed(&crate::config::config_file(), CONFIG_TEMPLATE)
 }
 
 #[cfg(test)]
@@ -679,56 +685,6 @@ mod tests {
         assert!(super::low_memory_capacity(None));
         assert!(super::low_memory_capacity(Some(0)));
         assert_eq!(super::adaptive_extract_max_mb_for(None), 8);
-    }
-
-    #[test]
-    fn config_parses_per_source_overrides() {
-        let parsed_config_file: ConfigFile = big_search_config::parse(
-            r#"
-            [defaults]
-            content = false
-            follow_symlinks = true
-            symlink_policy = "local-exact"
-            [[source]]
-            path = "/a"
-            name = "A"
-            [[source]]
-            path = "/b"
-            content = true
-            symlink_policy = "personal-local"
-            removable = true
-        "#,
-        )
-        .unwrap();
-        assert!(!parsed_config_file.defaults.content); // overridden
-        assert!(!parsed_config_file.defaults.metadata); // default-off; the unit leaves it unset
-        assert!(parsed_config_file.defaults.follow_symlinks);
-        assert!(matches!(
-            parsed_config_file.defaults.symlink_policy,
-            SymlinkPolicy::LocalExact
-        ));
-        assert_eq!(parsed_config_file.sources.len(), 2);
-        assert_eq!(parsed_config_file.sources[0].name.as_deref(), Some("A"));
-        assert_eq!(parsed_config_file.sources[0].content, None); // inherits the default (false)
-        assert_eq!(parsed_config_file.sources[1].content, Some(true)); // explicit override
-        assert!(matches!(
-            parsed_config_file.sources[1].symlink_policy,
-            Some(SymlinkPolicy::PersonalLocal)
-        ));
-        assert!(parsed_config_file.sources[1].removable);
-    }
-
-    #[test]
-    fn empty_config_is_all_defaults() {
-        let parsed_config_file: ConfigFile = big_search_config::parse("").unwrap();
-        assert!(parsed_config_file.defaults.content);
-        assert!(!parsed_config_file.defaults.metadata); // metadata is opt-in
-        assert!(!parsed_config_file.defaults.follow_symlinks);
-        assert!(matches!(
-            parsed_config_file.defaults.symlink_policy,
-            SymlinkPolicy::PersonalLocal
-        ));
-        assert!(parsed_config_file.sources.is_empty());
     }
 
     #[test]

@@ -197,7 +197,7 @@ fn office_skips_oversized_input() {
     let _lock = crate::test_env::env_lock();
     let dir = temporary_extract_dir("cap");
     let path = dir.join("huge.docx");
-    let _cap = crate::test_env::EnvVarGuard::set("BIG_SEARCH_CONTENT_MAX_MB", "1");
+    let _cap = crate::test_env::EnvVarGuard::set("BIG_SEARCH_OFFICE_MAX_MB", "1");
     let file = std::fs::File::create(&path).unwrap();
     file.set_len(2 * 1024 * 1024).unwrap();
     drop(file);

@@ -13,8 +13,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
 
-use super::disk::{disk_capacity, low_disk_threshold, recovered_disk_target, shortfall};
-use super::store::{BEHIND_LINK, Kept, all_rows, kept_at, park};
+use super::disk::{
+    FileIdentity, disk_capacity, low_disk_threshold, recovered_disk_target, shortfall,
+};
+use super::shared_history::identity_at;
+use super::store::{BEHIND_LINK, Kept, all_rows, kept_at, park, path_after_rename};
 use super::{Reason, SaveOutcome, SharedHistory};
 use crate::epoch::now_secs;
 
@@ -219,13 +222,45 @@ fn note_presence(
 /// A document whose version is due.
 pub struct Due {
     path: PathBuf,
-    /// How many more times it is tried if found busy.
+    /// How many more times it is tried if found busy, or gone unheard.
     retries: u32,
+    /// The file saved, where one was at the path as the wait began.
+    file: Option<FileIdentity>,
+}
+
+impl Due {
+    /// Whether the file saved is not at the path any more, though nothing was
+    /// heard of it: its rename or deletion, or the save that replaced it, is
+    /// heard next.
+    fn has_left(&self) -> bool {
+        self.file.is_some() && file_at(&self.path) != self.file
+    }
 }
 
 struct Wait {
     until: std::time::Instant,
     retries: u32,
+    file: Option<FileIdentity>,
+    /// The document or the folder above it heard leaving since.
+    left: Option<PathBuf>,
+}
+
+impl Wait {
+    /// The document waited for at `path`, none once it was heard leaving,
+    /// unless its file is back.
+    fn into_due(self, path: PathBuf) -> Option<Due> {
+        let is_back = || self.file.is_some() && file_at(&path) == self.file;
+        (self.left.is_none() || is_back()).then_some(Due {
+            path,
+            retries: self.retries,
+            file: self.file,
+        })
+    }
+}
+
+/// The identity of the file at `path`, none when it cannot be told.
+fn file_at(path: &Path) -> Option<FileIdentity> {
+    identity_at(path).ok().flatten()
 }
 
 /// What the worker is waiting to save, and until when.
@@ -256,40 +291,86 @@ impl Pending {
     /// autosave from becoming a hundred versions: the version is written once
     /// the file has been quiet.
     pub fn note(&mut self, path: PathBuf, wait: std::time::Duration) {
+        self.wait_until(path, std::time::Instant::now() + wait);
+    }
+
+    fn wait_until(&mut self, path: PathBuf, until: std::time::Instant) {
         if self.deadlines.len() >= self.limit && !self.deadlines.contains_key(&path) {
             self.refused = true;
             return;
         }
-        let until = std::time::Instant::now() + wait;
-        let retries = BUSY_RETRIES;
-        self.deadlines.insert(path, Wait { until, retries });
+        let wait = Wait {
+            until,
+            retries: BUSY_RETRIES,
+            file: file_at(&path),
+            left: None,
+        };
+        self.deadlines.insert(path, wait);
     }
 
-    /// Wait another quiet period for a document found busy, unless it was
-    /// tried for the last time.
+    /// Wait another quiet period for a document found busy or gone unheard,
+    /// unless it was tried for the last time.
     fn retry(&mut self, document: Due) {
         let Some(retries) = document.retries.checked_sub(1) else {
-            log::warn!("no version of {}: it stayed busy", document.path.display());
+            log::warn!(
+                "no version of {}: it stayed busy or away",
+                document.path.display()
+            );
             return;
         };
-        let until = std::time::Instant::now() + QUIET_PERIOD;
-        self.deadlines
-            .insert(document.path, Wait { until, retries });
+        let wait = Wait {
+            until: std::time::Instant::now() + QUIET_PERIOD,
+            retries,
+            file: document.file,
+            left: None,
+        };
+        self.deadlines.insert(document.path, wait);
     }
 
-    /// Drop what waits at `left`, a document, or below it, a folder: a file there
-    /// by the deadline would be another one that arrived since.
-    fn forget(&mut self, left: &Path) {
+    /// Give up what waits at `left`, a document, or below it, a folder, unless
+    /// its rename is heard before the deadline: a file there by then would be
+    /// another one that arrived since.
+    fn note_gone(&mut self, left: &Path) {
+        for (_, wait) in self
+            .deadlines
+            .range_mut::<Path, _>((Bound::Included(left), Bound::Unbounded))
+            .take_while(|(path, _)| path.starts_with(left))
+        {
+            wait.left.get_or_insert_with(|| left.to_path_buf());
+        }
+    }
+
+    /// Wait for what is due at `from`, a document, or below it, a folder, at
+    /// its path after the rename, until the same time. Returns until when for
+    /// the document renamed itself.
+    fn follow_rename(&mut self, from: &Path, to: &Path) -> Option<std::time::Instant> {
         let below: Vec<PathBuf> = self
             .deadlines
-            .range::<Path, _>((Bound::Included(left), Bound::Unbounded))
+            .range::<Path, _>((Bound::Included(from), Bound::Unbounded))
             .map(|(path, _)| path)
-            .take_while(|path| path.starts_with(left))
+            .take_while(|path| path.starts_with(from))
             .cloned()
             .collect();
+        let mut renamed = None;
         for path in below {
-            self.deadlines.remove(&path);
+            let (Some(mut wait), Some(moved)) = (
+                self.deadlines.remove(&path),
+                path_after_rename(&path, from, to),
+            ) else {
+                continue;
+            };
+            // One deleted before its folder moved is not in the folder that arrived.
+            if wait.left.take().is_none_or(|left| left == from) && super::may_be_a_document(&moved)
+            {
+                if path == from {
+                    renamed = Some(wait.until);
+                }
+                // Another file may have had the old name when the save was heard.
+                wait.file = file_at(&moved).or(wait.file);
+                self.deadlines.insert(moved, wait);
+            }
         }
+        renamed
     }
 
     /// Whether a page of the catalogue fits beside the saves heard meanwhile.
@@ -319,21 +400,23 @@ impl Pending {
                 .cmp(right_deadline)
                 .then_with(|| left_path.cmp(right_path))
         });
-        due.into_iter().filter_map(|(path, _)| {
-            let Wait { retries, .. } = self.deadlines.remove(&path)?;
-            Some(Due { path, retries })
-        })
+        due.into_iter()
+            .filter_map(|(path, _)| self.deadlines.remove(&path)?.into_due(path))
     }
 
     /// Everything still waiting, latest deadline first: the saves just heard
-    /// come before what the pass over the catalogue queued.
+    /// come before what the pass over the catalogue queued. No event follows,
+    /// so another file at a path counts as its document saved again.
     fn into_latest_first(self) -> impl Iterator<Item = Due> {
         let mut waiting: Vec<_> = self.deadlines.into_iter().collect();
         waiting.sort_unstable_by_key(|(_, wait)| std::cmp::Reverse(wait.until));
-        waiting.into_iter().map(|(path, wait)| Due {
-            path,
-            retries: wait.retries,
-        })
+        waiting
+            .into_iter()
+            .filter_map(|(path, wait)| wait.into_due(path))
+            .map(|document| Due {
+                file: None,
+                ..document
+            })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -369,9 +452,9 @@ pub enum HistoryEvent {
 /// times in a row, produces one version rather than three; short enough that
 /// somebody who saves and immediately looks finds it there.
 const QUIET_PERIOD: std::time::Duration = std::time::Duration::from_secs(3);
-/// How many more times a document found busy is tried, a quiet period apart:
-/// a minute, past the 45 seconds a program may ignore the kernel asking its
-/// lease back (`/proc/sys/fs/lease-break-time`).
+/// How many more times a document found busy, or gone unheard, is tried, a
+/// quiet period apart: a minute, past the 45 seconds a program may ignore the
+/// kernel asking its lease back (`/proc/sys/fs/lease-break-time`).
 const BUSY_RETRIES: u32 = 20;
 /// How often, at most, the worker looks at the disk and at documents that
 /// disappeared. Only after something happened: with nothing saved or changed
@@ -520,9 +603,9 @@ pub fn run_worker(
             if let Some(event) = event {
                 queue_event(history, &mut pending, event);
             }
-            let (kept_any, busy) = save_versions(history, pending.due());
+            let (kept_any, again) = save_versions(history, pending.due());
             housekeeping_owed |= kept_any;
-            for document in busy {
+            for document in again {
                 pending.retry(document);
             }
             if housekeeping_owed && std::time::Instant::now() >= next_housekeeping {
@@ -589,18 +672,21 @@ fn queue_event(history: &SharedHistory, pending: &mut Pending, event: HistoryEve
             pending.note(path, QUIET_PERIOD);
         }
         HistoryEvent::Renamed(from, to) => {
-            pending.forget(&from);
+            let due = pending.follow_rename(&from, &to);
             let noted = history.note_rename(&from, &to);
             if let Err(error) = noted {
                 log::debug!("could not follow a rename: {error:#}");
             }
             if super::may_be_a_document(&to) {
                 note_change(history, &to);
-                pending.note(to, QUIET_PERIOD);
+                match due {
+                    Some(due) => pending.wait_until(to, due),
+                    None => pending.note(to, QUIET_PERIOD),
+                }
             }
         }
         HistoryEvent::Gone(path, heard) => {
-            pending.forget(&path);
+            pending.note_gone(&path);
             let noted = history.lock().note_gone(&path, heard);
             if let Err(error) = noted {
                 log::warn!(
@@ -635,18 +721,22 @@ fn note_change(history: &SharedHistory, path: &Path) {
 }
 
 /// Save a version of each document, for at most `WORK_BUDGET`. Returns whether
-/// at least one was kept, and the documents found busy.
+/// at least one was kept, and the documents to try again: busy, or gone unheard.
 fn save_versions(
     history: &SharedHistory,
     mut documents: impl Iterator<Item = Due>,
 ) -> (bool, Vec<Due>) {
     let mut kept_any = false;
-    let mut busy = Vec::new();
+    let mut again = Vec::new();
     let until = std::time::Instant::now() + WORK_BUDGET;
     while std::time::Instant::now() < until {
         let Some(document) = documents.next() else {
             break;
         };
+        if document.has_left() {
+            again.push(document);
+            continue;
+        }
         let path = &document.path;
         match history.save_version(path, Reason::Saved) {
             Ok(SaveOutcome::Kept) => {
@@ -654,11 +744,11 @@ fn save_versions(
                 kept_any = true;
             }
             Ok(SaveOutcome::NotKept) => {}
-            Ok(SaveOutcome::Busy) => busy.push(document),
+            Ok(SaveOutcome::Busy) => again.push(document),
             Err(error) => log::warn!("no version of {}: {error:#}", path.display()),
         }
     }
-    (kept_any, busy)
+    (kept_any, again)
 }
 
 /// One housekeeping turn: free space, the budget, and, once per
@@ -695,6 +785,15 @@ mod tests {
     use crate::history::store::open_store;
     use crate::history::tests::store_with;
 
+    fn turned_off() -> SharedHistory {
+        SharedHistory::new(crate::history::History::open(
+            &big_search_config::FileHistory {
+                enabled: false,
+                ..Default::default()
+            },
+        ))
+    }
+
     fn due_paths(pending: &mut Pending) -> Vec<PathBuf> {
         pending.due().map(|document| document.path).collect()
     }
@@ -703,12 +802,7 @@ mod tests {
     /// made of the file that took the name since, whose own rename is heard next.
     #[test]
     fn departure_drops_due_saves() {
-        let history = SharedHistory::new(crate::history::History::open(
-            &big_search_config::FileHistory {
-                enabled: false,
-                ..Default::default()
-            },
-        ));
+        let history = turned_off();
         let mut pending = Pending::new();
         // A folder's own name is due too when it reads as a document's.
         for path in [
@@ -738,6 +832,129 @@ mod tests {
                 PathBuf::from("/d/old.md-kept.odt")
             ]
         );
+    }
+
+    /// A save still due is waited for at the path a rename gives its document,
+    /// at the time it was due, whether or not the source name was heard gone
+    /// first.
+    #[test]
+    fn rename_carries_due_saves() {
+        let history = turned_off();
+        let renamed = |from: &str, to: &str| HistoryEvent::Renamed(from.into(), to.into());
+        let gone = |path: &str| HistoryEvent::Gone(path.into(), std::time::Instant::now());
+        for (saved, heard, expected) in [
+            ("/d/a.odt", vec![renamed("/d", "/e")], Some("/e/a.odt")),
+            ("/d/s/a.odt", vec![renamed("/d", "/e")], Some("/e/s/a.odt")),
+            (
+                "/d/a.odt",
+                vec![gone("/d"), renamed("/d", "/e")],
+                Some("/e/a.odt"),
+            ),
+            (
+                "/d/a.odt",
+                vec![renamed("/d", "/e"), renamed("/e", "/d")],
+                Some("/d/a.odt"),
+            ),
+            (
+                "/d/a.odt",
+                vec![renamed("/d/a.odt", "/d/b.odt")],
+                Some("/d/b.odt"),
+            ),
+            ("/d/a.odt", vec![renamed("/d/a.odt", "/d/a.pdf")], None),
+            (
+                "/d/a.odt",
+                vec![gone("/d/a.odt"), renamed("/d", "/e")],
+                None,
+            ),
+        ] {
+            let mut pending = Pending::new();
+            pending.note(saved.into(), std::time::Duration::from_millis(1));
+            let due = pending.next_due();
+            for event in heard {
+                queue_event(&history, &mut pending, event);
+            }
+            assert_eq!(pending.next_due(), expected.and(due), "{saved}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            let expected: Vec<PathBuf> = expected.map(PathBuf::from).into_iter().collect();
+            assert_eq!(due_paths(&mut pending), expected, "{saved}");
+        }
+    }
+
+    /// A save falling due before its document's rename is heard waits for it,
+    /// and is not made of the file that took the name. At a stop, after which
+    /// nothing is heard, what is at the path is kept.
+    #[test]
+    fn unheard_rename_holds_due_save() {
+        let dir = crate::test_env::scratch_dir("bs-history-unheard-rename");
+        let at = |name: &str| dir.join(name);
+        let write = |name: &str| std::fs::write(at(name), name).unwrap();
+        let history = turned_off();
+        let mut pending = Pending::new();
+        write("a.odt");
+        write("other.odt");
+        pending.note(at("a.odt"), std::time::Duration::ZERO);
+        std::fs::rename(at("a.odt"), at("b.odt")).unwrap();
+        for name_taken in [false, true] {
+            if name_taken {
+                std::fs::rename(at("other.odt"), at("a.odt")).unwrap();
+            }
+            let (_, held) = save_versions(&history, pending.due());
+            assert_eq!(held.len(), 1, "name taken: {name_taken}");
+            for document in held {
+                pending.retry(document);
+            }
+            let wait = pending.deadlines.get_mut(&at("a.odt")).unwrap();
+            wait.until = std::time::Instant::now();
+        }
+        let renamed = HistoryEvent::Renamed(at("a.odt"), at("b.odt"));
+        queue_event(&history, &mut pending, renamed);
+        let due: Vec<Due> = pending.due().collect();
+        assert_eq!(due.len(), 1);
+        assert!(due[0].path == at("b.odt") && !due[0].has_left());
+
+        pending.note(at("a.odt"), std::time::Duration::ZERO);
+        std::fs::rename(at("b.odt"), at("a.odt")).unwrap();
+        let (_, held) = save_versions(&history, pending.into_latest_first());
+        assert!(held.is_empty());
+    }
+
+    /// A save heard once its folder had moved, and another had its name, is due
+    /// for the document in the folder that moved.
+    #[test]
+    fn late_save_follows_its_folder() {
+        let dir = crate::test_env::scratch_dir("bs-history-late-save");
+        let at = |name: &str| dir.join(name);
+        for folder in ["d", "other"] {
+            std::fs::create_dir(at(folder)).unwrap();
+            std::fs::write(at(folder).join("a.odt"), folder).unwrap();
+        }
+        std::fs::rename(at("d"), at("e")).unwrap();
+        std::fs::rename(at("other"), at("d")).unwrap();
+        let mut pending = Pending::new();
+        pending.note(at("d/a.odt"), std::time::Duration::ZERO);
+        pending.follow_rename(&at("d"), &at("e"));
+        let due: Vec<Due> = pending.due().collect();
+        assert_eq!(due.len(), 1);
+        assert!(due[0].path == at("e/a.odt") && !due[0].has_left());
+    }
+
+    /// A document back at its path when its save is due, moved out of the
+    /// watched folders and in again, still gets that save's version.
+    #[test]
+    fn returned_document_keeps_due_save() {
+        let dir = crate::test_env::scratch_dir("bs-history-returned");
+        let document = dir.join("a.odt");
+        for (replaced, due) in [(false, 1), (true, 0)] {
+            std::fs::write(&document, "a").unwrap();
+            let mut pending = Pending::new();
+            pending.note(document.clone(), std::time::Duration::ZERO);
+            pending.note_gone(&dir);
+            if replaced {
+                std::fs::write(dir.join("b.odt"), "b").unwrap();
+                std::fs::rename(dir.join("b.odt"), &document).unwrap();
+            }
+            assert_eq!(pending.due().count(), due, "replaced: {replaced}");
+        }
     }
 
     /// A document gone past the grace period is forgotten; one that came back
@@ -1108,9 +1325,7 @@ mod tests {
         let oldest = now.checked_sub(std::time::Duration::from_secs(2)).unwrap();
         let future = now + std::time::Duration::from_secs(60);
         for (path, until) in [("newest", now), ("oldest", oldest), ("future", future)] {
-            pending
-                .deadlines
-                .insert(path.into(), Wait { until, retries: 0 });
+            pending.wait_until(path.into(), until);
         }
         assert_eq!(pending.next_due(), Some(oldest));
         assert_eq!(pending.due().next().unwrap().path, PathBuf::from("oldest"));

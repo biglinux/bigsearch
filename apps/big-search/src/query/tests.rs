@@ -64,7 +64,7 @@ fn index_of(label: &str, paths: &[PathBuf]) -> tantivy::IndexReader {
 fn wordless_page(
     index: &tantivy::IndexReader,
     catalogue: &CatalogueReader,
-    mode: &str,
+    mode: Mode,
     filter: &Filter,
     offset: usize,
     limit: usize,
@@ -107,7 +107,7 @@ fn catalogue_with(dir: &Path, files: &[(&Path, i64, u64)]) -> CatalogueReader {
 fn run_names(
     index: &IndexReader,
     q: &str,
-    mode: &str,
+    mode: Mode,
     filter: &Filter,
     page: &Page,
 ) -> QueryOutcome {
@@ -156,8 +156,8 @@ fn list_mode_answers_wordless_queries() {
         ext: vec!["pdf".to_string()],
         ..Default::default()
     };
-    let run = |mode: &str| wordless_page(&index, &catalogue, mode, &filter, 0, 50);
-    let outcome = run("list");
+    let run = |mode: Mode| wordless_page(&index, &catalogue, mode, &filter, 0, 50);
+    let outcome = run(Mode::List);
     let found: Vec<&str> = outcome.hits.iter().map(|hit| hit.path.as_str()).collect();
     assert_eq!(
         found,
@@ -166,7 +166,7 @@ fn list_mode_answers_wordless_queries() {
     );
     // The same filter through the name search finds nothing, which is the
     // whole reason the mode exists.
-    assert!(run("name").hits.is_empty());
+    assert!(run(Mode::Name).hits.is_empty());
 }
 
 /// The `largest` mode is the `list` mode ordered by recorded size.
@@ -204,7 +204,8 @@ fn largest_pages_by_size() {
         mtime: Some([i64::MIN, 1_000]),
         ..Default::default()
     };
-    let page = |offset, limit| wordless_page(&index, &catalogue, "largest", &filter, offset, limit);
+    let page =
+        |offset, limit| wordless_page(&index, &catalogue, Mode::Largest, &filter, offset, limit);
 
     let first = page(0, 3);
     // Same size: the path breaks the tie.
@@ -245,7 +246,7 @@ fn type_filter_finds_videos_by_content() {
     let outcome = run_names(
         &index,
         "",
-        "list",
+        Mode::List,
         &filter,
         &Page {
             offset: 0,
@@ -297,7 +298,7 @@ fn content_hits_carry_their_type() {
             catalogue: &no_catalogue(),
         },
         "acervo",
-        "content",
+        Mode::Content,
         &Filter::default(),
         &Page {
             offset: 0,
@@ -339,7 +340,7 @@ fn kind_filter_keeps_folders_or_files() {
         "kind-filter",
         &paths.iter().map(String::as_str).collect::<Vec<_>>(),
     );
-    let found = |q: &str, mode: &str, kind: EntryKind| {
+    let found = |q: &str, mode: Mode, kind: EntryKind| {
         let filter = Filter {
             kind: Some(kind),
             ..Default::default()
@@ -348,13 +349,13 @@ fn kind_filter_keeps_folders_or_files() {
         found.sort();
         found
     };
-    for (q, mode) in [("fotos", "name"), ("", "list")] {
+    for (q, mode) in [("fotos", Mode::Name), ("", Mode::List)] {
         assert_eq!(
             found(q, mode, EntryKind::Folder),
             ["fotos", "fotos.d"],
-            "{mode}"
+            "{mode:?}"
         );
-        assert_eq!(found(q, mode, EntryKind::File), ["fotos.txt"], "{mode}");
+        assert_eq!(found(q, mode, EntryKind::File), ["fotos.txt"], "{mode:?}");
     }
 }
 
@@ -431,7 +432,8 @@ fn list_pages_newest_first() {
         ext: vec!["jpg".into(), "png".into()],
         ..Default::default()
     };
-    let page = |offset, limit| wordless_page(&index, &catalogue, "list", &filter, offset, limit);
+    let page =
+        |offset, limit| wordless_page(&index, &catalogue, Mode::List, &filter, offset, limit);
 
     let first = page(0, 2);
     assert_eq!(page_names(&first), ["a.jpg", "b.JPG"]);
@@ -511,7 +513,7 @@ fn a_page_counts_all_matches() {
     let outcome = run_names(
         &index,
         "nota",
-        "name",
+        Mode::Name,
         &Filter::default(),
         &Page {
             offset: 0,
@@ -530,7 +532,7 @@ fn empty_page_still_counts() {
     let paths = ["/n/nota a.txt", "/n/nota b.txt"];
     let names = index_with("empty-page", &paths);
     let content = content_index_with("empty-page", &paths.map(|path| (path, "nota")));
-    for mode in ["name", "content", "both"] {
+    for mode in [Mode::Name, Mode::Content, Mode::Both] {
         let outcome = run_query(
             QueryIndexes {
                 name: &names,
@@ -548,7 +550,7 @@ fn empty_page_still_counts() {
             None,
         )
         .unwrap();
-        assert_eq!((outcome.hits.len(), outcome.total), (0, 2), "{mode}");
+        assert_eq!((outcome.hits.len(), outcome.total), (0, 2), "{mode:?}");
     }
 }
 
@@ -564,7 +566,7 @@ fn ceiling_cut_reported_truncated() {
     let entries: Vec<(&str, &str)> = paths.iter().map(|p| (p.as_str(), p.as_str())).collect();
     let content = content_index_with("ceiling-cut", &entries);
     let names = index_with("ceiling-cut", &[]);
-    let page = |q: &str, mode: &str, under: Option<&str>| {
+    let page = |q: &str, mode: Mode, under: Option<&str>| {
         run_query(
             QueryIndexes {
                 name: &names,
@@ -586,11 +588,11 @@ fn ceiling_cut_reported_truncated() {
         )
         .unwrap()
     };
-    for mode in ["content", "both"] {
-        assert!(page("mango", mode, Some("/home/u/b")).truncated, "{mode}");
-        assert!(!page("kiwi", mode, Some("/home/u/b")).truncated, "{mode}");
+    for mode in [Mode::Content, Mode::Both] {
+        assert!(page("mango", mode, Some("/home/u/b")).truncated, "{mode:?}");
+        assert!(!page("kiwi", mode, Some("/home/u/b")).truncated, "{mode:?}");
     }
-    let unfiltered = page("mango", "both", None);
+    let unfiltered = page("mango", Mode::Both, None);
     assert_eq!(
         (unfiltered.total, unfiltered.truncated),
         (CANDIDATE_CEILING, true)
@@ -619,7 +621,7 @@ fn both_mode_counts_each_file_once() {
             catalogue: &no_catalogue(),
         },
         "recibo",
-        "both",
+        Mode::Both,
         &Filter::default(),
         &Page {
             offset: 0,
@@ -650,7 +652,7 @@ fn run_query_filters_paginates_and_enriches() {
         .collect();
     let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
     let index = index_with("rq", &refs);
-    let item = |filter: &Filter, page: &Page| run_names(&index, "item", "name", filter, page);
+    let item = |filter: &Filter, page: &Page| run_names(&index, "item", Mode::Name, filter, page);
 
     // Base: "item" matches all three; metadata is resolved server-side.
     let all = item(&Filter::default(), &Page::default());
@@ -696,7 +698,7 @@ fn assert_pages_of_two(index: &IndexReader) {
     let p0 = run_names(
         index,
         "item",
-        "name",
+        Mode::Name,
         &Filter::default(),
         &Page {
             offset: 0,
@@ -709,7 +711,7 @@ fn assert_pages_of_two(index: &IndexReader) {
     let p1 = run_names(
         index,
         "item",
-        "name",
+        Mode::Name,
         &Filter::default(),
         &Page {
             offset: 2,
@@ -741,7 +743,13 @@ fn deleted_file_is_dropped() {
     // Both are catalogued; only one still exists on disk.
     std::fs::remove_file(&gone).unwrap();
 
-    let outcome = run_names(&index, "nota", "name", &Filter::default(), &Page::default());
+    let outcome = run_names(
+        &index,
+        "nota",
+        Mode::Name,
+        &Filter::default(),
+        &Page::default(),
+    );
 
     assert_eq!(outcome.hits.len(), 1, "the deleted file must not be listed");
     assert_eq!(outcome.hits[0].path, kept.to_string_lossy());
@@ -749,4 +757,18 @@ fn deleted_file_is_dropped() {
         outcome.hits[0].available,
         "a file that stats is available, never flagged offline"
     );
+}
+
+#[test]
+fn long_query_ends_at_a_word() {
+    let words = "palavra ".repeat(40);
+    assert_eq!(searched_words(&words), "palavra ".repeat(32).trim_end());
+    let cut_inside = format!("ab{words}");
+    assert_eq!(
+        searched_words(&cut_inside),
+        format!("ab{}palavra", "palavra ".repeat(30))
+    );
+    let one_word = "á".repeat(300);
+    assert_eq!(searched_words(&one_word), "á".repeat(MAX_QUERY_CHARS));
+    assert_eq!(searched_words("nota fiscal"), "nota fiscal");
 }
