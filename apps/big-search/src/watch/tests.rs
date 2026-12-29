@@ -509,8 +509,16 @@ fn failed_index_passes_saves_on() {
     assert_eq!(kept, [during, after]);
 }
 
-/// A start that a full disk refused trusts no saved run at the next one: the
-/// disk refuses to forget it too, until the stop.
+/// Has the state database refuse every change of the run record.
+const FILL_DISK: &str = "
+    CREATE TRIGGER full_for_insert BEFORE INSERT ON meta
+    BEGIN SELECT RAISE(ABORT, 'disk full'); END;
+    CREATE TRIGGER full_for_delete BEFORE DELETE ON meta
+    BEGIN SELECT RAISE(ABORT, 'disk full'); END;";
+const FREE_DISK: &str = "DROP TRIGGER full_for_insert; DROP TRIGGER full_for_delete;";
+
+/// The start after one that a full disk refused walks, also when the disk
+/// refused to forget the saved run until the stop.
 #[test]
 fn failed_start_forgets_saved_run() {
     let _lock = env_lock();
@@ -527,13 +535,7 @@ fn failed_start_forgets_saved_run() {
     watch_list.set_meta("watch_fingerprint", Some(1)).unwrap();
     let state = open_state(crate::catalogue::NAME_NAMESPACE);
     let disk = crate::sqlite::open_store(&state_db, Duration::ZERO).unwrap();
-    disk.execute_batch(
-        "CREATE TRIGGER full_for_insert BEFORE INSERT ON meta
-         BEGIN SELECT RAISE(ABORT, 'disk full'); END;
-         CREATE TRIGGER full_for_delete BEFORE DELETE ON meta
-         BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
-    )
-    .unwrap();
+    disk.execute_batch(FILL_DISK).unwrap();
 
     let activity = Arc::new(AtomicU8::new(ACTIVITY_INDEXING));
     let (tx, rx) = std::sync::mpsc::channel();
@@ -543,17 +545,13 @@ fn failed_start_forgets_saved_run() {
         while seen.load(Ordering::Relaxed) != ACTIVITY_FAILED {
             std::thread::sleep(Duration::from_millis(5));
         }
-        disk.execute_batch("DROP TRIGGER full_for_insert; DROP TRIGGER full_for_delete;")
-            .unwrap();
+        disk.execute_batch(FREE_DISK).unwrap();
         tx.send(WatchMessage::Stop(75)).unwrap();
     });
+    let (index, content_index) = empty_indexes(&base);
     let status = run(
-        crate::index::open_or_create(&base.join("index")).unwrap(),
-        crate::index::create_content_fixture(
-            &base.join("content"),
-            tantivy::schema::IndexRecordOption::Basic,
-        )
-        .unwrap(),
+        index,
+        content_index,
         WatchScope {
             roots: &roots,
             dirs: StartDirs::Saved(vec![(roots[0].clone(), inode)], SystemTime::now()),
@@ -648,6 +646,16 @@ fn created(path: PathBuf) -> notify::Event {
     notify::Event::new(EventKind::Create(CreateKind::File)).add_path(path)
 }
 
+/// The name index and the content index, under `base`.
+fn empty_indexes(base: &std::path::Path) -> (Index, Index) {
+    let content_index = crate::index::create_content_fixture(
+        &base.join("content"),
+        tantivy::schema::IndexRecordOption::Basic,
+    );
+    let index = crate::index::open_or_create(&base.join("index"));
+    (index.unwrap(), content_index.unwrap())
+}
+
 /// A watcher loop over `roots` with its index and catalogue under `base`, and
 /// the ends a test drives it through: its message sender and what the
 /// versions worker hears.
@@ -655,12 +663,7 @@ fn stopping_loop<'a>(
     base: &std::path::Path,
     roots: &'a [PathBuf],
 ) -> (WatchLoop<'a>, Sender<WatchMessage>, Receiver<HistoryEvent>) {
-    let index = crate::index::open_or_create(&base.join("index")).unwrap();
-    let content_index = crate::index::create_content_fixture(
-        &base.join("content"),
-        tantivy::schema::IndexRecordOption::Basic,
-    )
-    .unwrap();
+    let (index, content_index) = empty_indexes(base);
     let state_db = base.join("state.db");
     let (tx, rx) = std::sync::mpsc::channel();
     let (history_tx, history_rx) = std::sync::mpsc::channel();
