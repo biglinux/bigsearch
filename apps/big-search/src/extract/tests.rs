@@ -136,6 +136,12 @@ fn html_comments_dropped_text_kept() {
             "\u{fffd}\u{fffd}\u{fffd}\u{fffd}",
         ),
         ("&#+65; &#x; &#;", "&#+65; &#x; &#;"),
+        ("caf&#233 &#xE9t&#233", "café \u{e9}t\u{e9}"),
+        ("don&#146t &#x41g &#65&#66;", "don\u{2019}t Ag AB"),
+        (
+            "&# 65 &#x &eacute &#99999999999 b",
+            "&# 65 &#x &eacute \u{fffd} b",
+        ),
         ("&#159;&#160;&#127;", "\u{178}\u{a0}\u{7f}"),
     ] {
         assert_eq!(html_text(html), text, "{html}");

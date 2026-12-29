@@ -191,8 +191,8 @@ fn push_described_text(tag: &str, out: &mut String) {
     }
 }
 
-/// `&amp;`, `&nbsp;`, `&#8212;`, `&#x2014;` and the like as characters; text
-/// without an `&` is returned as it is.
+/// `&amp;`, `&nbsp;`, `&#8212;`, `&#x2014;` and the like as characters, a
+/// number without its `;` too; text without an `&` is returned as it is.
 pub(super) fn decode_entities(text: String) -> String {
     let Some(first) = memchr::memchr(b'&', text.as_bytes()) else {
         return text;
@@ -203,6 +203,11 @@ pub(super) fn decode_entities(text: String) -> String {
     while let Some(at) = memchr::memchr(b'&', rest.as_bytes()) {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
+        if let Some((c, after)) = rest.strip_prefix("&#").and_then(numeric_reference) {
+            out.push(c);
+            rest = after;
+            continue;
+        }
         // Only as far as the longest HTML5 name: a search to the end for every
         // `&` is quadratic. `;` is ASCII, so its index is a char boundary.
         let entity = rest.as_bytes()[1..]
@@ -235,29 +240,35 @@ fn windows_1252_reference(code: u32) -> u32 {
         .map_or(code, |&mapped| u32::from(mapped))
 }
 
-/// Pushes the character an entity's name or number (between `&` and `;`)
-/// stands for; false, pushing nothing, when it stands for none.
+/// The character of the reference whose digits open `number`, and the text after
+/// them and the `;` that may be missing.
+fn numeric_reference(number: &str) -> Option<(char, &str)> {
+    let (digits, radix) = match number.strip_prefix(['x', 'X']) {
+        Some(hex) => (hex, 16),
+        None => (number, 10),
+    };
+    let length = digits
+        .find(|c: char| !c.is_digit(radix))
+        .unwrap_or(digits.len());
+    let (digits, after) = digits.split_at(length);
+    if digits.is_empty() {
+        return None;
+    }
+    // HTML reads NUL, a surrogate and a number past Unicode as U+FFFD.
+    let c = u32::from_str_radix(digits, radix)
+        .ok()
+        .map(windows_1252_reference)
+        .filter(|&code| code != 0)
+        .and_then(char::from_u32)
+        .unwrap_or(char::REPLACEMENT_CHARACTER);
+    Some((c, after.trim_prefix(';')))
+}
+
+/// Pushes the character an entity's name (between `&` and `;`) stands for;
+/// false, pushing nothing, when it stands for none.
 fn push_entity(entity: &str, out: &mut String) -> bool {
     if entity == "nbsp" {
         out.push(' ');
-        return true;
-    }
-    if let Some(number) = entity.strip_prefix('#') {
-        let (digits, radix) = match number.strip_prefix(['x', 'X']) {
-            Some(hex) => (hex, 16),
-            None => (number, 10),
-        };
-        if digits.is_empty() || !digits.chars().all(|digit| digit.is_digit(radix)) {
-            return false;
-        }
-        // HTML reads NUL, a surrogate and a number past Unicode as U+FFFD.
-        let c = u32::from_str_radix(digits, radix)
-            .ok()
-            .map(windows_1252_reference)
-            .filter(|&code| code != 0)
-            .and_then(char::from_u32)
-            .unwrap_or(char::REPLACEMENT_CHARACTER);
-        out.push(c);
         return true;
     }
     let Some(text) = quick_xml::escape::resolve_html5_entity(entity) else {
