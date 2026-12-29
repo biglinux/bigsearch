@@ -67,7 +67,7 @@ fn mismatches(docs: &Path, expected: &Path) -> (usize, String) {
             ("entity", got.entity),
             ("title", got.title),
             ("highlights", got.highlights),
-            ("name", Some(got.suggested_name)),
+            ("name", got.suggested_name),
         ];
         for (field, value) in fields {
             let expected_value = want[field].as_str();

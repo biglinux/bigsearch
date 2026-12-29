@@ -14,7 +14,9 @@ fuzz_target!(|data: &[u8]| {
         prominent: &prominent,
     };
     let analysis = big_docinfo::analyze(text, "pdf", &hints);
-    let name = &analysis.suggested_name;
+    let Some(name) = &analysis.suggested_name else {
+        return;
+    };
     assert!(!name.contains(['/', '\0']), "unsafe name {name:?}");
     assert!(name.ends_with(".pdf") && name.len() > ".pdf".len(), "extension lost in {name:?}");
     assert!(name.chars().count() <= 120 + ".pdf".len(), "name too long: {name:?}");
