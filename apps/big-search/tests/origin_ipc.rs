@@ -14,16 +14,9 @@
 mod daemon;
 mod scratch;
 
-use daemon::{KillOnDrop, send_daemon_request, wait_socket};
+use daemon::{KillOnDrop, env_cmd, send_daemon_request, wait_socket};
 use std::path::Path;
-use std::process::Command;
 use std::time::Duration;
-
-fn env_cmd(args: &[&str], home: &Path, xdg_storage_home: &Path, run: &Path) -> Command {
-    let mut command = daemon::env_cmd(args, home, xdg_storage_home, run);
-    command.env("BIG_SEARCH_ORIGIN_WATCH", "0");
-    command
-}
 
 fn run_stdout(args: &[&str], home: &Path, xdg_storage_home: &Path, run: &Path) -> String {
     let output = env_cmd(args, home, xdg_storage_home, run)
@@ -150,7 +143,7 @@ fn cli_exposes_origin_commands() {
     assert!(origin.contains("source_app: big-text-editor"), "{origin}");
 
     // Read against the caller's folder, not the daemon's.
-    let relative = daemon::env_cmd(&["origin", "note.txt"], &home, &xdg_storage_home, &run)
+    let relative = env_cmd(&["origin", "note.txt"], &home, &xdg_storage_home, &run)
         .current_dir(home.join("docs"))
         .output()
         .unwrap();
@@ -252,12 +245,7 @@ fn origin_leaves_with_its_file() {
     }
     reindex(&home, &data, &run);
     let sock = run.join("biglinux/indexd.sock");
-    let _daemon = KillOnDrop(
-        daemon::env_cmd(&["daemon"], &home, &data, &run)
-            .env("BIG_SEARCH_ORIGIN_WATCH", "1")
-            .spawn()
-            .unwrap(),
-    );
+    let _daemon = KillOnDrop(env_cmd(&["daemon"], &home, &data, &run).spawn().unwrap());
     assert!(wait_socket(&sock), "daemon never bound socket");
     let ask = |command: &str, name: &str| {
         let path = docs.join(name);

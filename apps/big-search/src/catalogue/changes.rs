@@ -3,7 +3,7 @@
 //! the content rows.
 use super::{NAME_NAMESPACE, PendingChange, State};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Past it the caller compares the whole catalogue.
 pub(crate) const MAX_LISTED: usize = 4096;
@@ -17,6 +17,9 @@ pub(crate) struct Changes {
     /// Over [`MAX_LISTED`] changes, or the catalogue was cleared: any path may have
     /// changed.
     pub overflow: bool,
+    /// Files that may hold text among the paths an overflow left out. One saved again
+    /// counts again.
+    pub unlisted_texts: usize,
     /// A folder left with everything under it, and its paths are not listed.
     pub tree_removed: bool,
 }
@@ -29,12 +32,19 @@ impl Changes {
         cleared: bool,
     ) {
         self.tree_removed |= cleared || !removed_trees.is_empty();
-        self.overflow |= cleared;
+        self.overflow |= cleared || self.set.len() + self.gone.len() + pending.len() > MAX_LISTED;
         if self.overflow {
-            return;
-        }
-        if self.set.len() + self.gone.len() + pending.len() > MAX_LISTED {
-            self.overflow = true;
+            let set = pending
+                .iter()
+                .filter(|(_, change)| matches!(change, PendingChange::Set(..)))
+                .map(|(path, _)| Path::new(path));
+            self.unlisted_texts += self
+                .set
+                .iter()
+                .map(PathBuf::as_path)
+                .chain(set)
+                .filter(|path| crate::content::is_extraction_candidate(path))
+                .count();
             self.set.clear();
             self.gone.clear();
             return;

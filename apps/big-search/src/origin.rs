@@ -158,7 +158,6 @@ impl OriginRecord {
 #[derive(Debug)]
 pub struct OriginSettings {
     pub enabled: bool,
-    pub watch_enabled: bool,
     /// Read the browsers' download lists; off by default, since they belong to the
     /// browser.
     pub browser_history: bool,
@@ -169,10 +168,8 @@ impl OriginSettings {
     /// variables override it for a service run by hand.
     fn load() -> Self {
         let configured = &crate::settings::read_config().origin;
-        let enabled = env_bool("BIG_SEARCH_ORIGIN", configured.enabled);
         Self {
-            enabled,
-            watch_enabled: enabled && env_bool("BIG_SEARCH_ORIGIN_WATCH", true),
+            enabled: env_bool("BIG_SEARCH_ORIGIN", configured.enabled),
             browser_history: env_bool(
                 "BIG_SEARCH_ORIGIN_BROWSER_HISTORY",
                 configured.browser_history,
@@ -378,7 +375,7 @@ impl OriginWriter {
     }
 
     pub(crate) fn observe_recent_path(&self, path: &Path) {
-        if !settings().watch_enabled {
+        if !settings().enabled {
             return;
         }
         if !should_probe_xdg_origin(path) {

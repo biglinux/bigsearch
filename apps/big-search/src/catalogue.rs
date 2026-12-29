@@ -220,7 +220,6 @@ impl State {
         if let Err(error) = self.conn.execute_batch("COMMIT") {
             // Never leave it open: every later flush would nest in it unseen.
             let _ = self.conn.execute_batch("ROLLBACK");
-            result?;
             return Err(error).context("commit scan transaction");
         }
         result

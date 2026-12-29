@@ -408,15 +408,19 @@ fn many_changes_overflow_the_list() {
     let dir = crate::test_env::scratch_dir("bs-state-overflow");
     let file = dir.join("state.sqlite");
     let mut state = State::open(&file, NAME_NAMESPACE).unwrap();
-    for n in 0..5000 {
-        state.set(Path::new(&format!("/x/{n}.txt")), 1, 1);
+    for part in [0..100, 100..5000] {
+        for n in part {
+            state.set(Path::new(&format!("/x/{n}.txt")), 1, 1);
+            state.set(Path::new(&format!("/x/{n}.o")), 1, 1);
+        }
+        state.persist().unwrap();
     }
-    state.persist().unwrap();
     let changes = state.take_changes();
     let _ = std::fs::remove_dir_all(&dir);
 
     assert!(changes.overflow);
     assert!(changes.set.is_empty());
+    assert_eq!(changes.unlisted_texts, 5000);
 }
 
 #[test]
