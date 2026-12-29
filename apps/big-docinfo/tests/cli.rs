@@ -145,6 +145,20 @@ fn file_without_text_is_an_error() {
 }
 
 #[test]
+fn fifo_never_waited_for() {
+    let dir = scratch("fifo");
+    let fifo = dir.join("notes.txt");
+    let made = Command::new("mkfifo").arg(&fifo).status().expect("mkfifo");
+    assert!(made.success());
+    let out = Command::new("timeout")
+        .args(["20", env!("CARGO_BIN_EXE_big-docinfo"), arg(&fifo)])
+        .output()
+        .expect("spawn big-docinfo");
+    assert_eq!(out.status.code(), Some(1));
+    fs::remove_dir_all(dir).expect("cleanup");
+}
+
+#[test]
 fn uninformative_document_keeps_its_name() {
     let dir = scratch("kept");
     let doc = dir.join("Planilha de horas.txt");

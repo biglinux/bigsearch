@@ -70,8 +70,14 @@ enum Output {
 fn describe(path: &Path, output: Output) -> Result<()> {
     let Some(file) = big_search::extract::described(path) else {
         // Extraction gives no cause: opening the file tells an unreadable one from a
-        // type without text.
-        bail!(match std::fs::File::open(path) {
+        // type without text. A FIFO is not opened, which would wait for its writer.
+        let opened = std::fs::metadata(path).and_then(|found| {
+            if found.is_file() {
+                std::fs::File::open(path)?;
+            }
+            Ok(())
+        });
+        bail!(match opened {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 gettext("This file is no longer there: it was moved or deleted.")
             }
@@ -79,7 +85,7 @@ fn describe(path: &Path, output: Output) -> Result<()> {
                 gettext("You do not have permission to read this file.")
             }
             Err(_) => gettext("This file could not be read."),
-            Ok(_) => gettext(
+            Ok(()) => gettext(
                 "This file has no readable text: its type is not supported, or it is a scanned PDF.",
             ),
         });
