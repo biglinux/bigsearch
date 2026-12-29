@@ -41,11 +41,11 @@ enum AtKey {
     Link,
 }
 
-/// Check every row against the file at its key, as DESIGN.md, section 11,
-/// describes: park one that another file took over unheard, count one whose file
-/// is gone missing, and forget those missing past the grace period. The watcher
-/// runs it before its first watch, so changes made while the service was stopped
-/// are settled before any is heard; the worker runs it once an hour.
+/// Check every row against the file at its key: park one that another file took
+/// over unheard, count one whose file is gone missing, and forget those missing
+/// past the grace period (DESIGN.md, Versions). The watcher runs it before its
+/// first watch, so changes made while the service was stopped are settled before
+/// any is heard; the worker runs it once an hour.
 ///
 /// The store is not locked while the filesystem is asked about every document.
 /// A row renamed or saved meanwhile no longer matches what was checked and

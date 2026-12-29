@@ -1,7 +1,7 @@
 //! What the inotify thread heard and the watcher loop has not taken yet: the
 //! paths to reconcile, the downloads worth an origin lookup, and the events the
-//! versions worker follows documents by. It is held in memory only; DESIGN.md,
-//! section 5, says what a stop loses.
+//! versions worker follows documents by. It is held in memory only; a stop
+//! drains it before the daemon ends.
 use super::WatchMessage;
 use crate::history::HistoryEvent;
 use crate::origin;
