@@ -5,7 +5,8 @@
 //! keeps the store inside its budget and the disk usable. The store's lock is
 //! taken per step, so a file manager's request never waits behind a batch.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -223,7 +224,8 @@ struct Wait {
 
 /// What the worker is waiting to save, and until when.
 pub struct Pending {
-    deadlines: HashMap<PathBuf, Wait>,
+    /// In path order, so that a folder's documents are found together.
+    deadlines: BTreeMap<PathBuf, Wait>,
     /// A file found no place and is not waiting.
     refused: bool,
     limit: usize,
@@ -236,7 +238,7 @@ impl Pending {
 
     pub fn new() -> Self {
         Self {
-            deadlines: HashMap::new(),
+            deadlines: BTreeMap::new(),
             refused: false,
             limit: Self::LIMIT,
         }
@@ -272,8 +274,15 @@ impl Pending {
     /// Drop what waits at `left`, a document, or below it, a folder: a file there
     /// by the deadline would be another one that arrived since.
     fn forget(&mut self, left: &Path) {
-        if self.deadlines.remove(left).is_none() && !super::may_be_a_document(left) {
-            self.deadlines.retain(|path, _| !path.starts_with(left));
+        let below: Vec<PathBuf> = self
+            .deadlines
+            .range::<Path, _>((Bound::Included(left), Bound::Unbounded))
+            .map(|(path, _)| path)
+            .take_while(|path| path.starts_with(left))
+            .cloned()
+            .collect();
+        for path in below {
+            self.deadlines.remove(&path);
         }
     }
 
@@ -695,16 +704,34 @@ mod tests {
             },
         ));
         let mut pending = Pending::new();
-        for path in ["/d/a.odt", "/d/folder/b.odt", "/d/c.odt", "/d/kept.odt"] {
+        // A folder's own name is due too when it reads as a document's.
+        for path in [
+            "/d/a.odt",
+            "/d/folder/b.odt",
+            "/d/c.odt",
+            "/d/notes.md",
+            "/d/notes.md/e.odt",
+            "/d/old.md/sub/f.odt",
+            "/d/old.md-kept.odt",
+            "/d/kept.odt",
+        ] {
             pending.note(PathBuf::from(path), std::time::Duration::ZERO);
         }
-        for left in ["/d/a.odt", "/d/folder"] {
+        for left in ["/d/a.odt", "/d/folder", "/d/notes.md", "/d/old.md"] {
             let event = HistoryEvent::Gone(PathBuf::from(left), std::time::Instant::now());
             queue_event(&history, &mut pending, event);
         }
         let renamed = HistoryEvent::Renamed("/d/c.odt".into(), "/d/.c.odt-delete-1".into());
         queue_event(&history, &mut pending, renamed);
-        assert_eq!(due_paths(&mut pending), [PathBuf::from("/d/kept.odt")]);
+        let mut due = due_paths(&mut pending);
+        due.sort();
+        assert_eq!(
+            due,
+            [
+                PathBuf::from("/d/kept.odt"),
+                PathBuf::from("/d/old.md-kept.odt")
+            ]
+        );
     }
 
     /// A document gone past the grace period is forgotten; one that came back
