@@ -983,6 +983,27 @@ mod tests {
     }
 
     #[test]
+    fn seeded_ignore_examples_work() {
+        let _lock = env_lock();
+        let base = scratch_dir("lsearch-ignore-examples");
+        let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.to_str().unwrap());
+        seed_user_ignore();
+        let path = crate::config::user_ignore();
+        let seeded = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            seeded
+                .replace("# *.iso\n", "*.iso\n")
+                .replace("# github/\n", "github/\n"),
+        )
+        .unwrap();
+        let scope = Scope::from_rules(&path);
+        assert!(scope.excluded(Path::new("/home/ana/debian.iso"), false));
+        assert!(scope.excluded(Path::new("/home/ana/github"), true));
+        assert!(!scope.excluded(Path::new("/home/ana/notes.txt"), false));
+    }
+
+    #[test]
     fn default_ignore_prunes_build_dirs() {
         let _lock = env_lock();
         let base = scratch_dir("lsearch-default-ignore");
