@@ -646,6 +646,7 @@ fn zip_entries_match_stored_bytes() {
 
 #[test]
 fn late_header_is_no_text() {
+    let _lock = crate::test_env::env_lock();
     let dir = temporary_extract_dir("late-header");
     let pdf = dir.join("scan.pdf");
     std::fs::write(&pdf, "\n%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n").unwrap();
