@@ -14,46 +14,15 @@
 mod daemon;
 mod scratch;
 
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
+use daemon::{KillOnDrop, send_daemon_request, wait_socket};
 use std::path::Path;
-use std::process::{Child, Command};
-use std::thread::sleep;
-use std::time::{Duration, Instant};
-
-struct KillOnDrop(Child);
-
-impl Drop for KillOnDrop {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
+use std::process::Command;
+use std::time::Duration;
 
 fn env_cmd(args: &[&str], home: &Path, xdg_storage_home: &Path, run: &Path) -> Command {
     let mut command = daemon::env_cmd(args, home, xdg_storage_home, run);
     command.env("BIG_SEARCH_ORIGIN_WATCH", "0");
     command
-}
-
-fn send_daemon_request(sock: &Path, json: &str) -> String {
-    let mut stream = UnixStream::connect(sock).expect("connect daemon");
-    stream.write_all(json.as_bytes()).unwrap();
-    stream.write_all(b"\n").unwrap();
-    let mut line = String::new();
-    BufReader::new(&stream).read_line(&mut line).unwrap();
-    line
-}
-
-fn wait_socket(sock: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if sock.exists() {
-            return;
-        }
-        sleep(Duration::from_millis(50));
-    }
-    panic!("daemon never bound socket");
 }
 
 fn run_stdout(args: &[&str], home: &Path, xdg_storage_home: &Path, run: &Path) -> String {
@@ -89,7 +58,7 @@ fn serve(home: &Path, xdg_storage_home: &Path, run: &Path, sock: &Path) -> KillO
             .spawn()
             .unwrap(),
     );
-    wait_socket(sock);
+    assert!(wait_socket(sock), "daemon never bound socket");
     daemon
 }
 
@@ -295,7 +264,7 @@ fn origin_leaves_with_its_file() {
             .spawn()
             .unwrap(),
     );
-    wait_socket(&sock);
+    assert!(wait_socket(&sock), "daemon never bound socket");
     let ask = |command: &str, name: &str| {
         let path = docs.join(name);
         send_daemon_request(
