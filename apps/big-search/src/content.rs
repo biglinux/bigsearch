@@ -216,8 +216,8 @@ pub fn index_pending_catalog(index: &Index) -> Result<u64> {
     let mut writer = crate::index::background_writer(index).context("content writer")?;
     writer.set_merge_policy(Box::new(tantivy::indexer::NoMergePolicy));
     let pass = index_catalog_batches(&mut writer, &f);
-    // A failed pass has committed its first batches: merging them saves the daemon's
-    // queries one segment per batch.
+    // A failed pass has committed its first batches: merging them saves the
+    // service's queries one segment per batch.
     let merged = crate::index::merge_into_one_segment(writer).context("merge the content index");
     let indexed = pass?;
     merged?;

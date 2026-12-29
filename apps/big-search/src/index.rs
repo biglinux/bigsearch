@@ -127,8 +127,8 @@ pub(crate) fn content_fields(index: &Index) -> Result<ContentFields> {
 }
 
 /// Opens an existing index for a command that only reads, without ever repairing it:
-/// [`open_or_create`] would delete an index of another schema under the daemon that
-/// writes it.
+/// [`open_or_create`] would delete an index of another schema under the service
+/// that writes it.
 pub fn open_read_only(dir: &Path) -> Result<Index> {
     open_read_only_with(dir, crate::nosync_dir::NoFsyncDirectory::open)
 }

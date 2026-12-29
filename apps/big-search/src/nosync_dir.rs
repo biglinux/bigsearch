@@ -187,8 +187,8 @@ impl Directory for NoFsyncDirectory {
         Ok(())
     }
 
-    /// `MmapDirectory` locks with `flock`, which the daemon's single writer depends on.
-    /// The trait's default tests for the file's existence instead.
+    /// `MmapDirectory` locks with `flock`, which the service's single writer depends
+    /// on. The trait's default tests for the file's existence instead.
     fn acquire_lock(&self, lock: &Lock) -> Result<DirectoryLock, LockError> {
         self.inner.acquire_lock(lock)
     }
@@ -285,7 +285,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2, "a read woke the watch");
     }
 
-    /// The daemon's query readers live as long as it does.
+    /// The service's query readers live as long as it does.
     #[test]
     fn a_long_lived_reader_follows_commits() {
         let dir = crate::test_env::scratch_dir("bs-nosync-reload");
@@ -305,7 +305,7 @@ mod tests {
         drop(writer);
     }
 
-    /// The daemon writes through one instance and reads queries through another.
+    /// The service writes through one instance and reads queries through another.
     #[test]
     fn query_instance_follows_the_writer() {
         let dir = crate::test_env::scratch_dir("bs-nosync-query");

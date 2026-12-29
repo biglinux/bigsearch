@@ -11,7 +11,7 @@ fn compacts_after_a_tenth_changes() {
     assert!(worth_compacting(&[(1000, 120), (120, 0)]));
     assert!(worth_compacting(&[(1000, 100)]));
     assert!(worth_compacting(&[(1000, 0), (70, 0), (50, 0)]));
-    // A name index measured on a desktop: 1 of 3 documents dead.
+    // A name index in use: 1 of 3 documents of its largest segment dead.
     assert!(worth_compacting(&[
         (102_746, 34_296),
         (18_215, 851),
