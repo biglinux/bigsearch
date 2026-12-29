@@ -745,12 +745,10 @@ or `0`, `false`, `no` or `off`, in any case; any other value is ignored.
 | `BIG_SEARCH_NAMES_ONLY`, `BIG_SEARCH_CONTENT`, `BIG_SEARCH_META` | `names_only`, `content`, `metadata` |
 | `BIG_SEARCH_CONTENT_INDEX_MODE` | `content_index_mode` |
 | `BIG_SEARCH_EXTRACT_MAX_MB`, `BIG_SEARCH_TEXT_MAX_MB`, `BIG_SEARCH_PDF_MAX_MB` | `extract_max_mb`, `text_max_mb`, `pdf_max_mb` |
-| `BIG_SEARCH_OFFICE_MAX_MB`, `BIG_SEARCH_CONTENT_MAX_MB` (wins) | `office_max_mb` |
+| `BIG_SEARCH_OFFICE_MAX_MB` | `office_max_mb` |
 | `BIG_SEARCH_PDF_TIMEOUT_SECS`, `BIG_SEARCH_CONTENT_COOLDOWN_SECS` | `pdf_timeout_secs`, `content_cooldown_secs` |
 | `BIG_SEARCH_FOLLOW_LINKS` | `follow_symlinks` |
 | `BIG_SEARCH_ORIGIN`, `BIG_SEARCH_ORIGIN_WATCH`, `BIG_SEARCH_ORIGIN_BROWSER_HISTORY` | `[origin]` `enabled` (and the watch it starts), `browser_history` |
-| `BIG_SEARCH_ORIGIN_XATTR`, `BIG_SEARCH_ORIGIN_QUERY`, `BIG_SEARCH_ORIGIN_MAX_BATCH` | origin from extended attributes, origin in query results, origin paths gathered before a write |
-| `BIG_SEARCH_META_SNIFF`, `_AUDIO`, `_VIDEO`, `_IMAGE`, `BIG_SEARCH_META_MAX_MB` | metadata by content type and its read cap (`meta.rs`) |
 | `BIG_SEARCH_CONTENT_WORKERS` | extraction workers (up to 4) |
 | `BIG_SEARCH_BACKGROUND_WRITER_MB`, `BIG_SEARCH_BULK_WRITER_MB`, `BIG_SEARCH_CONTENT_WRITER_MB` | tantivy writer memory |
 
