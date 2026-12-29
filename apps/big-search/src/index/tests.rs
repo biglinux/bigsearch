@@ -88,7 +88,6 @@ fn read_only_content_keeps_stored_profile() {
         assert_eq!(std::fs::read(dir.join("meta.json")).unwrap(), before);
         drop(reader);
         drop(read_only);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 
@@ -133,7 +132,6 @@ fn auto_keeps_stored_content_detail() {
         assert_eq!(rebuilt.schema(), build_content_schema_for(explicit_record));
         assert_eq!(document_count(&rebuilt.reader().unwrap()), 0, "{explicit}");
         drop(rebuilt);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 

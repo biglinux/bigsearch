@@ -21,114 +21,92 @@ use std::time::{Duration, Instant};
 
 #[test]
 fn pause_resume_rebuild_cycle() {
-    let base = scratch::scratch_dir("bs-ctl");
-    let home = base.join("home");
-    let xdg_storage_home = base.join("data");
-    let run = base.join("run");
-    std::fs::create_dir_all(home.join("docs")).unwrap();
-    std::fs::create_dir_all(&run).unwrap();
-    std::fs::write(home.join("docs/conf.txt"), "alpha").unwrap();
+    let sandbox = Sandbox::new("bs-ctl");
+    std::fs::write(sandbox.home.join("docs/conf.txt"), "alpha").unwrap();
 
     assert!(
-        env_cmd(
-            &["reindex", home.to_str().unwrap()],
-            &home,
-            &xdg_storage_home,
-            &run
-        )
-        .status()
-        .unwrap()
-        .success()
+        sandbox
+            .command(&["reindex", sandbox.home.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
     );
 
-    let sock = run.join("biglinux/indexd.sock");
-    let _d = KillOnDrop(
-        env_cmd(&["daemon"], &home, &xdg_storage_home, &run)
-            .spawn()
-            .unwrap(),
-    );
-    assert!(wait_socket(&sock), "daemon never bound socket");
+    let _d = sandbox.start();
 
     assert!(
-        send_daemon_request(&sock, "{\"v\":2,\"cmd\":\"status\"}").contains("\"paused\":false")
+        send_daemon_request(&sandbox.sock, "{\"v\":2,\"cmd\":\"status\"}")
+            .contains("\"paused\":false")
     );
 
-    let before = indexed_count(&sock).expect("status reports indexed");
+    let before = indexed_count(&sandbox.sock).expect("status reports indexed");
 
     // The pause holds at once: a rescan sent right after it is refused.
-    assert!(command_accepted(&sock, "pause"));
+    assert!(command_accepted(&sandbox.sock, "pause"));
     assert!(
-        !command_accepted(&sock, "rescan"),
+        !command_accepted(&sandbox.sock, "rescan"),
         "rescan ran on a paused daemon"
     );
-    assert!(await_paused(&sock, true), "daemon did not report paused");
+    assert!(
+        await_paused(&sandbox.sock, true),
+        "daemon did not report paused"
+    );
     for command in ["rescan", "rebuild"] {
-        let output = env_cmd(&[command], &home, &xdg_storage_home, &run)
-            .output()
-            .unwrap();
+        let output = sandbox.command(&[command]).output().unwrap();
         assert!(!output.status.success(), "{command} ran on a paused daemon");
     }
     // A pause stops indexing; searches still answer.
-    let search = env_cmd(&["conf"], &home, &xdg_storage_home, &run)
-        .output()
-        .unwrap();
+    let search = sandbox.command(&["conf"]).output().unwrap();
     assert!(String::from_utf8_lossy(&search.stdout).contains("conf.txt"));
 
-    std::fs::write(home.join("docs/added.txt"), "beta").unwrap();
-    assert!(command_accepted(&sock, "resume"));
-    assert!(await_paused(&sock, false), "daemon did not report resumed");
+    std::fs::write(sandbox.home.join("docs/added.txt"), "beta").unwrap();
+    assert!(command_accepted(&sandbox.sock, "resume"));
     assert!(
-        await_indexed(&sock, before + 1),
+        await_paused(&sandbox.sock, false),
+        "daemon did not report resumed"
+    );
+    assert!(
+        await_indexed(&sandbox.sock, before + 1),
         "resume did not catalogue the file written while paused"
     );
 
-    assert!(command_accepted(&sock, "rebuild"));
-    assert!(await_indexed(&sock, before + 1), "rebuild lost a file");
+    assert!(command_accepted(&sandbox.sock, "rebuild"));
+    assert!(
+        await_indexed(&sandbox.sock, before + 1),
+        "rebuild lost a file"
+    );
 }
 
 /// A release build ignores the batch size this test sets.
 #[cfg(debug_assertions)]
 #[test]
 fn content_backfill_continues_past_batch() {
-    let base = scratch::scratch_dir("bs-content-backfill");
-    let home = base.join("home");
-    let xdg_storage_home = base.join("data");
-    let run = base.join("run");
-    std::fs::create_dir_all(home.join("docs")).unwrap();
-    std::fs::create_dir_all(&run).unwrap();
-    let first = home.join("docs/first.md");
-    let second = home.join("docs/second.md");
-    std::fs::write(&first, "alpha-first-unique").unwrap();
-    std::fs::write(&second, "beta-second-unique").unwrap();
+    let sandbox = Sandbox::new("bs-content-backfill");
+    std::fs::write(sandbox.docs.join("second.txt"), "beta").unwrap();
 
-    let sock = run.join("biglinux/indexd.sock");
-    let _d = KillOnDrop(
-        env_cmd(&["daemon"], &home, &xdg_storage_home, &run)
-            .env("BIG_SEARCH_DAEMON_CONTENT_BATCH", "1")
-            .env("BIG_SEARCH_DAEMON_CONTENT_IDLE_MS", "100")
-            .env("BIG_SEARCH_META", "0")
-            .spawn()
-            .unwrap(),
-    );
-    assert!(wait_socket(&sock), "daemon never bound socket");
+    let _d = sandbox.start_with(&[
+        ("BIG_SEARCH_DAEMON_CONTENT_BATCH", "1"),
+        ("BIG_SEARCH_DAEMON_CONTENT_IDLE_MS", "100"),
+        ("BIG_SEARCH_META", "0"),
+    ]);
 
     assert!(
         await_content_result(
-            &home,
-            &xdg_storage_home,
-            &run,
-            "alpha-first-unique",
-            "first.md"
+            &sandbox.home,
+            &sandbox.data,
+            &sandbox.run,
+            "alpha",
+            "first.txt"
         ),
         "first content file was not indexed"
     );
     assert!(
         await_content_result(
-            &home,
-            &xdg_storage_home,
-            &run,
-            "beta-second-unique",
-            "second.md"
+            &sandbox.home,
+            &sandbox.data,
+            &sandbox.run,
+            "beta",
+            "second.txt"
         ),
         "second content file was not indexed by an idle follow-up batch"
     );
@@ -136,33 +114,24 @@ fn content_backfill_continues_past_batch() {
 
 #[test]
 fn departed_tree_leaves_every_index() {
-    let base = scratch::scratch_dir("bs-tree-gone");
-    let home = base.join("home");
-    let xdg_storage_home = base.join("data");
-    let run = base.join("run");
-    let outside = base.join("outside");
-    let docs = home.join("docs");
+    let sandbox = Sandbox::new("bs-tree-gone");
+    let outside = sandbox.base.join("outside");
+    let docs = sandbox.home.join("docs");
     for tree in ["deleted", "away", "moving"] {
         plant_tree(&docs.join(tree), tree);
     }
     std::fs::create_dir_all(&outside).unwrap();
-    std::fs::create_dir_all(&run).unwrap();
 
-    let sock = run.join("biglinux/indexd.sock");
-    let _d = KillOnDrop(
-        env_cmd(&["daemon"], &home, &xdg_storage_home, &run)
-            .env("BIG_SEARCH_DAEMON_CONTENT_IDLE_MS", "100")
-            .env("BIG_SEARCH_CONTENT_COOLDOWN_SECS", "0")
-            .env("BIG_SEARCH_META", "0")
-            .spawn()
-            .unwrap(),
-    );
-    assert!(wait_socket(&sock), "daemon never bound socket");
+    let _d = sandbox.start_with(&[
+        ("BIG_SEARCH_DAEMON_CONTENT_IDLE_MS", "100"),
+        ("BIG_SEARCH_CONTENT_COOLDOWN_SECS", "0"),
+        ("BIG_SEARCH_META", "0"),
+    ]);
     for tree in ["deleted", "away", "moving"] {
         let word = format!("{tree}worddeep");
         let file = format!("{tree}-deep.txt");
         assert!(
-            await_content_result(&home, &xdg_storage_home, &run, &word, &file),
+            await_content_result(&sandbox.home, &sandbox.data, &sandbox.run, &word, &file),
             "{file} was not indexed"
         );
     }
@@ -173,17 +142,22 @@ fn departed_tree_leaves_every_index() {
     std::fs::rename(docs.join("moving"), docs.join("moved")).unwrap();
 
     for tree in ["deleted", "away", "moving"] {
-        assert_tree_gone(&sock, &xdg_storage_home, &docs.join(tree), tree);
+        assert_tree_gone(&sandbox.sock, &sandbox.data, &docs.join(tree), tree);
     }
     let settled = |check: &dyn Fn() -> bool| settles_within(SETTLE, check);
     let moved = docs.join("moved");
     let deep = moved.join("deep/moving-deep.txt").display().to_string();
     assert!(
-        settled(&|| query_paths(&sock, "list", "", &moved).1.contains(&deep)),
+        settled(&|| query_paths(&sandbox.sock, "list", "", &moved)
+            .1
+            .contains(&deep)),
         "the moved tree is not catalogued under its new path"
     );
     assert!(
-        settled(&|| query_paths(&sock, "content", "movingworddeep", &home).1 == [deep.clone()]),
+        settled(
+            &|| query_paths(&sandbox.sock, "content", "movingworddeep", &sandbox.home).1
+                == [deep.clone()]
+        ),
         "the moved tree is not searchable by content under its new path"
     );
 }
@@ -205,25 +179,17 @@ fn plant_tree(dir: &Path, tree: &str) {
 /// A running daemon's profile decides over the command's own.
 #[test]
 fn content_off_named() {
-    let base = scratch::scratch_dir("bs-content-off");
-    let home = base.join("home");
-    let xdg_storage_home = base.join("data");
-    let run = base.join("run");
-    std::fs::create_dir_all(home.join("docs")).unwrap();
-    std::fs::create_dir_all(&run).unwrap();
-    std::fs::write(home.join("docs/conf.txt"), "alpha").unwrap();
-    let reindex = env_cmd(
-        &["reindex", home.to_str().unwrap()],
-        &home,
-        &xdg_storage_home,
-        &run,
-    )
-    .env("BIG_SEARCH_NAMES_ONLY", "1")
-    .status()
-    .unwrap();
+    let sandbox = Sandbox::new("bs-content-off");
+    std::fs::write(sandbox.home.join("docs/conf.txt"), "alpha").unwrap();
+    let reindex = sandbox
+        .command(&["reindex", sandbox.home.to_str().unwrap()])
+        .env("BIG_SEARCH_NAMES_ONLY", "1")
+        .status()
+        .unwrap();
     assert!(reindex.success());
     let content_search = |names_only: &str| {
-        let output = env_cmd(&["content", "alpha"], &home, &xdg_storage_home, &run)
+        let output = sandbox
+            .command(&["content", "alpha"])
             .env("BIG_SEARCH_NAMES_ONLY", names_only)
             .output()
             .unwrap();
@@ -233,14 +199,7 @@ fn content_off_named() {
     assert!(content_search("1"), "no daemon, names only");
     assert!(!content_search("0"), "no daemon, content on");
 
-    let sock = run.join("biglinux/indexd.sock");
-    let _d = KillOnDrop(
-        env_cmd(&["daemon"], &home, &xdg_storage_home, &run)
-            .env("BIG_SEARCH_NAMES_ONLY", "1")
-            .spawn()
-            .unwrap(),
-    );
-    assert!(wait_socket(&sock), "daemon never bound socket");
+    let _d = sandbox.start_with(&[("BIG_SEARCH_NAMES_ONLY", "1")]);
     assert!(content_search("0"), "names-only daemon");
 }
 
@@ -250,30 +209,19 @@ fn pair_cmd(cmd: &str, src: &Path, dst: &Path) -> serde_json::Value {
 
 #[test]
 fn client_symlink_out_refused() {
-    let base = scratch::scratch_dir("bs-client-link");
-    let home = base.join("home");
-    let xdg_storage_home = base.join("data");
-    let run = base.join("run");
-    let outside = base.join("outside");
-    std::fs::create_dir_all(home.join("docs")).unwrap();
+    let sandbox = Sandbox::new("bs-client-link");
+    let outside = sandbox.base.join("outside");
     std::fs::create_dir_all(&outside).unwrap();
-    std::fs::create_dir_all(&run).unwrap();
     std::fs::write(outside.join("secret.txt"), "s").unwrap();
-    std::os::unix::fs::symlink(&outside, home.join("docs/link")).unwrap();
-    let sock = run.join("biglinux/indexd.sock");
-    let _d = KillOnDrop(
-        env_cmd(&["daemon"], &home, &xdg_storage_home, &run)
-            .spawn()
-            .unwrap(),
-    );
-    assert!(wait_socket(&sock), "daemon never bound socket");
-    let docs = home.join("docs").display().to_string();
+    std::os::unix::fs::symlink(&outside, sandbox.home.join("docs/link")).unwrap();
+    let _d = sandbox.start();
+    let docs = sandbox.home.join("docs").display().to_string();
     let spelled = |text: String| PathBuf::from(text);
     // The text tells this refusal from a later failure, such as a disk that
     // keeps no versions.
     let not_searched = Some("not in a searched folder");
     assert_answers(
-        &sock,
+        &sandbox.sock,
         &[
             (
                 path_cmd("reindex", &spelled(format!("{docs}/link/"))),
@@ -572,14 +520,10 @@ fn work_tree_documents_left_to_git() {
 /// A burst of changes must cost no CPU time at normal priority.
 #[test]
 fn inotify_reader_runs_idle() {
-    let base = scratch::scratch_dir("bs-priority");
-    let home = base.join("home");
-    let xdg_storage_home = base.join("data");
-    let run = base.join("run");
-    std::fs::create_dir_all(home.join("docs")).unwrap();
-    std::fs::create_dir_all(&run).unwrap();
+    let sandbox = Sandbox::new("bs-priority");
     let daemon = KillOnDrop(
-        env_cmd(&["daemon"], &home, &xdg_storage_home, &run)
+        sandbox
+            .command(&["daemon"])
             .env_remove("BIG_SEARCH_KEEP_PRIORITY")
             .spawn()
             .unwrap(),
@@ -588,7 +532,7 @@ fn inotify_reader_runs_idle() {
     // The socket is bound once every watch of a source and of an index folder
     // exists, without waiting for the walk.
     assert!(
-        wait_socket(&run.join("biglinux/indexd.sock")),
+        wait_socket(&sandbox.run.join("biglinux/indexd.sock")),
         "the daemon did not bind its socket"
     );
     let watcher = || {
@@ -598,10 +542,10 @@ fn inotify_reader_runs_idle() {
     };
     assert!(
         settles(|| watcher() == Some(libc::SCHED_IDLE)),
-        "the indexer does not run idle: {:?}",
+        "the indexer does not sandbox.run idle: {:?}",
         watcher()
     );
-    let data_folder = xdg_storage_home.join("big-search");
+    let data_folder = sandbox.data.join("big-search");
     let index_folders = [data_folder.join("index"), data_folder.join("content-index")];
     // A thread leaves the list while it handles an event.
     let policies = || {
@@ -749,7 +693,6 @@ fn disk_requests(matrix: &PathMatrix) {
     let created = |folder: &str| path_cmd("register_created", &file(folder));
     let leads_to = file("other").display().to_string();
     let not_searched = Some("not in a searched folder");
-    let no_source = Some("outside the configured sources");
     assert_answers(
         &matrix.sock,
         &[
@@ -775,8 +718,8 @@ fn disk_requests(matrix: &PathMatrix) {
             (created("old"), None),
             (created("gone"), None),
             (created("proj"), None),
-            (created("out"), no_source),
-            (created("dangling"), no_source),
+            (created("out"), not_searched),
+            (created("dangling"), not_searched),
         ],
     );
     assert_eq!(
@@ -794,7 +737,7 @@ fn disk_requests(matrix: &PathMatrix) {
 /// The file made is keyed inside the source; the one it came from may be anywhere.
 fn origin_requests(matrix: &PathMatrix) {
     let file = |folder: &str| matrix.file(folder);
-    let no_source = Some("outside the configured sources");
+    let not_searched = Some("not in a searched folder");
     let pair = |cmd: &str, src: &Path, dst: &str| pair_cmd(cmd, src, &matrix.docs.join(dst));
     assert_answers(
         &matrix.sock,
@@ -812,16 +755,19 @@ fn origin_requests(matrix: &PathMatrix) {
                 pair("register_copy", Path::new("a.txt"), "real/c.txt"),
                 Some("relative"),
             ),
-            (pair("register_copy", &file("real"), "out/c.txt"), no_source),
+            (
+                pair("register_copy", &file("real"), "out/c.txt"),
+                not_searched,
+            ),
             (pair("register_move", &file("gone"), "proj/m.txt"), None),
             (
                 pair("register_move", &file("real"), "dangling/m.txt"),
-                no_source,
+                not_searched,
             ),
             (pair("register_derived", &file("proj"), "gone/d.txt"), None),
             (
                 pair("register_derived", &file("real"), "out/d.txt"),
-                no_source,
+                not_searched,
             ),
         ],
     );
@@ -862,10 +808,7 @@ fn source_root_replaced(matrix: &PathMatrix, other: &[i64]) {
         &[
             (path_cmd("reindex", &matrix.docs.join("real")), not_searched),
             (path_cmd("save_version", &real), not_searched),
-            (
-                path_cmd("register_created", &real),
-                Some("outside the configured sources"),
-            ),
+            (path_cmd("register_created", &real), not_searched),
         ],
     );
     // Its state on disk is out of reach, so it is listed too.

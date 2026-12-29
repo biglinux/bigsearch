@@ -175,15 +175,15 @@ fn missing_catalogue_lists_nothing() {
             .unwrap(),
         (0, Vec::new())
     );
-    let _ = std::fs::remove_dir_all(&dir);
-    let missing = CatalogueReader::new(&dir.join("state.sqlite"));
+    let nowhere = dir.join("nowhere");
+    let missing = CatalogueReader::new(&nowhere.join("state.sqlite"));
     assert_eq!(
         missing
             .list(&Filter::default(), ListOrder::Newest, 0, 10)
             .unwrap(),
         (0, Vec::new())
     );
-    assert!(!dir.exists(), "a reader must not create the database");
+    assert!(!nowhere.exists(), "a reader must not create the database");
 }
 
 #[test]

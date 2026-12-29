@@ -177,7 +177,6 @@ fn ignored_parent_and_worktree_exclude() {
     let report = repo_ignored(&repo.join("cache/report.txt"), false);
     let secret = repo_ignored(&worktree.join("notes.secret"), false);
     let plain = repo_ignored(&worktree.join("notes.txt"), false);
-    let _ = std::fs::remove_dir_all(&base);
     assert!(report, "a file in an ignored folder came back");
     assert!(secret, "the worktree skipped the shared exclude file");
     assert!(!plain);
@@ -286,7 +285,6 @@ fn jj_repository_reads_its_gitignore() {
     let generated = repo_ignored(&repo.join("generated"), true);
     let inside = repo_ignored(&repo.join("generated/out.txt"), false);
     let kept = repo_ignored(&repo.join("kept.txt"), false);
-    let _ = std::fs::remove_dir_all(&base);
     assert!(
         generated && inside,
         "the jj repository's .gitignore was skipped"

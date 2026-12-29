@@ -226,8 +226,24 @@ impl Sandbox {
         env_cmd(args, &self.home, &self.data, &self.run)
     }
 
+    /// What the command prints, once it succeeds.
+    pub fn stdout_of(&self, args: &[&str]) -> String {
+        let output = self.command(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    pub fn reindex(&self) {
+        self.stdout_of(&["reindex", self.home.to_str().unwrap()]);
+    }
+
     pub fn start(&self) -> KillOnDrop {
-        let daemon = KillOnDrop(self.command(&["daemon"]).spawn().unwrap());
+        self.start_with(&[])
+    }
+
+    pub fn start_with(&self, env: &[(&str, &str)]) -> KillOnDrop {
+        let mut command = self.command(&["daemon"]);
+        let daemon = KillOnDrop(command.envs(env.iter().copied()).spawn().unwrap());
         assert!(wait_socket(&self.sock), "daemon never bound socket");
         daemon
     }

@@ -117,6 +117,7 @@ dependencies = [
  "gettext-rs",
  "libc",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -150,6 +151,7 @@ dependencies = [
  "signal-hook",
  "symphonia",
  "tantivy",
+ "tempfile",
  "unicode-normalization",
  "zip",
 ]
@@ -159,6 +161,7 @@ name = "big-search-config"
 version = "26.12.29"
 dependencies = [
  "serde",
+ "tempfile",
  "toml",
 ]
 

@@ -394,7 +394,6 @@ mod tests {
         script.extend(b"echo x\n".repeat(300_000));
         std::fs::write(&path, script).unwrap();
         let text = metadata_text(&path, true).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
         assert!(text.starts_with("document #!/bin/sh"), "{}", &text[..40]);
         assert_eq!(text.len(), 1 << 20);
     }
@@ -419,7 +418,6 @@ mod tests {
         std::fs::write(&path, "#!/bin/sh\necho segredo\n").unwrap();
         let with = metadata_text(&path, true).unwrap_or_default();
         let without = metadata_text(&path, false).unwrap_or_default();
-        let _ = std::fs::remove_dir_all(&dir);
         assert!(with.contains("segredo"), "{with:?}");
         assert_eq!(without, "document");
     }

@@ -39,7 +39,6 @@ fn full_width_inode_kept() {
         .unwrap()
         .recorded(folder)
         .unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(recorded, Some((0, inode)));
 }
 
@@ -396,7 +395,6 @@ fn persisted_changes_are_listed() {
     state.remove(Path::new("/x/old.txt"));
     state.persist().unwrap();
     let changes = state.take_changes();
-    let _ = std::fs::remove_dir_all(&dir);
 
     assert_eq!(changes.set, [PathBuf::from("/x/edited.txt")]);
     assert_eq!(changes.gone, [PathBuf::from("/x/old.txt")]);
@@ -416,7 +414,6 @@ fn many_changes_overflow_the_list() {
         state.persist().unwrap();
     }
     let changes = state.take_changes();
-    let _ = std::fs::remove_dir_all(&dir);
 
     assert!(changes.overflow);
     assert!(changes.set.is_empty());
@@ -435,7 +432,6 @@ fn removed_folder_is_flagged() {
     state.remove_tree(Path::new("/x/dir"));
     state.persist().unwrap();
     let changes = state.take_changes();
-    let _ = std::fs::remove_dir_all(&dir);
 
     assert!(changes.tree_removed);
     assert!(!changes.overflow);
@@ -449,7 +445,6 @@ fn only_the_name_namespace_lists_changes() {
     state.set(Path::new("/x/a.txt"), 1, 1);
     state.persist().unwrap();
     let changes = state.take_changes();
-    let _ = std::fs::remove_dir_all(&dir);
 
     assert!(changes.set.is_empty());
 }

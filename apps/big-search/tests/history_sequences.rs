@@ -15,7 +15,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, UNIX_EPOCH};
 
-use big_search::history::{History, Reason, SharedHistory, Support, Unavailable, check_kept_paths};
+use big_search::history::{History, Reason, SharedHistory, Unavailable, check_kept_paths};
 use big_search::sources::{self, normalized_client_path};
 use rusqlite::{Connection, params};
 
@@ -912,8 +912,8 @@ fn every_sequence_keeps_the_promises() {
         std::env::set_var("XDG_CONFIG_HOME", home.join("config"));
     }
     // Asked before the checks open the store, which an unsupported disk never gets.
-    let support = started().lock().support();
-    if let Support::Unavailable(reason) = support {
+    let unavailable = started().lock().unavailable();
+    if let Some(reason) = unavailable {
         assert!(
             matches!(
                 reason,

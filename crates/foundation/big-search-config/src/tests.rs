@@ -247,9 +247,9 @@ fn faults_name_unknown_settings() {
 /// unknown.
 #[test]
 fn dangling_link_is_an_error() {
-    let dir = scratch("dangling");
-    let link = dir.join("config.toml");
-    std::os::unix::fs::symlink(dir.join("away.toml"), &link).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let link = dir.path().join("config.toml");
+    std::os::unix::fs::symlink(dir.path().join("away.toml"), &link).unwrap();
     assert!(text_at(&link).is_err());
     let edit = edit_file(&link, |lines| {
         set_in_table(lines, "[defaults]", &[("content", "false")]);
@@ -258,17 +258,15 @@ fn dangling_link_is_an_error() {
     assert!(edit.is_err());
     seed(&link, "seeded").unwrap();
     assert!(link.is_symlink() && !link.exists());
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
 fn seed_keeps_existing_file() {
-    let dir = scratch("seed");
-    let file = dir.join("big-search/config.toml");
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("big-search/config.toml");
     seed(&file, "template").unwrap();
     seed(&file, "another").unwrap();
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "template");
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// A header quoted inside a multi-line string is text.
@@ -372,13 +370,12 @@ fn removal_keeps_other_comments() {
 #[test]
 fn mixed_file_ending_in_crlf_edited() {
     let original = "[origin]\r\nnote = \"\"\"a\nb\"\"\"\r\n[[source]]\r\npath = \"/mnt/disk\"\r\ncontent = true # keep\r\n";
-    let (dir, file) = scratch_file("mixed-crlf", original);
+    let (_dir, file) = scratch_file(original);
     edit_file(&file, |lines| {
         set_content_in(lines, Path::new("/mnt/disk"), Path::new("/home/p"), false).map(|_| ())
     })
     .unwrap();
     let text = std::fs::read_to_string(&file).unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
     assert!(text.contains("content = false      # keep\r\n"), "{text:?}");
     assert!(text.contains("\"\"\"a\nb\"\"\"\r\n"), "{text:?}");
 }
@@ -386,17 +383,16 @@ fn mixed_file_ending_in_crlf_edited() {
 #[test]
 fn no_op_edit_keeps_file() {
     use std::os::unix::fs::MetadataExt;
-    let (dir, file) = scratch_file("unchanged", "[[source]]\npath = \"/mnt/disk\"\n");
+    let (dir, file) = scratch_file("[[source]]\npath = \"/mnt/disk\"\n");
     let before = std::fs::metadata(&file).unwrap().ino();
     edit_file(&file, |lines| {
         add_source_to(lines, &SourceEntry::new("/mnt/disk"), Path::new("/home/p"))
     })
     .unwrap();
     let after = std::fs::metadata(&file).unwrap().ino();
-    let absent = dir.join("absent.toml");
+    let absent = dir.path().join("absent.toml");
     edit_file(&absent, |_| Ok(())).unwrap();
     let created = absent.exists();
-    std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(before, after, "an unchanged file was replaced");
     assert!(!created, "a change that changed nothing created the file");
 }
@@ -404,13 +400,12 @@ fn no_op_edit_keeps_file() {
 #[test]
 fn mixed_line_endings_kept() {
     let original = "[origin]\r\nnote = \"\"\"a\nb\"\"\"\n[[source]]\npath = \"/mnt/disk\"\n";
-    let (dir, file) = scratch_file("mixed", original);
+    let (_dir, file) = scratch_file(original);
     edit_file(&file, |lines| {
         add_source_to(lines, &SourceEntry::new("/mnt/new"), Path::new("/home/p"))
     })
     .unwrap();
     let text = std::fs::read_to_string(&file).unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
     assert!(
         text.starts_with("[origin]\r\nnote = \"\"\"a\nb\"\"\"\n"),
         "{text:?}"
@@ -512,30 +507,10 @@ fn folder_found_by_path_value() {
     assert_eq!(find_source(&lines, Path::new("/mnt/other")), None);
 }
 
-fn scratch(name: &str) -> PathBuf {
-    use std::os::unix::fs::DirBuilderExt;
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.subsec_nanos());
-    let dir = std::env::temp_dir().join(format!(
-        "big-search-config-{name}-{}-{nanos}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    // Created here and only here: a path someone else planted fails the test.
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&dir)
-        .expect("create a fresh scratch directory");
-    dir
-}
-
 #[test]
 fn unreadable_file_stays_untouched() {
-    let dir = scratch("unreadable");
-    let file = dir.join("config.toml");
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.toml");
     let latin1 = b"[[source]]\npath = \"/mnt/M\xfasica\"\n";
     std::fs::write(&file, latin1).unwrap();
     let result = edit_file(&file, |lines| {
@@ -544,15 +519,14 @@ fn unreadable_file_stays_untouched() {
     });
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
     assert_eq!(std::fs::read(&file).unwrap(), latin1);
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
 fn an_edit_keeps_mode_and_link() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = scratch("link");
-    let target = dir.join("dotfiles.toml");
-    let link = dir.join("config.toml");
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("dotfiles.toml");
+    let link = dir.path().join("config.toml");
     std::fs::write(&target, "[defaults]\ncontent = true\n").unwrap();
     std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
     std::os::unix::fs::symlink(&target, &link).unwrap();
@@ -574,7 +548,6 @@ fn an_edit_keeps_mode_and_link() {
             .defaults
             .content
     );
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -663,9 +636,9 @@ fn first_folder_keeps_home() {
     );
 }
 
-fn scratch_file(name: &str, text: &str) -> (PathBuf, PathBuf) {
-    let dir = scratch(name);
-    let file = dir.join("config.toml");
+fn scratch_file(text: &str) -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.toml");
     std::fs::write(&file, text).unwrap();
     (dir, file)
 }
@@ -675,12 +648,11 @@ fn scratch_file(name: &str, text: &str) -> (PathBuf, PathBuf) {
 #[test]
 fn broken_file_refuses_new_folder() {
     let original = "[[source]]\npath = \"/home/p\"\ncontent = = true\n";
-    let (dir, file) = scratch_file("broken", original);
+    let (_dir, file) = scratch_file(original);
     let result = edit_file(&file, |lines| {
         add_source_to(lines, &SourceEntry::new("/mnt/new"), Path::new("/home/p"))
     });
     let left = std::fs::read_to_string(&file).unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
     assert_eq!(left, original);
 }
@@ -689,21 +661,20 @@ fn broken_file_refuses_new_folder() {
 fn read_only_file_is_kept() {
     use std::os::unix::fs::PermissionsExt;
     let original = "[defaults]\ncontent = true\n";
-    let (dir, file) = scratch_file("read-only", original);
+    let (_dir, file) = scratch_file(original);
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
     let result = edit_file(&file, |lines| {
         set_in_table(lines, "[defaults]", &[("content", "false")]);
         Ok(())
     });
     let left = std::fs::read_to_string(&file).unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
     assert_eq!(left, original);
 }
 
 #[test]
 fn concurrent_writers_keep_both() {
-    let (dir, file) = scratch_file("concurrent", "[defaults]\n");
+    let (_dir, file) = scratch_file("[defaults]\n");
     let writers: Vec<_> = ["a", "b"]
         .into_iter()
         .map(|prefix| {
@@ -724,7 +695,6 @@ fn concurrent_writers_keep_both() {
         writer.join().unwrap();
     }
     let text = std::fs::read_to_string(&file).unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
     let table: toml::Table = toml::from_str(&text).unwrap();
     assert_eq!(table["defaults"].as_table().unwrap().len(), 80, "{text}");
 }
@@ -732,27 +702,25 @@ fn concurrent_writers_keep_both() {
 #[test]
 fn inline_table_edit_refused() {
     let original = "defaults = { content = true }\n";
-    let (dir, file) = scratch_file("inline", original);
+    let (_dir, file) = scratch_file(original);
     let refused = edit_file(&file, |lines| {
         set_in_table(lines, "[defaults]", &[("content", "false")]);
         Ok(())
     })
     .expect_err("a second [defaults] table is invalid TOML");
     let text = std::fs::read_to_string(&file).unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
     assert_eq!(text, original);
 }
 
 #[test]
 fn crlf_file_stays_crlf() {
-    let (dir, file) = scratch_file("crlf", "# mine\r\n[defaults]\r\ncontent = true\r\n");
+    let (_dir, file) = scratch_file("# mine\r\n[defaults]\r\ncontent = true\r\n");
     edit_file(&file, |lines| {
         set_in_table(lines, "[defaults]", &[("content", "false")]);
         Ok(())
     })
     .unwrap();
     let text = std::fs::read_to_string(&file).unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(text, "# mine\r\n[defaults]\r\ncontent = false\r\n");
 }

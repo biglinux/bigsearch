@@ -16,8 +16,8 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use big_search::history::{
-    History, HistoryEvent, Reason, SaveOutcome, SharedHistory, Support, Unavailable,
-    check_kept_paths, run_worker,
+    History, HistoryEvent, Reason, SaveOutcome, SharedHistory, Unavailable, check_kept_paths,
+    run_worker,
 };
 
 #[path = "../src/test_env.rs"]
@@ -112,8 +112,8 @@ fn open_with_a_first_version(home: &Path) -> Option<(SharedHistory, PathBuf)> {
     let history = SharedHistory::new(History::open(&big_search_config::FileHistory::default()));
     let kept = heard_save(&history, &document);
 
-    let support = history.lock().support();
-    if let Support::Unavailable(reason) = support {
+    let unavailable = history.lock().unavailable();
+    if let Some(reason) = unavailable {
         assert!(
             // A container's root is an overlay, as a live session's is; the service
             // keeps no versions in either.

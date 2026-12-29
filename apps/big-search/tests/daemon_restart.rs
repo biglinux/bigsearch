@@ -46,7 +46,6 @@ fn restart_watches_without_walking() {
         settles(|| sandbox.catalogued_size(&first) == Some(8)),
         "rescan did not read the file rewritten while stopped"
     );
-    let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
 #[test]
@@ -63,7 +62,6 @@ fn folder_made_while_stopped_is_watched() {
         settles(|| sandbox.name_hits("inside") == 1),
         "the folder made while stopped is not watched"
     );
-    let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
 /// `cp -a` and `rsync -a` set the folder's modification time back.
@@ -82,7 +80,6 @@ fn folder_time_set_back_caught_up() {
     let _daemon = sandbox.start();
     sandbox.await_docs_watched();
     assert_eq!(sandbox.name_hits("restored"), 1);
-    let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
 /// inotify follows a link; the walk never does.
@@ -113,7 +110,6 @@ fn symlinked_folder_left_alone() {
         query_paths(&sandbox.sock, "name", "stale", &sandbox.docs.join("linked")).0,
         0
     );
-    let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
 #[test]
@@ -139,7 +135,6 @@ fn unreadable_folder_keeps_the_record() {
     let _daemon = sandbox.start();
     sandbox.await_docs_watched();
     assert_eq!(sandbox.catalogued_size(&inside), Some(5));
-    let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
 /// A new analyzer leaves the content index empty at a start.
@@ -174,7 +169,6 @@ fn emptied_content_index_refilled() {
         found("note.md"),
         "the emptied content index was not filled again"
     );
-    let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
 /// Two empty folders can have the same time and size, so the inode tells them apart.
@@ -215,7 +209,6 @@ fn renamed_over_folder_relisted() {
         settles(|| sandbox.name_hits("plan") == 1),
         "the folder renamed into place is not watched"
     );
-    let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
 /// A failed lookup does not show that the files are gone.
@@ -271,7 +264,6 @@ fn unreadable_saved_folder_keeps_entries() {
         settles(|| sandbox.name_hits("arrived") == 1),
         "a folder below the unreadable one lost its watch"
     );
-    let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
 /// Gives a folder its mode back however the test ends, so it can be removed.
@@ -308,7 +300,6 @@ fn folder_made_readable_is_indexed() {
         settles(|| sandbox.name_hits("later") == 1),
         "the folder made readable is not watched"
     );
-    let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
 /// Another machine may have changed it without moving its folder times.
@@ -340,7 +331,6 @@ fn removable_source_walks_at_start() {
         settles(|| sandbox.catalogued_size(&first) == Some(8)),
         "the removable source was not walked at start"
     );
-    let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
 /// No walk can read the unplugged source until it is back.
@@ -426,7 +416,6 @@ fn removed_source_leaves_on_restart() {
         settles(|| catalogue_rows(&sandbox.data, "watch", &dropped) == 0),
         "the removed source is still in the saved folder list"
     );
-    let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
 /// A watched folder has a pass of its own, so its parent's does not walk it.
@@ -453,7 +442,6 @@ fn catch_up_skips_watched_subtrees() {
     sandbox.await_docs_watched();
     assert_eq!(sandbox.name_hits("added"), 1);
     assert_eq!(sandbox.catalogued_size(&inner), Some(5));
-    let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
 #[test]
@@ -484,7 +472,6 @@ fn swapped_folder_leaves_no_ghosts() {
             .catalogued_size(&proj.join("sub/fresh.txt"))
             .is_some()
     );
-    let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
 /// Only what is hidden below the source is out of scope.
@@ -512,7 +499,6 @@ fn hidden_source_keeps_its_files() {
         "the file added while stopped was not found"
     );
     assert_eq!(sandbox.catalogued_size(&kept), Some(5));
-    let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
 #[test]
@@ -539,7 +525,6 @@ fn global_git_ignore_change_walks() {
         None,
         "the newly ignored file is still catalogued"
     );
-    let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
 #[test]
@@ -566,7 +551,6 @@ fn folder_turned_file_leaves_no_ghosts() {
         0
     );
     assert_eq!(sandbox.catalogued_size(&sub), Some(1));
-    let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
 /// The root itself is never a catalogue entry.
@@ -590,7 +574,6 @@ fn recreated_root_leaves_no_ghosts() {
     assert_eq!(sandbox.catalogued_size(&first), None);
     assert!(sandbox.catalogued_size(&fresh).is_some());
     assert_eq!(sandbox.catalogued_size(&sandbox.home), None);
-    let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
 /// A kill between the two saves leaves a folder listed but not catalogued.
@@ -616,7 +599,6 @@ fn listed_uncataloged_folder_is_walked() {
     let _daemon = sandbox.start();
     sandbox.await_docs_watched();
     assert_eq!(sandbox.catalogued_size(&inner), Some(5));
-    let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
 #[test]
@@ -664,7 +646,6 @@ fn browser_downloads_read_when_allowed() {
     let _daemon = sandbox.start();
     assert!(sandbox.await_idle(), "the second start never finished");
     assert_eq!(origin()["source_domain"], "files.example.org");
-    let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
 /// A database that cannot be opened, as on a full disk, must not cost the names.
