@@ -1,6 +1,5 @@
 //! Tantivy indexes: a compact name index (`path`, `name`, `source`) and a
 //! separate content index (`path`, `body`).
-use crate::catalogue::State;
 use crate::cjk_tokenizer::CjkFriendlyTokenizer;
 use crate::settings::{ContentIndexMode, ResolvedContentIndexMode};
 use anyhow::{Context, Result};
@@ -34,9 +33,6 @@ pub const BODY_QUERY: &str = "body_query";
 const BACKGROUND_WRITER_BYTES: usize = 15 << 20;
 const BULK_WRITER_BYTES: usize = 32 << 20;
 const LOW_MEMORY_BULK_WRITER_BYTES: usize = 16 << 20;
-const MAX_INDEX_TO_STATE_EXTRA_PERCENT: u64 = 20;
-const MAX_INDEX_TO_STATE_SURPLUS: u64 = 10_000;
-const MIN_REPAIRABLE_NAME_DEFICIT: u64 = 1_000;
 
 /// Posting detail for a new content index. An explicit mode that differs from
 /// the stored one recreates the content index at the next writer open; `auto`
@@ -840,63 +836,6 @@ pub(crate) fn for_each_indexed_path(
         }
     }
     Ok(())
-}
-
-pub fn max_repairable_name_deficit(cached_paths: u64) -> u64 {
-    cached_paths
-        .saturating_div(100)
-        .max(MIN_REPAIRABLE_NAME_DEFICIT)
-}
-
-/// Adds back the name documents of catalogued paths the index lost, and
-/// returns how many.
-///
-/// # Errors
-///
-/// Returns an error when the index or the catalogue cannot be read or written.
-pub fn repair_deflated_against_state(index: &Index, state: &mut State) -> Result<u64> {
-    let f = fields(index)?;
-    state.begin_scan()?;
-    for_each_indexed_path(index, |path| state.mark_seen(path, None))?;
-
-    let mut writer = bulk_writer(index)?;
-    let mut repaired = 0u64;
-    let mut after: Option<String> = None;
-    loop {
-        let missing = state.unseen_paths_after(after.as_deref(), 2048)?;
-        if missing.is_empty() {
-            break;
-        }
-        after = missing
-            .last()
-            .map(|path| path.to_string_lossy().into_owned());
-        for path in missing {
-            crate::scan::add_name_only(&writer, &f, &path, None)?;
-            repaired = repaired.saturating_add(1);
-        }
-    }
-    writer.commit().context("commit repaired name index")?;
-    Ok(repaired)
-}
-
-pub fn is_inflated_document_count(indexed_documents: u64, cached_paths: u64) -> bool {
-    if cached_paths == 0 {
-        return indexed_documents > 0;
-    }
-    let allowed_surplus = cached_paths
-        .saturating_mul(MAX_INDEX_TO_STATE_EXTRA_PERCENT)
-        .saturating_div(100)
-        .max(MAX_INDEX_TO_STATE_SURPLUS);
-    indexed_documents > cached_paths.saturating_add(allowed_surplus)
-}
-
-pub fn is_deflated_document_count(indexed_documents: u64, cached_paths: u64) -> bool {
-    cached_paths > indexed_documents
-}
-
-pub fn is_divergent_document_count(indexed_documents: u64, cached_paths: u64) -> bool {
-    is_inflated_document_count(indexed_documents, cached_paths)
-        || is_deflated_document_count(indexed_documents, cached_paths)
 }
 
 #[cfg(test)]

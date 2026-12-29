@@ -5,8 +5,8 @@
 //! - `config`, `settings`: data and runtime paths; the configured sources and policy.
 //! - `sqlite`, `epoch`: how the stores are opened, and the times they keep.
 //! - `scan`, `scan_roots`, `watch`, `mounts`: walking the sources and following changes.
-//! - `index`, `nosync_dir`, `catalogue`: the tantivy indexes and the state they are
-//!   checked against.
+//! - `index`, `nosync_dir`, `catalogue`, `recovery`: the tantivy indexes, the state
+//!   they are checked against, and how the two are brought back in line.
 //! - `content`, `extract`, `extract_pdf`, `extract_mail`,
 //!   `extract_rtf`, `prominent`, `meta`, `mime`: reading what files say.
 //! - `fold`: the one form names, pages and content words are compared in.
@@ -38,6 +38,7 @@ mod nosync_dir;
 pub mod origin;
 pub mod prominent;
 pub mod query;
+pub mod recovery;
 pub mod scan;
 pub mod scan_roots;
 pub mod settings;

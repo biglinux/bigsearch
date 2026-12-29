@@ -3,7 +3,7 @@
 //! Both indexes are a cache derived from the filesystem, so the worst a forced
 //! reboot can cost is documents whose commits did not reach the disk. The next
 //! start re-adds name documents the catalogue still lists
-//! (`index::repair_deflated_against_state`); `big-search rebuild` re-indexes
+//! (`recovery::match_name_index`); `big-search rebuild` re-indexes
 //! everything else. Paying `fsync` to avoid that costs far more than the work
 //! it saves: tantivy issues two per commit (the `meta.json` temporary at
 //! `MmapDirectory::atomic_write`, then the index directory at

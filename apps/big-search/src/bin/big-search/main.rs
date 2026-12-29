@@ -1,10 +1,13 @@
 //! big-search: lean unprivileged search of file names and contents, kept current by watching the disk.
 //!
-//! `config_cmd` serves `config`; `index_cmd` serves `reindex` and `daemon`.
+//! `config_cmd` serves `config`, `reindex_cmd` serves `reindex`, `daemon` the service;
+//! `index_lock` keeps the last two from writing at once.
 mod arguments;
 mod color;
 mod config_cmd;
-mod index_cmd;
+mod daemon;
+mod index_lock;
+mod reindex_cmd;
 
 use arguments::{
     COUNT_OPTIONS, LIST_OPTIONS, SEARCH_OPTIONS, Search, UsageError, no_operands, operands,
@@ -12,19 +15,17 @@ use arguments::{
 };
 use big_indexd_client::{CANDIDATE_CEILING, Client, ClientError, MAX_QUERY_CHARS, Mode};
 use big_search::{
-    catalogue, config, content, epoch, extract, index, ipc, mounts, origin, query, scan, settings,
-    terminal_text, throttle, watch,
+    catalogue, config, epoch, extract, index, origin, query, settings, terminal_text,
 };
 use color::{bold, dim, green, print_note, yellow};
 use config_cmd::{cmd_config, format_bytes};
-use index_cmd::{cmd_daemon, cmd_reindex};
+use daemon::cmd_daemon;
+use reindex_cmd::cmd_reindex;
 
 use anyhow::{Context, Result};
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
-use std::sync::atomic::Ordering;
-use std::time::Instant;
 
 const USAGE: &str = "\
 big-search: fast local search of file names and contents

@@ -52,14 +52,6 @@ fn compacts_after_a_tenth_changes() {
 }
 
 #[test]
-fn inflated_count_allows_small_drift() {
-    assert!(!is_inflated_document_count(0, 0));
-    assert!(is_inflated_document_count(1, 0));
-    assert!(!is_inflated_document_count(120_000, 100_000));
-    assert!(is_inflated_document_count(120_001, 100_000));
-}
-
-#[test]
 fn schema_avoids_position_indexing() {
     let schema = build_name_schema();
     let path = schema.get_field("path").unwrap();
@@ -326,45 +318,4 @@ fn unreadable_index_is_recreated() {
     std::os::unix::fs::symlink("/proc/self/mem", &meta).unwrap();
     let index = open_or_create(&dir).unwrap();
     assert_eq!(document_count(&index.reader().unwrap()), 0);
-}
-
-#[test]
-fn deflated_index_repair_adds_missing_paths() {
-    let dir = crate::test_env::scratch_dir("bs-index-repair");
-
-    let index = open_or_create(&dir.join("idx")).unwrap();
-    let f = fields(&index).unwrap();
-    let mut writer = bulk_writer(&index).unwrap();
-    crate::scan::add_name_only(&writer, &f, Path::new("/catalog/keep-alpha.txt"), None).unwrap();
-    writer.commit().unwrap();
-    drop(writer);
-
-    let mut state =
-        State::open(&dir.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
-    state.set(Path::new("/catalog/keep-alpha.txt"), 10, 1);
-    state.set(Path::new("/catalog/missing-beta.txt"), 20, 2);
-    state.set(Path::new("/catalog/missing-gamma.txt"), 30, 3);
-    state.persist().unwrap();
-    let mut state =
-        State::open(&dir.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
-
-    assert_eq!(
-        repair_deflated_against_state(&index, &mut state).unwrap(),
-        2
-    );
-    assert_eq!(
-        document_count(&index.reader().unwrap()),
-        state.count().unwrap() as u64
-    );
-    assert_eq!(
-        crate::query::search(
-            &index.reader().unwrap(),
-            "alpha",
-            &big_indexd_client::Filter::default(),
-            10
-        )
-        .unwrap()[0]
-            .path,
-        "/catalog/keep-alpha.txt"
-    );
 }

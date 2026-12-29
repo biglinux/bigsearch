@@ -9,10 +9,6 @@ publish.workspace = true
 repository.workspace = true
 workspace = "../.."
 
-[[bin]]
-name = "big-search"
-path = "src/main.rs"
-
 [dependencies]
 anyhow = { version = "1.0.103" }
 big-indexd-client = { path = "../../crates/foundation/big-indexd-client" }

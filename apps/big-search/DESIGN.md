@@ -91,7 +91,8 @@ A query never waits for extraction, and indexing yields the CPU to queries
 | `throttle.rs` | background priority, the indexer's cgroup, backfill pacing |
 | `history.rs`, `origin.rs`, `browser_downloads.rs` | earlier versions and where a file came from |
 | `settings.rs`, `config.rs` | configuration and XDG paths |
-| `index_cmd.rs`, `config_cmd.rs` | the `daemon` and `reindex` commands, which hold the index writers; the `config` command |
+| `recovery.rs` | bringing the indexes and the catalogue back in line after a crash |
+| `bin/big-search/` | the command line: `daemon.rs` and `daemon/startup.rs`, `reindex_cmd.rs`, `config_cmd.rs`; `index_lock.rs` lets one process write the indexes |
 
 ## 3. Indexes
 
@@ -128,7 +129,7 @@ the daemon never calls `fsync` on the indexes (`nosync_dir.rs`). The worst a
 forced reboot costs is documents whose commits did not reach the disk. Each
 start compares the name index's document count with the catalogue's. A
 deficit of up to 1 % of the catalogue (at least 1000 documents) re-adds the
-missing name documents (`index::repair_deflated_against_state`); a larger
+missing name documents (`recovery::match_name_index`); a larger
 deficit, or a surplus past 20 % (at least 10,000), recreates the name index and
 clears the catalogue, so the start walks every folder. A stale or missing
 document whose catalogue row is current, a content document included, needs
