@@ -165,11 +165,7 @@ pub(crate) fn parse_search(tokens: &[String], accepted: &[&str]) -> Result<Searc
         };
         match option {
             "-n" | "--limit" => {
-                let count = value("a number")?;
-                let count = count
-                    .parse()
-                    .map_err(|_| usage_error(format!("{option} needs a number, not {count}")))?;
-                search.limit = Some(count);
+                search.limit = Some(count(option, value("a number")?)?);
             }
             "--under" => search.under = Some(folder_from_cwd(value("a folder")?)),
             "-e" | "--ext" => {
@@ -194,6 +190,12 @@ pub(crate) fn parse_search(tokens: &[String], accepted: &[&str]) -> Result<Searc
     }
     search.query = words.join(" ");
     Ok(search)
+}
+
+fn count(option: &str, value: &str) -> Result<usize> {
+    value
+        .parse()
+        .map_err(|_| usage_error(format!("{option} needs a number, not {value}")))
 }
 
 /// `dir` as an absolute folder, `..` dropping the component before it as `cd`

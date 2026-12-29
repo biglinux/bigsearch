@@ -313,13 +313,15 @@ impl Connection {
         let history = &self.server.history;
         match body {
             RequestBody::Query(request) => self.query(&request),
-            RequestBody::Origin(request) => match self.origins.origin(Path::new(&request.path)) {
-                Ok(origin) => Reply::Origin {
-                    v: PROTOCOL_VERSION,
-                    origin,
-                },
-                Err(e) => failure(format!("origins cannot be read: {e:#}")),
-            },
+            RequestBody::Origin(request) => {
+                match self.origins.provenance_of(Path::new(&request.path)) {
+                    Ok(origin) => Reply::Origin {
+                        v: PROTOCOL_VERSION,
+                        origin,
+                    },
+                    Err(e) => failure(format!("origins cannot be read: {e:#}")),
+                }
+            }
             RequestBody::RegisterCopy(request) => {
                 register_pair(origin::OriginWriter::register_copy, &request)
             }

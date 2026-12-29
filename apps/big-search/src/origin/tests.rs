@@ -27,7 +27,7 @@ fn newer_format_left_untouched() {
     for refused in [
         OriginWriter::open(db.clone()).map(drop),
         OriginReader::new(db.clone())
-            .origin(Path::new("/any"))
+            .provenance_of(Path::new("/any"))
             .map(drop),
         forget_all(&db),
     ] {
@@ -122,7 +122,7 @@ fn fresh_store_has_no_origin() {
     let _writer = OriginWriter::open(db.clone()).unwrap();
     assert!(
         OriginReader::new(db.clone())
-            .origin(Path::new("/missing"))
+            .provenance_of(Path::new("/missing"))
             .unwrap()
             .is_none()
     );

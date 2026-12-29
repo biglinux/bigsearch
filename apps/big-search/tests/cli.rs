@@ -499,7 +499,7 @@ fn text_after_dashes_taken_literally() {
 }
 
 #[test]
-fn argument_not_utf8_refused() {
+fn undecodable_argument_refused() {
     use std::os::unix::ffi::OsStrExt;
     let base = scratch::scratch_dir("bs-cli-bytes");
     let (home, data) = (base.join("home"), base.join("data"));

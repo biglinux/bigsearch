@@ -93,34 +93,13 @@ pub(super) fn cmd_daemon() -> Result<()> {
         Some(how) => log::info!("indexing runs in its own cgroup ({how})"),
         None => log::info!("indexing shares the service's cgroup (no cgroup delegated)"),
     }
-    // One reading for the walk and the mount watch: a source that comes between two
-    // would be in neither.
-    let available = sources::available();
-    let started: Vec<PathBuf> = available.iter().map(|s| s.path.clone()).collect();
-    // Read before the walk starts: a disk mounted during the walk then differs and
-    // starts a rescan.
-    let mounts = mounts::MountTable::open().and_then(|mut table| {
-        let points = table.points()?;
-        Ok((table, points))
-    });
-    spawn_watcher(
+    follow_sources(
         &index,
         &content_index,
         (commands.clone(), rx),
-        Arc::clone(&status),
+        &status,
         &history,
-        available,
     )?;
-    match mounts {
-        Ok((table, points)) => spawn_mount_watch(
-            commands.clone(),
-            Arc::clone(&status),
-            started,
-            table,
-            points,
-        ),
-        Err(e) => log::warn!("mounts are not followed: {e}"),
-    }
 
     let (names, contents) = open_query_readers()?;
     let server = ipc::Server {
@@ -133,6 +112,42 @@ pub(super) fn cmd_daemon() -> Result<()> {
         history,
     };
     server.serve(&socket_path)
+}
+
+/// Start the watcher over the sources that are here, and the watch for those that come
+/// and go.
+fn follow_sources(
+    index: &Index,
+    content_index: &Index,
+    (commands, rx): (Sender<WatchMessage>, Receiver<WatchMessage>),
+    status: &Arc<DaemonStatus>,
+    history: &SharedHistory,
+) -> Result<()> {
+    // One reading for the walk and the mount watch: a source that comes between two
+    // would be in neither.
+    let available = sources::available();
+    let started: Vec<PathBuf> = available.iter().map(|s| s.path.clone()).collect();
+    // Read before the walk starts: a disk mounted during the walk then differs and
+    // starts a rescan.
+    let mounts = mounts::MountTable::open().and_then(|mut table| {
+        let points = table.points()?;
+        Ok((table, points))
+    });
+    spawn_watcher(
+        index,
+        content_index,
+        (commands.clone(), rx),
+        Arc::clone(status),
+        history,
+        available,
+    )?;
+    match mounts {
+        Ok((table, points)) => {
+            spawn_mount_watch(commands, Arc::clone(status), started, table, points);
+        }
+        Err(e) => log::warn!("mounts are not followed: {e}"),
+    }
+    Ok(())
 }
 
 /// Exit status asking systemd for a restart (`RestartForceExitStatus=`).

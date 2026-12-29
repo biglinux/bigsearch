@@ -24,16 +24,8 @@ pub(super) fn cmd_reindex(tokens: &[String]) -> Result<()> {
         "another reindex is running, or the service is starting; try again when it is done",
     )?;
     settings::log_faults();
-    // Resolved before anything is deleted: a mistyped or unreadable root must not empty
-    // the index, and a relative one would store paths only this folder can read.
-    let explicit_roots = roots
-        .into_iter()
-        .map(|root| {
-            let folder = std::fs::canonicalize(root).with_context(|| format!("reindex {root}"))?;
-            std::fs::read_dir(&folder).with_context(|| format!("reindex {root}"))?;
-            Ok(folder)
-        })
-        .collect::<Result<Vec<PathBuf>>>()?;
+    // Before anything is deleted: a mistyped or unreadable root must not empty the index.
+    let explicit_roots = readable_folders(&roots)?;
     throttle::lower_priority();
     // The reindex needs neither file, so one that cannot be written costs a warning.
     for (name, seeded) in [
@@ -72,20 +64,37 @@ pub(super) fn cmd_reindex(tokens: &[String]) -> Result<()> {
         "indexed {names} names in {:.2}s",
         started.elapsed().as_secs_f64()
     );
-    let files_read = if settings::content_index_enabled() {
-        if rebuild_content_from_state {
-            content::clear_content_state(&[])?;
-        }
-        let indexed = content::index_pending_catalog(&content_index)?;
-        index::mark_content_state_synced(&paths::content_index_dir())?;
-        indexed
-    } else {
-        recovery::clear_content(&content_index)?;
-        0
-    };
+    let files_read = read_content(&content_index, rebuild_content_from_state)?;
     state.persist()?;
     print_reindex_summary(started, files_read);
     Ok(())
+}
+
+/// Resolved, since a relative root would store paths only this folder can read.
+fn readable_folders(roots: &[&str]) -> Result<Vec<PathBuf>> {
+    let readable = |root: &&str| {
+        let folder = std::fs::canonicalize(root)?;
+        std::fs::read_dir(&folder)?;
+        Ok::<_, std::io::Error>(folder)
+    };
+    roots
+        .iter()
+        .map(|root| readable(root).with_context(|| format!("reindex {root}")))
+        .collect()
+}
+
+/// Returns how many files were read; none where only names are indexed.
+fn read_content(content_index: &Index, rebuild_from_state: bool) -> Result<u64> {
+    if !settings::content_index_enabled() {
+        recovery::clear_content(content_index)?;
+        return Ok(0);
+    }
+    if rebuild_from_state {
+        content::clear_content_state(&[])?;
+    }
+    let files_read = content::index_pending_catalog(content_index)?;
+    index::mark_content_state_synced(&paths::content_index_dir())?;
+    Ok(files_read)
 }
 
 fn print_reindex_summary(started: Instant, files_read: u64) {

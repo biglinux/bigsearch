@@ -261,18 +261,7 @@ fn cmd_status() -> Result<()> {
         status.activity
     );
     if status.version != env!("CARGO_PKG_VERSION") {
-        let running = if status.version.is_empty() {
-            "an older version".to_string()
-        } else {
-            format!("version {}", terminal_text(&status.version))
-        };
-        println!(
-            "{}",
-            yellow(&format!(
-                "the running service is {running} and this command is {}; `systemctl --user restart big-search` runs the installed one",
-                env!("CARGO_PKG_VERSION")
-            ))
-        );
+        warn_of_other_version(&status.version);
     }
     if status.activity == "failed" {
         println!(
@@ -316,6 +305,22 @@ fn cmd_status() -> Result<()> {
     Ok(())
 }
 
+/// `running` is empty from a service too old to say its version.
+fn warn_of_other_version(running: &str) {
+    let running = if running.is_empty() {
+        "an older version".to_string()
+    } else {
+        format!("version {}", terminal_text(running))
+    };
+    println!(
+        "{}",
+        yellow(&format!(
+            "the running service is {running} and this command is {}; `systemctl --user restart big-search` runs the installed one",
+            env!("CARGO_PKG_VERSION")
+        ))
+    );
+}
+
 fn cmd_capabilities() -> Result<()> {
     let status = daemon_client()?.status().map_err(daemon_error)?;
     for capability in status.capabilities {
@@ -330,7 +335,7 @@ fn cmd_origin(tokens: &[String]) -> Result<()> {
     let origin = match daemon_client()?.origin(&asked) {
         Ok(origin) => origin,
         Err(ClientError::Io(_)) => {
-            origin::OriginReader::new(paths::origin_db_path()).origin(Path::new(&asked))?
+            origin::OriginReader::new(paths::origin_db_path()).provenance_of(Path::new(&asked))?
         }
         Err(error) => return Err(daemon_error(error)),
     };

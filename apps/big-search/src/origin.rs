@@ -408,7 +408,7 @@ impl OriginReader {
 
     /// Where the file at `path` came from; `None` when nothing is recorded or
     /// origins are turned off.
-    pub fn origin(&self, path: &Path) -> Result<Option<OriginProvenance>> {
+    pub fn provenance_of(&self, path: &Path) -> Result<Option<OriginProvenance>> {
         if !settings().enabled {
             return Ok(None);
         }

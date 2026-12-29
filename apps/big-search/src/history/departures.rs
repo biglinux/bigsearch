@@ -7,7 +7,7 @@ use super::store::{
     BEHIND_LINK, Kept, follow_renames, kept_at, kept_under, park, path_after_rename,
 };
 use anyhow::Result;
-use rusqlite::params;
+use rusqlite::{Connection, params};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -17,6 +17,67 @@ pub(super) struct Departure {
     /// What was heard leaving: the document or a folder above it.
     pub(super) left: PathBuf,
     pub(super) heard: Instant,
+}
+
+/// The rows kept at `from` or below it: their id, their path and the one it becomes when
+/// `from` is renamed `to`.
+fn moves_of_rename(
+    conn: &Connection,
+    from: &Path,
+    to: &Path,
+) -> Result<Vec<(i64, PathBuf, PathBuf)>> {
+    let moves = kept_under(conn, from)?
+        .into_iter()
+        .filter_map(|(path, kept)| {
+            let moved = path_after_rename(&path, from, to)?;
+            Some((kept.id, path, moved))
+        })
+        .collect();
+    Ok(moves)
+}
+
+/// A document renamed to a name that earns no versions counts as deleted: a file manager
+/// deletes for good by renaming to `.name-delete-...` before the unlink, and a forget
+/// could not reach a history kept there.
+fn stays_a_document(
+    gone: &mut HashMap<i64, Departure>,
+    id: i64,
+    from: &Path,
+    moved: &Path,
+) -> bool {
+    if eligible_name(moved).is_ok() {
+        gone.remove(&id);
+        return true;
+    }
+    let departure = Departure {
+        left: from.to_path_buf(),
+        heard: Instant::now(),
+    };
+    gone.insert(id, departure);
+    false
+}
+
+/// Settle a row found at the destination of a rename, or below it. rename(2) moves a
+/// folder only onto an empty one, so a vacant row below belongs to a document that left
+/// before, and one in use to a document that arrived with the folder and was restored
+/// before the rename was heard.
+fn settle_destination(
+    conn: &Connection,
+    gone: &mut HashMap<i64, Departure>,
+    kept: &Kept,
+    behind_link: bool,
+    below: bool,
+) -> Result<()> {
+    if behind_link {
+        conn.execute(
+            "UPDATE files SET missing_since = ?2 WHERE id = ?1",
+            params![kept.id, BEHIND_LINK],
+        )?;
+        gone.remove(&kept.id);
+    } else if below && (kept.missing_since.is_some() || gone.contains_key(&kept.id)) {
+        park(conn, kept.id)?;
+    }
+    Ok(())
 }
 
 impl History {
@@ -104,13 +165,7 @@ impl History {
         let Some(conn) = &self.conn else {
             return Ok(());
         };
-        let mut moves: Vec<(i64, PathBuf, PathBuf)> = kept_under(conn, from)?
-            .into_iter()
-            .filter_map(|(path, kept)| {
-                let moved = path_after_rename(&path, from, to)?;
-                Some((kept.id, path, moved))
-            })
-            .collect();
+        let mut moves = moves_of_rename(conn, from, to)?;
         // A document deleted before its folder moved did not arrive with it.
         moves.retain(|(id, _, _)| settled.contains_key(id) || !self.left_before(*id, from));
         // Where a document had left both names of a renamed link, the new name
@@ -122,52 +177,19 @@ impl History {
                     && self.departure_order(there) > self.departure_order(&rows[id])
             })
         });
-        // A document renamed to a name that earns no versions counts as deleted:
-        // a file manager deletes for good by renaming to `.name-delete-...` before
-        // the unlink, and a forget could not reach a history kept there.
-        for (id, _, moved) in &moves {
-            if eligible_name(moved).is_ok() {
-                self.gone.remove(id);
-            } else {
-                let departure = Departure {
-                    left: from.to_path_buf(),
-                    heard: Instant::now(),
-                };
-                self.gone.insert(*id, departure);
-            }
-        }
-        moves.retain(|(id, _, _)| !self.gone.contains_key(id));
-        // rename(2) moves a folder only onto an empty one, so a vacant row below
-        // the destination belongs to a document that left it before, and is parked.
-        // A row still in use there arrived with the folder and was restored before
-        // the rename was heard. Below a link, a row is a moved document's.
+        moves.retain(|(id, _, moved)| stays_a_document(&mut self.gone, *id, from, moved));
         let transaction = conn.unchecked_transaction()?;
+        let arrives_over = moves.iter().any(|(_, _, moved)| moved == to);
         for (path, kept) in at_destination {
+            let behind_link = settled.get(&kept.id) == Some(&Some(BEHIND_LINK));
+            let below = path != to;
             // `follow_renames` joins or parks the row a document arrives over.
-            if path == to && moves.iter().any(|(_, _, moved)| moved == to) {
-                continue;
-            }
-            if settled.get(&kept.id) == Some(&Some(BEHIND_LINK)) {
-                transaction.execute(
-                    "UPDATE files SET missing_since = ?2 WHERE id = ?1",
-                    params![kept.id, BEHIND_LINK],
-                )?;
-                self.gone.remove(&kept.id);
-                continue;
-            }
-            let vacant = kept.missing_since.is_some() || self.gone.contains_key(&kept.id);
-            if vacant && path != to {
-                park(&transaction, kept.id)?;
+            if below || !arrives_over {
+                settle_destination(&transaction, &mut self.gone, &kept, behind_link, below)?;
             }
         }
-        follow_renames(
-            &transaction,
-            moves
-                .iter()
-                .map(|(_, kept, moved)| (kept.as_path(), moved.as_path())),
-            &settled,
-            &self.gone,
-        )?;
+        let renames = moves.iter().map(|(_, kept, moved)| (&**kept, &**moved));
+        follow_renames(&transaction, renames, &settled, &self.gone)?;
         transaction.commit()?;
         Ok(())
     }

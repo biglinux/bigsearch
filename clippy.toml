@@ -19,11 +19,8 @@ large-error-threshold = 256
 # ── Dependency duplicates ─────────────────────────────────────────
 allowed-duplicate-crates = []
 
-# Spawning a process is allowed only where the argv, the deadline and the
-# size of what is read back have been reviewed: extract/external.rs, which
-# opts out with a scoped `allow` and says why.
 disallowed-methods = [
-    { path = "std::process::Command::new", reason = "spawn only behind a reviewed argv, deadline and output cap (see extract/external.rs)" },
+    { path = "std::process::Command::new", reason = "spawn through extract::external, which limits memory, time and the output read back" },
     { path = "std::io::stdin", reason = "stdin blocks; the daemon has no interactive input" },
     { path = "zip::read::ZipArchive::new", reason = "open archives through extract::archive::capped_zip, which refuses one declaring too many entries" },
     { path = "quick_xml::events::BytesStart::attributes", reason = "read them through extract::archive::attributes: the default search for repeated names is quadratic" },
@@ -35,5 +32,5 @@ disallowed-methods = [
 ]
 
 disallowed-types = [
-    { path = "std::process::Command", reason = "spawn only behind a reviewed argv, deadline and output cap (see extract/external.rs)" },
+    { path = "std::process::Command", reason = "spawn through extract::external, which limits memory, time and the output read back" },
 ]

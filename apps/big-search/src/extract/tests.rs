@@ -166,13 +166,9 @@ fn text_file_and_binary_reject() {
     assert!(content(&unknown).is_none());
 }
 
-#[test]
-fn documents_over_input_cap_refused() {
-    let _programs = crate::test_env::fake_programs(&[
-        ("antiword", "#!/bin/sh\necho zebra\n"),
-        ("pdftotext", "#!/bin/sh\necho zebra\n"),
-    ]);
-    let dir = temporary_extract_dir("input-cap");
+/// A document of each kind that says "zebra" and takes a little over 1 MiB, with the
+/// setting that caps its size.
+fn documents_over_one_mebibyte() -> [(&'static str, Vec<u8>, &'static str); 8] {
     let padding = " ".repeat(1 << 20);
     let zipped = |mut parts: Vec<(String, String)>| {
         parts.push(("padding".to_owned(), padding.clone()));
@@ -188,33 +184,34 @@ fn documents_over_input_cap_refused() {
         "<w:document><w:p><w:t>zebra</w:t></w:p></w:document>".to_owned(),
     )]);
     let epub = zipped(book(&["<p>zebra</p>"]));
-    let (text, office, pdf) = (
-        "BIG_SEARCH_TEXT_MAX_MB",
-        "BIG_SEARCH_OFFICE_MAX_MB",
-        "BIG_SEARCH_PDF_MAX_MB",
-    );
-    for (name, bytes, setting) in [
+    let html = format!("<p>zebra</p>{padding}").into_bytes();
+    let mail = format!("Subject: a\n\nzebra{padding}").into_bytes();
+    let rtf = format!("{{\\rtf1 zebra{padding}}}").into_bytes();
+    let (text, office) = ("BIG_SEARCH_TEXT_MAX_MB", "BIG_SEARCH_OFFICE_MAX_MB");
+    [
         ("a.txt", format!("zebra{padding}").into_bytes(), text),
-        (
-            "a.html",
-            format!("<p>zebra</p>{padding}").into_bytes(),
-            text,
-        ),
-        (
-            "a.eml",
-            format!("Subject: a\n\nzebra{padding}").into_bytes(),
-            text,
-        ),
-        (
-            "a.rtf",
-            format!("{{\\rtf1 zebra{padding}}}").into_bytes(),
-            text,
-        ),
+        ("a.html", html, text),
+        ("a.eml", mail, text),
+        ("a.rtf", rtf, text),
         ("a.docx", docx, office),
         ("a.epub", epub, office),
         ("a.doc", word, office),
-        ("a.pdf", format!("%PDF-1.4{padding}").into_bytes(), pdf),
-    ] {
+        (
+            "a.pdf",
+            format!("%PDF-1.4{padding}").into_bytes(),
+            "BIG_SEARCH_PDF_MAX_MB",
+        ),
+    ]
+}
+
+#[test]
+fn documents_over_input_cap_refused() {
+    let _programs = crate::test_env::fake_programs(&[
+        ("antiword", "#!/bin/sh\necho zebra\n"),
+        ("pdftotext", "#!/bin/sh\necho zebra\n"),
+    ]);
+    let dir = temporary_extract_dir("input-cap");
+    for (name, bytes, setting) in documents_over_one_mebibyte() {
         let path = dir.join(name);
         std::fs::write(&path, bytes).unwrap();
         let read_with_cap = |megabytes| {

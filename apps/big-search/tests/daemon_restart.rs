@@ -749,8 +749,8 @@ fn damaged_catalogue_rebuilds_names() {
 #[test]
 fn newer_stores_left_untouched() {
     let sandbox = Sandbox::new("bs-restart-newer");
-    let data = sandbox.data.join("big-search");
-    std::fs::create_dir_all(&data).unwrap();
+    let data_dir = sandbox.data.join("big-search");
+    std::fs::create_dir_all(&data_dir).unwrap();
     let stores = [
         ("history.sqlite", "PRAGMA user_version = 99"),
         (
@@ -760,7 +760,7 @@ fn newer_stores_left_untouched() {
         ),
     ]
     .map(|(name, schema)| {
-        let store = data.join(name);
+        let store = data_dir.join(name);
         rusqlite::Connection::open(&store)
             .unwrap()
             .execute_batch(&format!(

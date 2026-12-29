@@ -13,9 +13,6 @@ use std::time::Duration;
     reason = "the owner of a store's connection"
 )]
 pub(crate) fn open_store(path: &Path, busy_wait: Duration) -> Result<Connection> {
-    if let Some(folder) = path.parent() {
-        std::fs::create_dir_all(folder).with_context(|| format!("create {}", folder.display()))?;
-    }
     let open = || -> rusqlite::Result<Connection> {
         let conn = Connection::open(path)?;
         conn.busy_timeout(busy_wait)?;
@@ -28,6 +25,9 @@ pub(crate) fn open_store(path: &Path, busy_wait: Duration) -> Result<Connection>
         limit_memory(&conn)?;
         Ok(conn)
     };
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder).with_context(|| format!("create {}", folder.display()))?;
+    }
     open().with_context(|| format!("open {}", path.display()))
 }
 

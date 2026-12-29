@@ -106,26 +106,7 @@ fn cmd_config_show() {
     print_setting("enabled", enabled, "");
     print_setting("browser_history", browser_history, "");
 
-    let big_search_config::FileHistory {
-        enabled,
-        keep_versions,
-        keep_days,
-        max_total_gib,
-        skip_git_repositories,
-        respect_gitignore,
-    } = history;
-    print_table("[history]");
-    print_setting("enabled", enabled, "");
-    print_setting("keep_versions", keep_versions, "");
-    print_setting("keep_days", keep_days, "");
-    let budget = if max_total_gib == 0 {
-        "a twentieth of the disk, at most 10 GiB"
-    } else {
-        ""
-    };
-    print_setting("max_total_gib", max_total_gib, budget);
-    print_setting("skip_git_repositories", skip_git_repositories, "");
-    print_setting("respect_gitignore", respect_gitignore, "");
+    print_history(&history);
 
     for source in sources::configured().all() {
         print_table("[[source]]");
@@ -139,6 +120,29 @@ fn cmd_config_show() {
     for fault in settings::faults() {
         println!("\n{} {}", yellow("Problem:"), terminal_text(fault));
     }
+}
+
+fn print_history(history: &big_search_config::FileHistory) {
+    let &big_search_config::FileHistory {
+        enabled,
+        keep_versions,
+        keep_days,
+        max_total_gib,
+        skip_git_repositories,
+        respect_gitignore,
+    } = history;
+    let budget = if max_total_gib == 0 {
+        "a twentieth of the disk, at most 10 GiB"
+    } else {
+        ""
+    };
+    print_table("[history]");
+    print_setting("enabled", enabled, "");
+    print_setting("keep_versions", keep_versions, "");
+    print_setting("keep_days", keep_days, "");
+    print_setting("max_total_gib", max_total_gib, budget);
+    print_setting("skip_git_repositories", skip_git_repositories, "");
+    print_setting("respect_gitignore", respect_gitignore, "");
 }
 
 fn print_defaults(defaults: &big_search_config::Defaults) {
