@@ -278,41 +278,13 @@ fn index_catalog_batches(writer: &mut IndexWriter, f: &ContentFields) -> Result<
             }
             break;
         }
-        let read = index_content_limited_with_writer(
-            writer,
-            f,
-            batch.files,
-            Some(catalog_content_batch_limit()),
-        )?;
+        let read = index_content(writer, f, batch.files)?;
         indexed_total = indexed_total.saturating_add(read.indexed);
         if !batch.has_more {
             break;
         }
     }
     Ok(indexed_total)
-}
-
-/// Extracts and indexes the content of `files`, at most `limit` of them when
-/// given, and returns how many were indexed.
-///
-/// # Errors
-///
-/// Returns an error when the content index or its state cannot be written.
-pub fn index_content_limited(
-    index: &Index,
-    files: Vec<PathBuf>,
-    limit: Option<usize>,
-) -> Result<u64> {
-    if !crate::settings::content_index_enabled() {
-        return Ok(0);
-    }
-    let f = content_fields(index)?;
-    let mut writer = crate::index::content_writer(index).context("content writer")?;
-    let read = index_content_limited_with_writer(&mut writer, &f, files, limit)?;
-    writer
-        .wait_merging_threads()
-        .context("wait content merges")?;
-    Ok(read.indexed)
 }
 
 /// What one extraction batch did.
@@ -323,34 +295,16 @@ pub(crate) struct BatchRead {
     pub(crate) busy: Vec<PathBuf>,
 }
 
-pub(crate) fn index_content_limited_with_writer(
+/// Extract and index `files`, which the selection found worth reading.
+pub(crate) fn index_content(
     writer: &mut IndexWriter,
     f: &ContentFields,
     files: Vec<PathBuf>,
-    limit: Option<usize>,
 ) -> Result<BatchRead> {
-    let nothing_read = BatchRead {
-        indexed: 0,
-        busy: Vec::new(),
-    };
-    if !crate::settings::content_index_enabled() {
-        return Ok(nothing_read);
-    }
     let mut content_state = catalogue::State::open(
         &crate::config::state_db_path(),
         crate::catalogue::CONTENT_NAMESPACE,
     )?;
-    let files = pending_batch_with_byte_limit(
-        files,
-        &content_state,
-        limit.unwrap_or(usize::MAX),
-        u64::MAX,
-    )?
-    .files;
-    if files.is_empty() {
-        return Ok(nothing_read);
-    }
-
     let queue = Arc::new(Mutex::new(files.into_iter()));
     // Bounded channel: workers block when the writer falls behind, so extracted
     // bodies never pile up unboundedly in memory (backpressure).
@@ -414,13 +368,16 @@ fn run_extraction_worker(
                 None
             }
         };
-        let _ = tx.send(ContentResult {
+        let sent = tx.send(ContentResult {
             path,
             mtime,
             size,
             body,
             unreadable,
         });
+        if sent.is_err() {
+            break; // the writer failed and takes no more
+        }
     }
     busy
 }
@@ -493,20 +450,6 @@ fn write_content_results(
         writer.commit().context("commit content")?;
     }
     Ok(indexed)
-}
-
-/// One pending backfill batch selected from the complete name catalogue without
-/// loading the catalogue into RAM (a fresh pass; see `pending_catalog_batch_after`).
-/// `min_change_age` defers files changed more recently than that (cooldown).
-///
-/// # Errors
-///
-/// Returns an error when the catalogue or the content state cannot be read.
-pub fn pending_catalog_batch(
-    limit: usize,
-    min_change_age: Duration,
-) -> Result<PendingContentBatch> {
-    Ok(pending_catalog_batch_after(None, limit, min_change_age)?.0)
 }
 
 /// One pending backfill batch, resuming a pass at `cursor`. Pending work is
@@ -623,7 +566,7 @@ const STALE_CONTENT: (i64, u64) = (i64::MIN, 0);
 ///
 /// This is the whole shape of a tag write. A tag lives in the `user.xdg.tags`
 /// extended attribute, and writing an extended attribute leaves size and
-/// modification time exactly as they were, so `pending_batch_with_byte_limit` calls the file
+/// modification time exactly as they were, so the content pass calls the file
 /// unchanged and skips it. Forgetting the catalogue row alone does not help:
 /// the content index keeps its own record, and the tag token lives there.
 /// Without this, the forced reindex commits a name-index document with nothing
@@ -900,59 +843,6 @@ impl CatalogSelection {
             self.after,
         )
     }
-}
-
-fn pending_batch_with_byte_limit(
-    files: Vec<PathBuf>,
-    content_state: &catalogue::State,
-    limit: usize,
-    byte_limit: u64,
-) -> Result<PendingContentBatch> {
-    if limit == 0 {
-        return Ok(PendingContentBatch::empty());
-    }
-
-    let mut candidates = Vec::new();
-    for path in files {
-        if !is_extraction_candidate(&path) {
-            continue;
-        }
-        let Some((mtime, size)) = catalogue::meta(&path) else {
-            continue;
-        };
-        if content_state.unchanged(&path, mtime, size)? {
-            continue;
-        }
-        candidates.push((estimated_read_bytes(&path, size), path));
-    }
-    candidates.sort_by(|(left_bytes, left_path), (right_bytes, right_path)| {
-        left_bytes
-            .cmp(right_bytes)
-            .then_with(|| left_path.cmp(right_path))
-    });
-
-    let mut pending = Vec::new();
-    let mut has_more = false;
-    let mut estimated_bytes = 0u64;
-    for (estimated, path) in candidates {
-        if pending.len() >= limit {
-            has_more = true;
-            break;
-        }
-        if !pending.is_empty() && estimated_bytes.saturating_add(estimated) > byte_limit {
-            has_more = true;
-            break;
-        }
-        estimated_bytes = estimated_bytes.saturating_add(estimated);
-        pending.push(path);
-    }
-    Ok(PendingContentBatch {
-        files: pending,
-        has_more,
-        deferred: Vec::new(),
-        retry_in: None,
-        non_candidates: Vec::new(),
-    })
 }
 
 fn estimated_read_bytes(path: &Path, size: u64) -> u64 {

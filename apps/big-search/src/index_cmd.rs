@@ -534,39 +534,32 @@ fn spawn_watcher(
                 activity: watch_activity.clone(),
             };
             throttle::lower_priority();
-            let watched = startup_sync(
-                &available,
-                &watch_index,
-                &watch_content_index,
-                &watch_pending_content,
-                &watch_activity,
-            )
-            .and_then(|start| {
-                // Startup sync + first backfill batch allocate bulk writer arenas;
-                // return the freed pages before settling into the resident loop.
-                throttle::release_idle_memory();
-                watch::run(
-                    watch_index,
-                    watch_content_index,
-                    watch::WatchScope {
-                        roots: &start.roots,
-                        dirs: start.dirs,
-                        watch_list: start.watch_list,
-                        started: start.started,
-                        fingerprint: start.fingerprint,
-                    },
-                    start.state,
-                    watch::WatchRuntime::new(
-                        watch_paused,
-                        watch_activity,
-                        watch_pending_content,
-                        watch_unwatched_dirs,
-                    ),
-                    inotify,
-                    rx,
-                    watch_history,
-                )
-            });
+            let watched =
+                startup_sync(&available, &watch_index, &watch_content_index).and_then(|start| {
+                    // The walk's bulk writer leaves its arenas freed and resident.
+                    throttle::release_idle_memory();
+                    watch::run(
+                        watch_index,
+                        watch_content_index,
+                        watch::WatchScope {
+                            roots: &start.roots,
+                            dirs: start.dirs,
+                            watch_list: start.watch_list,
+                            started: start.started,
+                            fingerprint: start.fingerprint,
+                        },
+                        start.state,
+                        watch::WatchRuntime::new(
+                            watch_paused,
+                            watch_activity,
+                            watch_pending_content,
+                            watch_unwatched_dirs,
+                        ),
+                        inotify,
+                        rx,
+                        watch_history,
+                    )
+                });
             match watched {
                 Ok(status) => {
                     log::info!("stopped; exiting with status {status}");
@@ -593,14 +586,12 @@ struct StartupSync {
 }
 
 /// Find the folders to watch: the list the last run saved when it still
-/// applies, else a walk that reconciles the catalogue with the disk, prunes
-/// stale content and extracts the first content batch.
+/// applies, else a walk that reconciles the catalogue with the disk and prunes
+/// stale content.
 fn startup_sync(
     available: &[&settings::Source],
     index: &tantivy::Index,
     content_index: &tantivy::Index,
-    pending_content: &std::sync::atomic::AtomicU64,
-    activity: &std::sync::atomic::AtomicU8,
 ) -> Result<StartupSync> {
     let started = std::time::SystemTime::now();
     if !settings::content_index_enabled() {
@@ -641,14 +632,7 @@ fn startup_sync(
     // cannot be dropped must not outlive this start.
     watch::forget_saved_run(&watch_list).context("forget the saved folders")?;
     watch_list.clear();
-    let (initial_watch_dirs, unread) = walk_at_start(
-        index,
-        content_index,
-        &roots,
-        &mut state,
-        pending_content,
-        activity,
-    )?;
+    let (initial_watch_dirs, unread) = walk_at_start(index, content_index, &roots, &mut state)?;
     Ok(StartupSync {
         roots,
         state,
@@ -686,16 +670,14 @@ fn run_fingerprint(roots: &[PathBuf]) -> Result<Option<i64>> {
     Ok(Some(watch::fingerprint(roots, &rules, &git_excludes)))
 }
 
-/// The startup walk: reconcile the catalogue with the disk, prune stale
-/// content and extract the first content batch. The folders it saw, and
-/// whether one could not be read for a reason other than permission.
+/// The startup walk: reconcile the catalogue with the disk and prune stale
+/// content. The folders it saw, and whether one could not be read for a reason
+/// other than permission.
 fn walk_at_start(
     index: &tantivy::Index,
     content_index: &tantivy::Index,
     roots: &[PathBuf],
     state: &mut catalogue::State,
-    pending_content: &std::sync::atomic::AtomicU64,
-    activity: &std::sync::atomic::AtomicU8,
 ) -> Result<(Vec<PathBuf>, bool)> {
     // The index may be missing most of the catalogue: going on from it silently
     // is worse than a visible failure and a fresh attempt.
@@ -704,15 +686,7 @@ fn walk_at_start(
         "sync: {} changed files may need content",
         sync_outcome.content_candidates
     );
-    // What a failed save leaves stays in memory, and the next save writes it.
-    if let Err(e) = state.persist() {
-        log::warn!("save the catalogue after the walk: {e:#}");
-    }
     prune_content_at_start(content_index);
-    backfill_first_batch(content_index, pending_content, activity);
-    if let Err(e) = state.persist() {
-        log::warn!("save the catalogue after the first content batch: {e:#}");
-    }
     Ok((sync_outcome.visible_dirs, sync_outcome.unread))
 }
 
@@ -829,52 +803,6 @@ fn prune_content_at_start(content_index: &tantivy::Index) {
             log::info!("content prune: dropped {removed} unreferenced document(s)")
         }
         Err(e) => log::warn!("unreferenced content prune failed: {e:#}"),
-    }
-}
-
-/// Extract the first content batch of this start, publishing progress for
-/// `status`.
-fn backfill_first_batch(
-    content_index: &tantivy::Index,
-    pending_content: &std::sync::atomic::AtomicU64,
-    activity: &std::sync::atomic::AtomicU8,
-) {
-    let content_limit = content::daemon_batch_limit();
-    match content::pending_catalog_batch(content_limit, settings::content_cooldown()) {
-        Ok(pending_batch) => {
-            if let Err(e) = content::record_skipped_candidates(&pending_batch.non_candidates) {
-                log::warn!("record policy-skipped entries: {e:#}");
-            }
-            log::debug!(
-                "content backfill: {} files this start, {} deferred by cooldown (limit {content_limit} files / {} MiB)",
-                pending_batch.files.len(),
-                pending_batch.deferred.len(),
-                content::daemon_batch_byte_limit() / (1 << 20),
-            );
-            pending_content.store(
-                pending_batch.deferred.len() as u64,
-                std::sync::atomic::Ordering::Relaxed,
-            );
-            activity.store(
-                watch::ACTIVITY_BACKFILLING,
-                std::sync::atomic::Ordering::Relaxed,
-            );
-            if let Err(e) = content::index_content_limited(
-                content_index,
-                pending_batch.files,
-                Some(content_limit),
-            ) {
-                log::error!("content pass failed: {e:#}");
-            }
-            activity.store(watch::ACTIVITY_IDLE, std::sync::atomic::Ordering::Relaxed);
-            if !pending_batch.has_more
-                && pending_batch.deferred.is_empty()
-                && let Err(e) = index::mark_content_state_synced(&config::content_index_dir())
-            {
-                log::warn!("mark content index synced: {e:#}");
-            }
-        }
-        Err(e) => log::error!("content backfill selection failed: {e:#}"),
     }
 }
 

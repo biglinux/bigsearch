@@ -338,12 +338,8 @@ pub(super) fn run_content_backfill_batch(
         None
     } else {
         let attempted = batch.files.len();
-        let read = content::index_content_limited_with_writer(
-            open_content_writer(content_index, writer)?,
-            f,
-            batch.files,
-            Some(content_backfill.batch_limit),
-        )?;
+        let read =
+            content::index_content(open_content_writer(content_index, writer)?, f, batch.files)?;
         crate::throttle::release_idle_memory();
         content_backfill.pass_busy += read.busy.len();
         content_backfill.pass_settled_any |= read.busy.len() < attempted;
