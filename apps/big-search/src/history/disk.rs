@@ -145,7 +145,7 @@ pub(crate) fn clone_file(
         regular_file::open_with(source, libc::O_NOFOLLOW, OnLease::Fail).map_err(|unopened| {
             match unopened {
                 Unopened::Busy => Refusal::Busy,
-                Unopened::NotAFile | Unopened::Unreadable => Refusal::File,
+                Unopened::NotAFile | Unopened::Forbidden | Unopened::Unreadable => Refusal::File,
             }
         })?;
     if !file.metadata().is_ok_and(is_judged) {

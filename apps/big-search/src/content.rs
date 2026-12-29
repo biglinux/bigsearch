@@ -304,18 +304,18 @@ fn run_extraction_worker(
             continue;
         };
         let (mtime, size) = catalogue::meta_pair(&metadata);
-        let mut unreadable = false;
+        let mut forbidden = false;
         // Only a regular file is read: a link would duplicate its target's body. While
         // the descriptor is open no other process can take a write lease, so no reader
         // below finds the file busy.
         let read = match regular_file::open_with(&path, libc::O_NOFOLLOW, OnLease::Fail) {
             Ok(_lease_bar) => regular_file::unless_faulted(|| extract_body(&path)),
             Err(Unopened::NotAFile) => Ok(None),
-            Err(Unopened::Unreadable) => {
-                unreadable = true;
+            Err(Unopened::Forbidden) => {
+                forbidden = true;
                 Ok(None)
             }
-            Err(busy @ Unopened::Busy) => Err(busy),
+            Err(unread @ (Unopened::Unreadable | Unopened::Busy)) => Err(unread),
         };
         let body = match read {
             Ok(body) => body,
@@ -323,14 +323,14 @@ fn run_extraction_worker(
                 busy.push(path);
                 continue;
             }
-            Err(Unopened::Unreadable | Unopened::NotAFile) => continue,
+            Err(Unopened::Unreadable | Unopened::Forbidden | Unopened::NotAFile) => continue,
         };
         let sent = tx.send(ContentResult {
             path,
             mtime,
             size,
             body,
-            unreadable,
+            forbidden,
         });
         if sent.is_err() {
             break; // the writer failed and takes no more
@@ -384,7 +384,7 @@ fn write_content_results(
             upsert_with_body(writer, f, &result.path, &body)?;
             indexed += 1;
             uncommitted = true;
-        } else if !result.unreadable {
+        } else if !result.forbidden {
             // The text it had must not answer for it. A commit is spared when it had
             // none.
             let term = crate::scan::path_term(f.path, &result.path);
@@ -803,8 +803,8 @@ struct ContentResult {
     mtime: i64,
     size: u64,
     body: Option<String>,
-    /// The file could not be opened, so the text read before stays.
-    unreadable: bool,
+    /// The person may not read the file, so the text read before stays.
+    forbidden: bool,
 }
 
 fn upsert_with_body(

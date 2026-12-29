@@ -81,7 +81,9 @@ impl OpenedFile {
 pub(crate) enum Unopened {
     /// It has no text.
     NotAFile,
-    /// The disk, the network or the permissions refused it.
+    /// The person may not read it.
+    Forbidden,
+    /// The disk or the network failed.
     Unreadable,
     /// Under another process's write lease, no descriptor or memory free, or a stale
     /// network handle: a later pass may read it.
@@ -100,6 +102,7 @@ impl From<&io::Error> for Unopened {
             Some(libc::EWOULDBLOCK | libc::EMFILE | libc::ENFILE | libc::ENOMEM | libc::ESTALE) => {
                 Self::Busy
             }
+            _ if error.kind() == io::ErrorKind::PermissionDenied => Self::Forbidden,
             _ => Self::Unreadable,
         }
     }

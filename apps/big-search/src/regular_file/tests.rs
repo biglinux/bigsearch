@@ -17,6 +17,14 @@ fn only_regular_files_opened() {
     assert!(open(&dir).is_none());
 }
 
+#[test]
+fn failing_disk_is_no_refusal() {
+    let unopened = |code| Unopened::from(io::Error::from_raw_os_error(code));
+    assert!(matches!(unopened(libc::EACCES), Unopened::Forbidden));
+    assert!(matches!(unopened(libc::EIO), Unopened::Unreadable));
+    assert!(matches!(unopened(libc::EMFILE), Unopened::Busy));
+}
+
 /// Samba oplocks and NFS delegations hold such leases.
 #[test]
 fn leased_file_passed_over() {
