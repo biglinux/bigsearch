@@ -542,7 +542,7 @@ fn inotify_reader_runs_idle() {
     };
     assert!(
         settles(|| watcher() == Some(libc::SCHED_IDLE)),
-        "the indexer does not sandbox.run idle: {:?}",
+        "the indexer does not run idle: {:?}",
         watcher()
     );
     let data_folder = sandbox.data.join("big-search");

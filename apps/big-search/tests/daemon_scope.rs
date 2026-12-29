@@ -114,7 +114,7 @@ fn source_under_excluded_name_indexed() {
     assert_eq!(query_paths(&sock, "name", "artifact", &home).0, 0);
 }
 
-/// Such as a sandbox.home kept as a dotfiles repository that ignores all but `.bashrc`.
+/// Such as a home kept as a dotfiles repository that ignores all but `.bashrc`.
 #[test]
 fn ignore_file_above_source_spares_it() {
     let sandbox = Sandbox::new("bs-rules-above");
@@ -266,7 +266,7 @@ fn reindex_of_parent_evicts_ignored_subtree() {
         "the first walk did not index the subfolder"
     );
     // The watcher's first content pass sweeps orphans in any case: once it has
-    // sandbox.run, only the reindex's own deletion asks for another sweep.
+    // run, only the reindex's own deletion asks for another sweep.
     std::fs::write(repo.join("settled.txt"), "settledwordpass").unwrap();
     assert!(
         await_content_result(
