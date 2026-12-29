@@ -188,7 +188,6 @@ fn departed_tree_leaves_every_index() {
     );
 }
 
-/// A file on top and one a folder down, each with a word of its own.
 fn plant_tree(dir: &Path, tree: &str) {
     std::fs::create_dir_all(dir.join("deep")).unwrap();
     std::fs::write(
@@ -425,7 +424,6 @@ impl PathMatrix {
             .unwrap()
     }
 
-    /// Whether this disk keeps versions, said on stderr when it does not.
     fn keeps_versions(&self) -> bool {
         let saved = self.reply("save_version", &self.file("alias"));
         if saved["kind"] == "ok" {

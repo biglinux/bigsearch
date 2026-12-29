@@ -18,8 +18,7 @@ use super::disk::FileIdentity;
 use crate::epoch::now_secs;
 use crate::sqlite::{self, subtree_range};
 
-/// Whether this is a live session, whose root is an overlay that nothing
-/// outlives.
+/// A live session's root is an overlay, which nothing outlives.
 pub(super) fn is_live_session() -> bool {
     crate::mounts::mount_for(Path::new("/")).is_some_and(|mount| mount.fstype == "overlay")
 }

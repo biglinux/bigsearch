@@ -336,7 +336,6 @@ impl OriginWriter {
         self.register_web_download_at(path, domain, now_secs())
     }
 
-    /// For a download whose date is known from a browser's list.
     pub(crate) fn register_web_download_at(
         &self,
         path: &Path,
@@ -572,8 +571,7 @@ fn other_format(path: &Path, found: u32) -> sqlite::OtherFormat {
     }
 }
 
-/// Bring a store in format 1 to format 2. After an interruption, a second run
-/// does what is left.
+/// After an interruption, a second run does what is left.
 fn upgrade_first_format(conn: &Connection) -> Result<()> {
     add_identity_columns(conn)?;
     // Statistics taken while the store was small make every lookup read the
@@ -646,8 +644,6 @@ fn add_identity_columns(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Insert or replace the record for `record.path`.
-///
 /// A web download never replaces a record of another kind: a browser's list and
 /// the attribute only name a path, and a file that took a deleted download's
 /// name has an origin of its own.
@@ -718,7 +714,6 @@ fn select_record(conn: &Connection, path: &str) -> Result<Option<OriginRecord>> 
     select_by_identity(conn, Path::new(path))
 }
 
-/// The newest record of the file now at `path`, found by its identity.
 fn select_by_identity(conn: &Connection, path: &Path) -> Result<Option<OriginRecord>> {
     let Some((fs, ino, born)) = identity_of(path) else {
         return Ok(None);
@@ -894,7 +889,6 @@ fn app_label(app_id: Option<&str>) -> String {
     }
 }
 
-/// The identity of the file at `path`, without following a link.
 fn identity_of(path: &Path) -> Option<(i64, i64, Option<i64>)> {
     let metadata = std::fs::symlink_metadata(path).ok()?;
     crate::history::identity(path, &metadata).ok()

@@ -732,7 +732,6 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-/// Whether the newest version of the document at `path` holds its state now.
 fn is_kept(history: &SharedHistory, path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     let metadata = std::fs::metadata(path).expect("stat");
@@ -740,7 +739,6 @@ fn is_kept(history: &SharedHistory, path: &Path) -> bool {
     history.lock().unkept(vec![state]).is_empty()
 }
 
-/// Run `drive`, which tells the versions worker what the watcher hears.
 fn with_worker(history: &SharedHistory, drive: impl FnOnce(&Sender<HistoryEvent>)) {
     std::thread::scope(|scope| {
         let (events, heard) = std::sync::mpsc::channel();

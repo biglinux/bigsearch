@@ -89,9 +89,8 @@ pub(crate) fn mtime_day(mtime_secs: i64) -> u64 {
     u64::try_from(mtime_secs.div_euclid(86_400)).unwrap_or(0)
 }
 
-/// Whether the name document of a path needs writing: the path is new, or it
-/// changed on another day than the one recorded. The document keeps only the day,
-/// so a second save that day costs the name index nothing.
+/// Whether the name document of a path needs writing. It keeps only the day of the
+/// last change, so a second save that day costs the name index nothing.
 pub(crate) fn name_doc_stale(recorded: Option<(i64, u64)>, mtime: i64) -> bool {
     recorded.is_none_or(|(old, _)| mtime_day(old) != mtime_day(mtime))
 }
@@ -100,15 +99,14 @@ pub(crate) fn delete_path(writer: &IndexWriter, f: &Fields, path: &Path) {
     writer.delete_term(path_term(f.path, path));
 }
 
-/// Drop the documents of `path` and of all it holds: each carries a `dir` term
-/// for every folder above it.
+/// Each document carries a `dir` term for every folder above it.
 pub(crate) fn delete_tree(writer: &IndexWriter, f: &Fields, path: &Path) {
     delete_path(writer, f, path);
     writer.delete_term(Term::from_field_text(f.dir, &path.to_string_lossy()));
 }
 
-/// Replace the name document of `path`. Its content is left to the backfill, so a
-/// burst of events never waits for large files to be read.
+/// The content is left to the backfill, so a burst of events never waits for large
+/// files to be read.
 pub(crate) fn upsert_path(
     writer: &IndexWriter,
     f: &Fields,
@@ -119,7 +117,6 @@ pub(crate) fn upsert_path(
     add_name_only(writer, f, path, metadata)
 }
 
-/// The term that keys a document, in either index.
 #[must_use]
 pub(crate) fn path_term(field: tantivy::schema::Field, path: &Path) -> Term {
     Term::from_field_text(field, &path.to_string_lossy())
@@ -134,8 +131,8 @@ pub(crate) enum Unrecorded {
     Absent,
 }
 
-/// What a pass changed. A file saved again the same day changes only the
-/// catalogue, which spares the name index a commit.
+/// A file saved again the same day changes only the catalogue, which spares the name
+/// index a commit.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ReconcileOutcome {
     pub index_changed: bool,
@@ -353,9 +350,9 @@ fn reconcile_roots(
     Ok(outcome)
 }
 
-/// Mark every entry of `roots` seen with its `(mtime, size)`, and return whether a
-/// folder could not be read for a reason other than permission. What an unreadable
-/// folder held counts as seen: its files may still be there.
+/// Mark every entry of `roots` seen with its `(mtime, size)`, and return
+/// [`ReconcileOutcome::unread`]. What an unreadable folder held counts as seen: its
+/// files may still be there.
 fn mark_walked_entries(
     state: &mut State,
     scope: &Scope,
@@ -710,7 +707,6 @@ mod tests {
         std::fs::create_dir(base.join(".git/info")).unwrap();
         std::fs::write(base.join(".git/info/exclude"), "*.log\n").unwrap();
         assert!(!repo_ignored(&base.join("a.log"), false));
-        // A clone inside has a limit of its own.
         std::fs::create_dir_all(base.join("clone/.git")).unwrap();
         std::fs::write(base.join("clone/.gitignore"), "*.txt\n").unwrap();
         assert!(repo_ignored(&base.join("clone/a.txt"), false));

@@ -208,7 +208,6 @@ fn note_presence(
 
 pub(crate) struct Due {
     path: PathBuf,
-    /// Further tries if found busy, or gone unheard.
     retries: u32,
     /// The file that was at the path when the wait began, if any.
     file: Option<FileIdentity>,
@@ -269,8 +268,7 @@ impl Pending {
         }
     }
 
-    /// Note a change, pushing the file's deadline forward: the autosaves of an
-    /// editor make one version, written once the file has been quiet.
+    /// Pushes the file's deadline forward, so an editor's autosaves make one version.
     pub fn note(&mut self, path: PathBuf, wait: std::time::Duration) {
         self.wait_until(path, std::time::Instant::now() + wait);
     }
@@ -318,8 +316,7 @@ impl Pending {
         }
     }
 
-    /// Move what waits at `from` or below it to its path after the rename, with
-    /// its deadline. Returns the deadline of the document renamed itself.
+    /// Keeps each deadline, and returns that of the document renamed itself.
     fn follow_rename(&mut self, from: &Path, to: &Path) -> Option<std::time::Instant> {
         let below: Vec<PathBuf> = self
             .deadlines
@@ -402,7 +399,7 @@ impl Default for Pending {
 
 pub enum HistoryEvent {
     Changed(PathBuf),
-    /// Both names of a rename, which the kernel reports in one event.
+    /// The old name, then the new one.
     Renamed(PathBuf, PathBuf),
     /// What was at this path, a document or a folder of them, was heard at this
     /// time to be deleted or moved out of the watched folders.
@@ -413,9 +410,8 @@ pub enum HistoryEvent {
     Catalogued(Vec<(PathBuf, i64, u64)>),
 }
 
-/// How long a document has to be quiet before its version is written: long
-/// enough for the repeated writes of an autosave to make one version, short
-/// enough that a person who saves and looks at once finds it.
+/// Quiet time before a version is written, so the repeated writes of an autosave
+/// make one.
 const QUIET_PERIOD: std::time::Duration = std::time::Duration::from_secs(3);
 /// Further tries for a document found busy or gone unheard, a quiet period
 /// apart. Together they last a minute, past the 45 seconds a program may keep a
@@ -424,16 +420,14 @@ const BUSY_RETRIES: u32 = 20;
 /// How often, at most, the worker looks at the disk's space and the budget. With
 /// nothing saved or changed since, it sleeps until an event instead.
 const HOUSEKEEPING: std::time::Duration = std::time::Duration::from_secs(60);
-/// How often the store checks that its documents are still there, which asks the
-/// filesystem about every one of them.
+/// Each sweep asks the filesystem about every document of the store.
 const MISSING_SWEEP: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 /// Rest between bursts while files are still due: twice [`WORK_BUDGET`], so the
 /// worker is busy about a third of the time.
 const BACKLOG_PAUSE: std::time::Duration = std::time::Duration::from_millis(400);
 
 /// How long the worker saves versions before yielding. A count would not bound
-/// it: a clone costs by extent, and one fragmented document can cost more than
-/// ten small ones.
+/// it: one fragmented document can cost more to clone than ten small ones.
 const WORK_BUDGET: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// Versions dropped per hold of the store's lock: a request over the socket
@@ -447,8 +441,6 @@ fn drop_in_batches(history: &SharedHistory, versions: &[(i64, String)]) -> Resul
     Ok(())
 }
 
-/// Keep the store inside its budget: first no document may hold more than its
-/// share, then the oldest versions go.
 fn enforce_budget(history: &SharedHistory) -> Result<()> {
     let hogs = history.lock().budget_hogs()?;
     drop_in_batches(history, &hogs)?;
@@ -456,9 +448,8 @@ fn enforce_budget(history: &SharedHistory) -> Result<()> {
     drop_in_batches(history, &oldest)
 }
 
-/// Stop keeping versions when the disk is nearly full, and drop old ones until
-/// it is not: the blocks they hold would not come back when a person deletes
-/// files to make room.
+/// Drops old versions once the disk is nearly full: the blocks they hold would not
+/// come back when a person deletes files to make room.
 fn watch_free_space(history: &SharedHistory) -> Result<()> {
     if history.lock().conn.is_none() {
         return Ok(());
@@ -470,7 +461,6 @@ fn watch_free_space(history: &SharedHistory) -> Result<()> {
         let store = history.lock();
         (store.paused_for_space, store.total_bytes()?)
     };
-    // Once paused, the store waits for the recovered target.
     let resume_at = if paused {
         recovered_disk_target(cost)
     } else {
@@ -488,8 +478,7 @@ fn watch_free_space(history: &SharedHistory) -> Result<()> {
     Ok(())
 }
 
-/// Drop the oldest versions until free space is back at the recovered target.
-/// Returns whether it got there.
+/// Returns whether free space is back at the recovered target.
 fn give_space_back(history: &SharedHistory, mut available: u64, cost: u64) -> Result<bool> {
     let mut missing = shortfall(available, cost);
     while missing > 0 {
@@ -586,7 +575,6 @@ fn tidy_store(history: &SharedHistory) {
     }
 }
 
-/// Wait for the next event, or until a document or the housekeeping is due.
 /// Documents already due wait [`BACKLOG_PAUSE`].
 fn next_event(
     events: &std::sync::mpsc::Receiver<HistoryEvent>,
@@ -688,8 +676,6 @@ fn save_versions(
     (kept_any, again)
 }
 
-/// One housekeeping turn: free space, the budget and, once per
-/// [`MISSING_SWEEP`], documents gone missing.
 fn keep_house(history: &SharedHistory, next_missing_sweep: &mut std::time::Instant) {
     if let Err(error) = watch_free_space(history) {
         log::warn!("could not check the free space: {error:#}");

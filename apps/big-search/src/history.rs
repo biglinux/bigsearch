@@ -412,8 +412,8 @@ impl History {
             .then_some("the disk is short of space")
     }
 
-    /// Decide whether the state of `path`, whose row is `kept`, earns a version,
-    /// and name the object to copy it to. `None` when the state is kept already.
+    /// The version to copy, or `None` when the state of `path` is kept already. `kept`
+    /// is the row at `path`.
     fn prepare_version(
         &mut self,
         path: &Path,

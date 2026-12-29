@@ -71,7 +71,6 @@ pub enum StartDirs {
     Saved(Vec<(PathBuf, u64)>, SystemTime),
 }
 
-/// A command from the socket.
 pub enum WatchControlCommand {
     Pause,
     /// Unpause and walk the sources against the catalogue.
@@ -452,7 +451,6 @@ impl WatchLoop<'_> {
         }
     }
 
-    /// Offer every document of the catalogue to the versions worker again.
     fn begin_versions_pass(&mut self) {
         self.history_pass_done = false;
         self.history_cursor = None;

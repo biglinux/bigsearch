@@ -52,8 +52,7 @@ pnpm-lock.yaml
 *.rs.html
 ";
 
-/// The personal ignore file as first written: every rule in it is an example,
-/// commented out.
+/// The personal ignore file as first written, every rule in it commented out.
 const USER_IGNORE_TEMPLATE: &str = "\
 # big-search: your personal ignore list (gitignore syntax).
 #
@@ -158,8 +157,8 @@ impl Scope {
         }
     }
 
-    /// Whether the names alone put `path` out of scope: hidden, or left out by the
-    /// effective rules. Reads nothing from disk, so it answers for a gone path too.
+    /// Whether the names alone put `path` out of scope. It reads nothing from disk, so it
+    /// also answers for a path that is gone.
     pub fn excluded(&self, path: &Path, is_dir: bool) -> bool {
         walk_down(
             path,
@@ -184,7 +183,6 @@ impl Scope {
         )
     }
 
-    /// The same decision for a walk from `root`, entry by entry.
     pub(super) fn walk_filter(&self, root: &Path) -> WalkFilter {
         let nested_sources = crate::sources::configured()
             .all()
@@ -236,7 +234,6 @@ struct Folder {
 }
 
 impl WalkFilter {
-    /// Whether the walk keeps `path`, `depth` levels below its root.
     pub(super) fn keeps(&mut self, path: &Path, depth: usize, is_dir: bool) -> bool {
         if depth == 0 {
             return true;
@@ -270,9 +267,7 @@ impl WalkFilter {
     }
 }
 
-/// Whether git ignores `path`: the nearest `.gitignore` with an opinion, up to the
-/// root of the work tree, then its `info/exclude`, then the global excludes file.
-/// Nothing brings back what an ignored folder holds.
+/// Whether git ignores `path` or a folder between its source and it.
 pub(crate) fn repo_ignored(path: &Path, is_dir: bool) -> bool {
     walk_down(path, is_dir, true, |files, _, entry, entry_is_dir| {
         files.git_opinion(entry, entry_is_dir) == Some(true)
@@ -391,8 +386,6 @@ impl FolderFiles {
         Some(files)
     }
 
-    /// Whether the first file with an opinion on `path` ignores it, `.ignore` files
-    /// before git's.
     fn ignore(&self, path: &Path, is_dir: bool) -> bool {
         first_opinion(&self.dot_ignores, path, is_dir)
             .or_else(|| self.git_opinion(path, is_dir))
@@ -414,7 +407,6 @@ impl FolderFiles {
             && path.with_file_name(sibling).is_dir()
     }
 
-    /// Whether git ignores `path`; `None` when none of its files has an opinion.
     fn git_opinion(&self, path: &Path, is_dir: bool) -> Option<bool> {
         let work_tree_len = self.work_tree_len?;
         first_opinion(&self.gitignores, path, is_dir).or_else(|| {
@@ -468,11 +460,10 @@ fn read_ignore_file(
         // The line the limit cuts would be another rule.
         bytes.truncate(memchr::memrchr(b'\n', &bytes).unwrap_or(0));
     }
-    // A byte that is not UTF-8 spoils its own line, not the others.
+    // A line that is not UTF-8 or does not parse leaves the others in force.
     let rules = String::from_utf8_lossy(&bytes);
     let mut builder = GitignoreBuilder::new(dir);
     for line in rules.trim_prefix('\u{feff}').lines() {
-        // A line that does not parse leaves the others in force.
         let _ = builder.add_line(None, line);
     }
     let rules = builder.build().ok().filter(|rules| !rules.is_empty())?;
@@ -559,8 +550,7 @@ fn below_offset(folder: &Path) -> usize {
     bytes.len() + usize::from(!bytes.ends_with(b"/"))
 }
 
-/// `path` from `offset` on, as [`below_offset`] measured it. It slices bytes, since
-/// the walk asks this about every entry.
+/// `path` from `offset` on. It slices bytes, since the walk asks this about every entry.
 fn below(path: &Path, offset: usize) -> &Path {
     let bytes = path.as_os_str().as_bytes();
     Path::new(OsStr::from_bytes(bytes.get(offset..).unwrap_or(bytes)))

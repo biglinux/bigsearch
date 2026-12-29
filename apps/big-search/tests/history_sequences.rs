@@ -42,7 +42,6 @@ impl Rng {
         (!items.is_empty()).then(|| items[self.below(items.len())].clone())
     }
 
-    /// Fisher-Yates.
     fn shuffle<T>(&mut self, items: &mut [T]) {
         for last in (1..items.len()).rev() {
             items.swap(last, self.below(last + 1));
@@ -153,7 +152,6 @@ fn has_row(conn: &Connection, id: i64) -> bool {
         .is_ok()
 }
 
-/// The objects of row `id`, or of every version.
 fn objects(conn: &Connection, id: Option<i64>) -> Vec<String> {
     conn.prepare("SELECT object FROM versions WHERE ?1 IS NULL OR file_id = ?1")
         .expect("prepare")
@@ -163,7 +161,6 @@ fn objects(conn: &Connection, id: Option<i64>) -> Vec<String> {
         .collect()
 }
 
-/// Every path the store keys a row by.
 fn keys(conn: &Connection) -> Vec<PathBuf> {
     conn.prepare("SELECT current_path FROM files WHERE current_path IS NOT NULL")
         .expect("prepare")
@@ -192,7 +189,6 @@ fn started() -> SharedHistory {
 struct World {
     docs: PathBuf,
     history: Option<SharedHistory>,
-    /// The store as the checks read it, open for the whole test.
     store: Connection,
     rng: Rng,
     trace: String,
@@ -251,7 +247,6 @@ impl World {
         }
     }
 
-    /// Start a sequence with an empty store and one kept document.
     fn reset(&mut self, seed: u64) {
         self.history = None;
         std::fs::remove_dir_all(&self.docs).expect("empty the documents folder");
@@ -371,7 +366,6 @@ impl World {
         }
     }
 
-    /// The lineages with a version in the store.
     fn lineages_kept(&self) -> HashSet<u32> {
         objects(&self.store, None)
             .iter()
@@ -379,7 +373,6 @@ impl World {
             .collect()
     }
 
-    /// A save, which the service hears only while it runs.
     fn saved(&mut self, path: &Path) {
         if let Some(history) = &self.history {
             history.note_change(path).expect("note the change");
@@ -390,7 +383,6 @@ impl World {
         }
     }
 
-    /// A deletion, which the service hears only while it runs.
     fn deleted(&mut self, path: &Path) {
         if let Some(history) = &self.history {
             history
@@ -544,7 +536,6 @@ impl World {
         }
     }
 
-    /// A folder replaced by a link to another one.
     fn link_folder(&mut self, tree: &Tree) {
         let (Some(replaced), Some(target)) =
             (self.rng.pick(&tree.folders), self.rng.pick(&tree.folders))
@@ -606,7 +597,6 @@ impl World {
         }
     }
 
-    /// Rename a document, onto another or not; whether it moved.
     fn rename(&mut self, from: &Path, to: &Path) -> bool {
         if to == from || std::fs::symlink_metadata(to).is_ok_and(|metadata| !metadata.is_file()) {
             return false;

@@ -42,7 +42,6 @@ pub(super) struct ContentBackfill {
     changed_unread: usize,
     /// Files the running pass has not reached.
     pass_ahead: usize,
-    /// Paths dropped from the catalogue since the last pass started.
     gone: BTreeSet<String>,
     /// Read files still inside the edit cooldown too, for a content search. Reset
     /// when a pass ends.
@@ -247,7 +246,6 @@ impl ContentBackfill {
         true
     }
 
-    /// End a pass that left files unread: stay pending and sleep until `retry_at`.
     fn finish_pass_deferred(&mut self, retry_at: Instant) {
         let fresh = self.has_fresh_work();
         // The next pass reads what this one left. With too many to list, it
@@ -441,8 +439,7 @@ fn prune_orphans_after_deletion(
     Ok(())
 }
 
-/// End a pass at the end of its list: close the writer, then finish, or sleep
-/// until a file left unread may be read. `true` when the backfill is done.
+/// End a pass at the end of its list; `true` when the backfill is done.
 fn end_pass(
     writer: &mut Option<IndexWriter>,
     content_backfill: &mut ContentBackfill,
@@ -487,13 +484,12 @@ fn end_pass(
 /// then a search reads a few more segments.
 const JOIN_SEGMENTS: usize = 5;
 
-/// Merge every segment of `index` into one when enough has changed (see
-/// [`crate::index::worth_compacting`]), else join the small segments that piled up
-/// beside the largest: each segment costs a cold query its own disk reads.
+/// Each segment costs a cold query its own disk reads, so all are merged once enough
+/// has changed ([`crate::index::worth_compacting`]), and the small ones are joined as
+/// they pile up.
 ///
-/// The writer's merge thread does the work and publishes the result; whoever
-/// closes the writer next waits for it. tantivy refuses a merge of segments
-/// already in one, and the next finished pass asks again.
+/// The merge runs on the writer's thread, and whoever closes the writer waits for it.
+/// tantivy refuses segments already in a merge: the next finished pass asks again.
 pub(super) fn compact_when_worth_it(index: &Index, writer: &mut IndexWriter, label: &str) {
     let Ok(metas) = index.searchable_segment_metas() else {
         return;
@@ -553,7 +549,6 @@ mod tests {
         catalog.persist().unwrap();
     }
 
-    /// Passes that read nothing wait longer each time.
     #[test]
     fn busy_file_keeps_the_backfill_pending() {
         let _lock = env_lock();
@@ -596,7 +591,6 @@ mod tests {
         assert_eq!(hits.len(), 1);
     }
 
-    /// A folder has no text to read and never counts.
     #[test]
     fn changed_file_counts_as_unread() {
         let _lock = env_lock();

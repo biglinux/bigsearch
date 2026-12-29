@@ -159,10 +159,9 @@ impl SharedHistory {
         }
     }
 
-    /// Forget the versions of one document, also from a store turned off: every
-    /// row kept under or parked from one of `spellings` or `file_at`, and every row
-    /// recorded for the file at `file_at`. Whatever is listed through any of them
-    /// is erased.
+    /// Forget the versions of one document, also from a store turned off: every row
+    /// kept under or parked from one of `spellings` or `file_at`, and every row
+    /// recorded for the file at `file_at`.
     pub fn forget(&self, spellings: &[impl AsRef<Path>], file_at: Option<&Path>) -> Result<()> {
         let file = file_at.map(identity_at).transpose()?.flatten();
         self.lock().forget(spellings, file_at, file)
@@ -203,9 +202,8 @@ impl SharedHistory {
     }
 
     /// Settle the row at `path` once the watcher heard a change there, before its
-    /// version is due. The file there is the row's document saved again, unless
-    /// that document was found gone: then another file arrived, and the row is
-    /// parked.
+    /// version is due: the file there is the row's document saved again, unless that
+    /// document was found gone, which parks the row.
     pub fn note_change(&self, path: &Path) -> Result<()> {
         loop {
             let Some(kept) = self.lock().row_at(path)? else {
