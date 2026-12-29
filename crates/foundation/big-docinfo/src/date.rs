@@ -578,7 +578,7 @@ pub fn scored_date(text: &str) -> Option<(String, i32)> {
     let title_end = third_line_start(text);
     let mut cursor = LineCursor::default();
     let mut best: Option<(i32, f64, String)> = None;
-    let mut first_stamp: Option<(usize, String)> = None;
+    let mut first_stamp: Option<String> = None;
     for found in found_all {
         cursor.advance_to(text, found.at);
         let before_raw = &text[..found.at];
@@ -602,9 +602,7 @@ pub fn scored_date(text: &str) -> Option<(String, i32)> {
             continue;
         }
         if STAMP.is_match(&norm(window)) {
-            if first_stamp.as_ref().is_none_or(|(at, _)| found.at < *at) {
-                first_stamp = Some((found.at, found.iso));
-            }
+            first_stamp.get_or_insert(found.iso);
             continue;
         }
         let mut score = role_score(text, &found, &cursor, scope, title_end);
@@ -618,7 +616,7 @@ pub fn scored_date(text: &str) -> Option<(String, i32)> {
     }
     best.filter(|(score, _, _)| *score >= 1)
         .map(|(score, _, iso)| (iso, score))
-        .or(first_stamp.map(|(_, iso)| (iso, 0)))
+        .or(first_stamp.map(|iso| (iso, 0)))
 }
 
 /// Where the third non-empty line starts: a cited act opening a line up to

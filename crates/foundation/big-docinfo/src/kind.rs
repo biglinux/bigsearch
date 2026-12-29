@@ -17,6 +17,7 @@ const HEAD_CHARS: usize = 600;
 
 /// (language, kind, pattern). Within a language, order breaks ties at the same
 /// position ("extrato de contrato" is a contract; "certificado médico" is health).
+/// A word two languages share stands under the first, whose rule wins.
 const RULES: &[(&str, &str, &str)] = &[
     (
         "pt",
@@ -151,11 +152,10 @@ const RULES: &[(&str, &str, &str)] = &[
     ),
     ("en", "orcamento", r"\b(quote|quotation|estimate)\b"),
     ("en", "anotacoes", r"^(notes|to do|todo|shopping list)\b"),
-    ("es", "contrato", r"\bcontrato\b"),
     (
         "es",
         "fatura_boleto",
-        r"\b(recibo|factura) de (luz|agua|gas|telefono)\b",
+        r"\bfactura de (luz|agua|gas|telefono)\b",
     ),
     ("es", "nota_fiscal", r"\bfactura\b"),
     ("es", "extrato", r"\bextracto (bancario|de cuenta)\b"),
@@ -182,21 +182,17 @@ const RULES: &[(&str, &str, &str)] = &[
         r"\bcertificado\b|\bcertificacion\b|\bdeclaracion jurada\b|\bconstancia\b",
     ),
     ("es", "relatorio", r"\binforme\b|\bmemoria anual\b"),
-    (
-        "es",
-        "oficio_carta",
-        r"\boficio\b|\bsolicitud\b|^estimad[oa]s?\b|\bmemorando\b",
-    ),
-    ("es", "email", r"^de \S+.*\b(para|asunto)\b"),
+    ("es", "oficio_carta", r"\bsolicitud\b|^estimad[oa]s?\b"),
+    ("es", "email", r"^de \S+.*\basunto\b"),
     (
         "es",
         "curriculo",
         r"\bcurriculum\b|\bhoja de vida\b|\bexperiencia (laboral|profesional)\b",
     ),
-    ("es", "manual", r"\bmanual\b|\binstrucciones\b"),
+    ("es", "manual", r"\binstrucciones\b"),
     ("es", "orcamento", r"\bpresupuesto\b|\bcotizacion\b"),
     ("es", "artigo", r"\bresumen\b.*\bmetodologia\b"),
-    ("es", "anotacoes", r"^(notas|apuntes)\b"),
+    ("es", "anotacoes", r"^apuntes\b"),
 ];
 
 /// All rules as one alternation, one group per rule: the leftmost match wins and,
@@ -270,10 +266,8 @@ const LABELS_EN: &[(&str, &str)] = &[
 ];
 const LABELS_ES: &[(&str, &str)] = &[
     ("nota_fiscal", "Factura"),
-    ("recibo", "Recibo"),
     ("fatura_boleto", "Cobro"),
     ("extrato", "Extracto"),
-    ("contrato", "Contrato"),
 ];
 const LABELS_PT: &[(&str, &str)] = &[
     ("nota_fiscal", "Nota fiscal"),
