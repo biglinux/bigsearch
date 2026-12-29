@@ -91,9 +91,11 @@ brings them back, so they carry a format number (`user_version`,
 Rules:
 
 - The indexes are never synced (`nosync_dir.rs`). A power cut may lose the last
-  commits. The next start compares counts: up to 1 % missing names are added
-  back (`recovery::match_name_index`), and a larger difference recreates the
-  index and walks.
+  commits. The next start compares counts (`recovery::match_name_index`). Up to
+  1,000 missing names, or 1 % of the catalogue if that is more, are added back; a
+  larger gap recreates the index and walks. So does a surplus of more than 10,000
+  documents that is also over a fifth of the catalogue; a run cut short between
+  two commits leaves a smaller one, which is left alone.
 - Write in this order: index commit, folder list, catalogue, run record. A stop
   between two of them leaves folders that the next start compares again.
 - An index is recreated only when it is damaged, missing, unreadable (`EIO`) or
@@ -163,6 +165,9 @@ Every indexed file may have been written by someone else.
   can be replaced by a FIFO, which would block a worker forever, so it checks the
   descriptor. It also leaves alone a file another program holds a lease on.
 - The first bytes choose the reader, then the extension.
+- Text that is not UTF-8 is UTF-16 by its first bytes, or Windows-1252 while ASCII
+  letters outnumber the other bytes (`extract/decode.rs`). Any other encoding is
+  not guessed: a wrong guess indexes words nobody wrote.
 - Text kept per file is capped (`extract_max_mb`), and so are an archive's
   size, entries, decompressed parts and total markup, a mail's nesting, an RTF's
   groups and an EPUB's chapters.
@@ -194,8 +199,9 @@ its case endings (Russian, Ukrainian), ranked below the word as typed.
 
 **Both** ranks first the files found by name and by content.
 
-**Lists** ("every picture under my home") come from the catalogue: they need no
-index, and the count is exact.
+**Lists** ("every PDF under my home") come from the catalogue: they need no index,
+and the count is exact. The catalogue knows no types, so a list by type or kind
+comes from the name index, in no order and up to 5000 files.
 
 A query reads only the documents its page needs and counts from the index up to
 5000. Reads dominate on a cold hard disk, at about 10 ms each, so query readers

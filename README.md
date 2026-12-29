@@ -42,7 +42,8 @@ systemctl --user restart big-search
 
 You need Linux with systemd, Rust 1.100.0 (rustup picks it up from
 `rust-toolchain.toml`), SQLite 3, pkgconf and shared-mime-info, plus poppler to
-read PDF files and antiword for Word 97-2003 files.
+read PDF files and antiword for Word 97-2003 files. If you add one of those two
+later, `big-search rebuild` reads the documents it was missing for.
 
 ```sh
 cargo build --release
@@ -92,6 +93,10 @@ included, 1 on an error and 2 on a command line it does not understand.
 
 Without the service, searches read the index directly.
 
+Plain text is read as UTF-8, UTF-16 or, for the languages of Western Europe,
+Windows-1252 and Latin-1. A text file in another old encoding, such as KOI8-R or
+Shift JIS, is found by its name only.
+
 The service hears files as they change, and at its start finds those created,
 renamed or deleted while it was stopped. A file edited in place while it was
 stopped needs `big-search rescan`.
@@ -107,11 +112,12 @@ big-search versions ~/Documents/report.odt
 cp PATH_FROM_THE_LIST ~/Documents/report-earlier.odt
 ```
 
-The copies thin out with age: the one before your last save, one for each hour of
-the last day, one a day for a week, then one a week, for 30 days. Together they
-use at most a twentieth of the disk and never over 10 GiB. Office, text and
-drawing files up to 128 MiB are covered; documents in a git repository are left
-to git.
+The copies thin out with age: one for each hour of the last day, one a day for a
+week, then one a week, for 30 days. A document has about ten, at most half of them
+from the last day, and the one before your last save is always among them.
+Together the copies use at most a twentieth of the disk and never over 10 GiB.
+Office, text and drawing files up to 128 MiB are covered; documents in a git
+repository are left to git.
 
 `big-search forget-versions FILE` erases the copies of a file, and
 `big-search config set history false` turns this off.
