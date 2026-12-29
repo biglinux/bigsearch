@@ -6,6 +6,7 @@
 //! the stores of `history` and `origin`.
 use crate::sqlite::{self, subtree_range};
 use anyhow::{Context, Result};
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
@@ -703,6 +704,9 @@ fn key(path: &Path) -> String {
 fn open_state_db(db_path: &Path) -> Result<Connection> {
     // Opening writes the schema, so it waits for a scan pass that holds the write lock.
     let conn = sqlite::open_store(db_path, Duration::from_secs(5))?;
+    // Closing would copy the log into the file and wait for the disk, for seconds when it
+    // is busy. A stop leaves the log for the next start to read, as a crash does.
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     map_file(&conn)?;
     init_schema(&conn)?;
     Ok(conn)

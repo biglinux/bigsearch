@@ -471,6 +471,10 @@ fn damaged_content_rows_are_replaced() {
         state.check().unwrap();
         state
             .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .unwrap();
+        state
+            .conn
             .query_row(
                 "SELECT pageno FROM dbstat WHERE name = 'file_state' AND pagetype = 'leaf' LIMIT 1",
                 [],
