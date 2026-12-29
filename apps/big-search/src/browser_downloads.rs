@@ -256,10 +256,7 @@ mod tests {
             path.to_string_lossy().into_owned()
         };
         let webkit = |unix: i64| (unix + 11_644_473_600) * 1_000_000;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
+        let now = crate::epoch::now_secs();
         let (fresh, replaced) = (file("fresh.pdf"), file("replaced.pdf"));
         let url = |host: &str| Some(format!("https://{host}/f"));
         let rows = vec![

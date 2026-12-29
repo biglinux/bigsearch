@@ -2,6 +2,7 @@
 //! lets the next start trust the saved list instead of walking.
 
 use crate::catalogue::State;
+use crate::epoch::epoch_secs;
 use anyhow::Result;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::HashSet;
@@ -52,15 +53,6 @@ pub fn saved_run_started(watch_list: &State, fingerprint: i64) -> Option<SystemT
 /// The database cannot be read.
 pub fn run_is_recorded(state: &State) -> Result<bool> {
     Ok(state.meta(RUN_FINGERPRINT)?.is_some())
-}
-
-/// Seconds since 1970 of `time`; 0, which makes every folder look changed,
-/// for an earlier one.
-pub(super) fn epoch_secs(time: SystemTime) -> i64 {
-    time.duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|since_epoch| i64::try_from(since_epoch.as_secs()).ok())
-        .unwrap_or(0)
 }
 
 /// Drop the last run's record, so the next start walks.

@@ -12,7 +12,7 @@ use arguments::{
 };
 use big_indexd_client::{CANDIDATE_CEILING, Client, ClientError};
 use big_search::{
-    catalogue, config, content, extract, index, ipc, mounts, origin, query, scan, settings,
+    catalogue, config, content, epoch, extract, index, ipc, mounts, origin, query, scan, settings,
     terminal_text, throttle, watch,
 };
 use color::{bold, dim, green, print_note, yellow};
@@ -305,7 +305,7 @@ fn cmd_origin(tokens: &[String]) -> Result<()> {
     let origin = match daemon_client()?.origin(&asked) {
         Ok(origin) => origin,
         Err(ClientError::Io(_)) => {
-            origin::OriginReader::new(config::origin_db_path()).origin(Path::new(&asked))
+            origin::OriginReader::new(config::origin_db_path()).origin(Path::new(&asked))?
         }
         Err(error) => return Err(daemon_error(error)),
     };
@@ -369,11 +369,7 @@ fn explain_unavailable(reason: big_indexd_client::Unavailable) -> &'static str {
 /// How long ago, in words: this binary has no time zone database to write a
 /// local date with.
 fn how_long_ago(saved_at: i64) -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs() as i64)
-        .unwrap_or(0);
-    let seconds = (now - saved_at).max(0);
+    let seconds = (epoch::now_secs() - saved_at).max(0);
     match seconds {
         0..=90 => "just now".to_string(),
         91..=5399 => format!("{} min ago", seconds / 60),

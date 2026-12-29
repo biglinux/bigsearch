@@ -1,18 +1,19 @@
 //! Lightweight file origin/provenance store. Search remains owned by Tantivy;
 //! this SQLite sidecar is consulted only for explicit origin requests or when a
 //! query asks for origin summaries.
+use crate::epoch::now_secs;
+use crate::sqlite;
 use anyhow::{Context, Result};
 use big_indexd_client::{Hit, OriginProvenance, OriginSummary};
 use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
-    params_from_iter,
+    Connection, OptionalExtension, Transaction, TransactionBehavior, params, params_from_iter,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 mod departures;
 mod downloads;
@@ -23,7 +24,9 @@ pub(crate) use departures::{Departure, Departures};
 pub(crate) use downloads::domain_from_url;
 use downloads::{read_xdg_origin_domain, should_probe_xdg_origin};
 
-const SCHEMA_VERSION: &str = "2";
+/// The format this build writes; the store holds it as `schema_version`. A
+/// format older builds cannot write takes the next number.
+const SCHEMA_VERSION: u32 = 2;
 const ORIGIN_CAPABILITY: &str = "file_origin";
 const ORIGIN_REGISTER_CAPABILITY: &str = "file_origin_register";
 
@@ -219,14 +222,15 @@ impl OriginWriter {
     ///
     /// # Errors
     ///
-    /// Returns an error when the origin database cannot be opened or its schema created.
+    /// Returns an error when the origin database cannot be opened or its schema
+    /// created, or a newer version of this program wrote it.
     pub fn open(path: PathBuf) -> Result<Self> {
         if !settings().enabled {
             return Ok(Self { conn: None });
         }
-        let conn =
-            open_writer(&path).with_context(|| format!("open origin db {}", path.display()))?;
-        Ok(Self { conn: Some(conn) })
+        Ok(Self {
+            conn: Some(open_writer(&path)?),
+        })
     }
 
     pub fn disabled() -> Self {
@@ -462,13 +466,18 @@ impl OriginReader {
         }
     }
 
-    pub fn origin(&self, path: &Path) -> Option<OriginProvenance> {
+    /// Where the file at `path` came from; `None` when nothing is recorded of
+    /// it or file origin is turned off.
+    ///
+    /// # Errors
+    ///
+    /// The store cannot be read, or holds another version's format.
+    pub fn origin(&self, path: &Path) -> Result<Option<OriginProvenance>> {
         if !settings().enabled || !settings().query_enabled {
-            return None;
+            return Ok(None);
         }
-        self.with_connection(|conn| select_record(conn, &path_key(path)).ok().flatten())
-            .flatten()
-            .map(OriginRecord::into_provenance)
+        let record = self.with_connection(|conn| select_record(conn, &path_key(path)))?;
+        Ok(record.flatten().map(OriginRecord::into_provenance))
     }
 
     pub fn attach_summaries(&self, hits: &mut [Hit]) {
@@ -476,11 +485,12 @@ impl OriginReader {
             return;
         }
         let paths: Vec<String> = hits.iter().map(|hit| hit.path.clone()).collect();
-        let Some(records) = self.with_connection(|conn| select_records(conn, &paths).ok()) else {
-            return;
-        };
-        let Some(records) = records else {
-            return;
+        let records = match self.with_connection(|conn| select_records(conn, &paths)) {
+            Ok(records) => records.unwrap_or_default(),
+            Err(error) => {
+                log::warn!("results shown without their origins: {error:#}");
+                return;
+            }
         };
         for hit in hits {
             if let Some(origin_provenance) = records.get(&hit.path).cloned() {
@@ -489,16 +499,16 @@ impl OriginReader {
         }
     }
 
-    fn with_connection<T>(&self, f: impl FnOnce(&Connection) -> T) -> Option<T> {
+    /// What `read` finds in the store, or `None` while there is no store.
+    fn with_connection<T>(&self, read: impl FnOnce(&Connection) -> Result<T>) -> Result<Option<T>> {
         if !self.path.exists() {
-            return None;
+            return Ok(None);
         }
-        if self.conn.borrow().is_none() {
-            let conn = open_reader(&self.path).ok()?;
-            *self.conn.borrow_mut() = Some(conn);
+        let mut conn = self.conn.borrow_mut();
+        if conn.is_none() {
+            *conn = open_reader(&self.path)?;
         }
-        let conn = self.conn.borrow();
-        Some(f(conn.as_ref()?))
+        conn.as_ref().map(read).transpose()
     }
 }
 
@@ -511,20 +521,20 @@ pub(crate) fn forget_all(path: &Path) -> Result<()> {
     if !path.exists() {
         return Ok(());
     }
-    let conn = open_writer(path).with_context(|| format!("open origin db {}", path.display()))?;
+    let conn = open_writer(path)?;
     conn.execute("DELETE FROM file_origin", [])?;
     crate::catalogue::erase_deleted_rows(&conn)?;
     log::info!("every recorded file origin was forgotten");
     Ok(())
 }
 
-/// The origin store's tables, created when missing.
+/// The origin store's tables and indexes, created when missing. `dev` stays,
+/// unread, for the builds that record it.
 const ORIGIN_SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS meta (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
     );
-    INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '1');
     CREATE TABLE IF NOT EXISTS file_origin (
         path TEXT PRIMARY KEY,
         dev INTEGER,
@@ -544,42 +554,100 @@ const ORIGIN_SCHEMA: &str = "
     );
     CREATE INDEX IF NOT EXISTS idx_file_origin_kind_time
         ON file_origin(kind, first_seen_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_file_origin_fs_ino ON file_origin(fs, ino);
 ";
 
+/// How long a writer waits for another writer's transaction. Two write here:
+/// the watcher, at idle priority, and the connection threads that register
+/// what desktop apps report. On a busy machine the scheduler can leave an
+/// idle-priority thread off the CPU for a second in the middle of its
+/// transaction, and a 25 ms wait then failed the app's registration
+/// ("database is locked"), losing the origin. Each connection has its own
+/// thread, so waiting holds up only the app that asked.
+const WRITER_BUSY_WAIT: Duration = Duration::from_secs(5);
+
 fn open_writer(path: &Path) -> Result<Connection> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("create origin dir {}", parent.display()))?;
+    let conn = sqlite::open_store(path, WRITER_BUSY_WAIT)?;
+    let version = schema_version(&conn)?;
+    if version == Some(SCHEMA_VERSION) {
+        return Ok(conn);
     }
-    let conn = Connection::open(path)?;
-    configure_connection(&conn)?;
-    conn.execute_batch(ORIGIN_SCHEMA)?;
-    add_identity_columns(&conn)?;
-    conn.execute_batch(
-        "DROP INDEX IF EXISTS idx_file_origin_dev_ino;
-         CREATE INDEX IF NOT EXISTS idx_file_origin_fs_ino ON file_origin(fs, ino);",
+    if let Some(version) = version {
+        anyhow::ensure!(version < SCHEMA_VERSION, unreadable_format(path, version));
+        upgrade_first_format(&conn)?;
+    }
+    let transaction = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
+    transaction.execute_batch(ORIGIN_SCHEMA)?;
+    transaction.execute(
+        "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [SCHEMA_VERSION],
     )?;
-    conn.execute(
-        "UPDATE meta SET value = ?1 WHERE key = 'schema_version'",
-        params![SCHEMA_VERSION],
-    )?;
-    // Lookups go by key or by one index and need no statistics: those taken
-    // while the store was small have every lookup read the whole table once it
-    // grows, and the ANALYZE of `PRAGMA optimize` fails a registration beside
-    // another connection ("database is locked") without the busy wait.
-    let has_statistics: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'sqlite_stat1')",
+    transaction.commit()?;
+    if version.is_none() {
+        return Ok(conn);
+    }
+    // The connection that drops statistics keeps those it loaded.
+    sqlite::open_store(path, WRITER_BUSY_WAIT)
+}
+
+/// The store at `path`, or `None` while the connection creating it has not
+/// written its tables.
+fn open_reader(path: &Path) -> Result<Option<Connection>> {
+    let conn = sqlite::open_read_only(path, Duration::from_millis(25))?;
+    let Some(version) = schema_version(&conn)? else {
+        return Ok(None);
+    };
+    anyhow::ensure!(version == SCHEMA_VERSION, unreadable_format(path, version));
+    Ok(Some(conn))
+}
+
+/// The format the store records; `None` before its tables exist.
+fn schema_version(conn: &Connection) -> Result<Option<u32>> {
+    let created: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'meta')",
         [],
         |row| row.get(0),
     )?;
-    if has_statistics {
-        conn.execute_batch(
-            "DROP TABLE IF EXISTS sqlite_stat1; DROP TABLE IF EXISTS sqlite_stat4;",
-        )?;
-        // The connection that drops them keeps the statistics it loaded.
-        return open_writer(path);
+    if !created {
+        return Ok(None);
     }
-    Ok(conn)
+    let recorded: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'schema_version'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    recorded
+        .map(|version| {
+            version
+                .parse()
+                .with_context(|| format!("the origin store's format reads {version:?}"))
+        })
+        .transpose()
+}
+
+fn unreadable_format(path: &Path, version: u32) -> String {
+    format!(
+        "{} is in format {version}, and this version of big-search reads format {SCHEMA_VERSION}",
+        path.display()
+    )
+}
+
+/// Bring a store in format 1 to the columns of format 2. Run again after an
+/// interruption, it does what is left.
+fn upgrade_first_format(conn: &Connection) -> Result<()> {
+    add_identity_columns(conn)?;
+    // Lookups go by key or by one index and need no statistics: those taken
+    // while the store was small have every lookup read the whole table once it
+    // grows.
+    conn.execute_batch(
+        "DROP INDEX IF EXISTS idx_file_origin_dev_ino;
+         DROP TABLE IF EXISTS sqlite_stat1;
+         DROP TABLE IF EXISTS sqlite_stat4;",
+    )?;
+    Ok(())
 }
 
 /// Add the [`crate::history::identity`] columns, once, to a store that recorded
@@ -639,51 +707,6 @@ fn add_identity_columns(conn: &Connection) -> Result<()> {
         }
     }
     transaction.commit()?;
-    Ok(())
-}
-
-fn open_reader(path: &Path) -> Result<Connection> {
-    let conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    configure_reader_connection(&conn)?;
-    Ok(conn)
-}
-
-/// How long a writer waits for another writer's transaction. Two write here:
-/// the watcher, at idle priority, and the connection threads that register
-/// what desktop apps report. On a busy machine the scheduler can leave an
-/// idle-priority thread off the CPU for a second in the middle of its
-/// transaction, and a 25 ms wait then failed the app's registration
-/// ("database is locked"), losing the origin. Each connection has its own
-/// thread, so waiting holds up only the app that asked.
-const WRITER_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-
-fn configure_connection(conn: &Connection) -> Result<()> {
-    conn.busy_timeout(WRITER_BUSY_TIMEOUT)?;
-    conn.execute_batch(
-        "
-        PRAGMA journal_mode = WAL;
-        PRAGMA synchronous = NORMAL;
-        PRAGMA cache_size = -1024;
-        PRAGMA wal_autocheckpoint = 256;
-        PRAGMA journal_size_limit = 1048576;
-        PRAGMA foreign_keys = ON;
-        ",
-    )?;
-    Ok(())
-}
-
-fn configure_reader_connection(conn: &Connection) -> Result<()> {
-    conn.busy_timeout(std::time::Duration::from_millis(25))?;
-    conn.execute_batch(
-        "
-        PRAGMA query_only = ON;
-        PRAGMA cache_size = -1024;
-        PRAGMA foreign_keys = ON;
-        ",
-    )?;
     Ok(())
 }
 
@@ -950,11 +973,4 @@ fn identity_of(path: &Path) -> Option<(i64, i64, Option<i64>)> {
 
 fn path_key(path: &Path) -> String {
     path.to_string_lossy().into_owned()
-}
-
-fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or(0)
 }

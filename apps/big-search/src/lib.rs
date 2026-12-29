@@ -3,6 +3,7 @@
 //! `extract`, the untrusted-document parsing path the fuzz targets exercise).
 //!
 //! - `config`, `settings`: data and runtime paths; the configured sources and policy.
+//! - `sqlite`, `epoch`: how the stores are opened, and the times they keep.
 //! - `scan`, `scan_roots`, `watch`, `mounts`: walking the sources and following changes.
 //! - `index`, `nosync_dir`, `catalogue`: the tantivy indexes and the state they are
 //!   checked against.
@@ -19,6 +20,7 @@ pub mod catalogue;
 pub mod cjk_tokenizer;
 pub mod config;
 pub mod content;
+pub mod epoch;
 pub mod extract;
 mod extract_mail;
 mod extract_pdf;
@@ -38,6 +40,7 @@ pub mod scan;
 pub mod scan_roots;
 pub mod settings;
 mod simplified_chinese;
+mod sqlite;
 #[cfg(test)]
 mod test_env;
 pub mod throttle;

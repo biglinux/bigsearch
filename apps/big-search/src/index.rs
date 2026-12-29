@@ -747,11 +747,8 @@ pub(crate) fn delete_all_except(
         let folder = folder.to_string_lossy();
         let itself = TermQuery::new(term(&folder), IndexRecordOption::Basic);
         clauses.push((Occur::MustNot, Box::new(itself)));
-        // `0` follows `/`: every path that starts with the folder's.
-        let below = RangeQuery::new(
-            Bound::Included(term(&format!("{folder}/"))),
-            Bound::Excluded(term(&format!("{folder}0"))),
-        );
+        let (low, high) = crate::sqlite::subtree_range(&folder);
+        let below = RangeQuery::new(Bound::Included(term(&low)), Bound::Excluded(term(&high)));
         clauses.push((Occur::MustNot, Box::new(below)));
     }
     writer.delete_query(Box::new(BooleanQuery::new(clauses)))?;
