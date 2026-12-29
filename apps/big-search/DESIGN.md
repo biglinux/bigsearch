@@ -665,6 +665,14 @@ points at the data folder). `state.sqlite` alone is read through a 64 MiB mmap
 window: a disk error under a mapping kills the process, and only its rows can
 be read from the sources again.
 
+`history.sqlite` and `origin.sqlite` hold what no walk can bring back, so each
+records its format: `user_version` in the first, `schema_version` in the `meta`
+table of the second. Opening one brings an older format up to date. A newer
+one, met after a downgrade, is left untouched: the program keeps no versions or
+origins until it is updated again, and `big-search versions` and
+`big-search origin` say why. A change that older builds could not write takes
+the next number.
+
 Peak memory does not grow with the catalogue:
 
 - A reconcile (`scan::sync`, overflow and rebuild) records the paths the
@@ -803,8 +811,9 @@ D-Bus. `deny.toml` admits crates.io only, and `Cargo.lock` is committed.
   that disk is plugged in, and a rename of the link, or of a folder above it,
   or of another link over it, keeps it there. A link is learned of from its
   rename or the hourly sweep: one made and removed, or renamed twice at once,
-  before either leaves its rows as those of a deletion. All its versions but the newest stay inside the
-  space budget. Once the link is removed, the grace period runs. A parked row
+  before either leaves its rows as those of a deletion. Where a document had
+  left both names of a renamed link, the new name lists the last to leave. All
+  its versions but the newest stay inside the space budget. Once the link is removed, the grace period runs. A parked row
   has no path, is never listed or given one again, is erased by
   `forget_versions` through the path it was parked from, and expires as a
   missing document's does. So a document moved, or edited, while the service
@@ -823,8 +832,10 @@ D-Bus. `deny.toml` admits crates.io only, and `Cargo.lock` is committed.
   walking start (the first one included), on `big-search rescan`, on resume
   and after an inotify overflow. A document created while the service was
   stopped, or present when versions are turned on, gets its first version at
-  the next rescan or its first heard save. Origin and browser downloads are
-  optional the same way (`origin`, `origin-browser-history`).
+  the next rescan or its first heard save. One another program holds when its
+  version is due is tried again every 3 seconds for a minute. Origin and
+  browser downloads are optional the same way (`origin`,
+  `origin-browser-history`).
 - A recorded origin leaves with its file. When the watcher hears a file deleted
   or moved out of the watched folders and its path is still vacant 5 seconds
   later, the record is deleted, so a new file under that name shows no origin;

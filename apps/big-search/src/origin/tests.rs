@@ -46,7 +46,7 @@ fn newer_format_left_untouched() {
 fn writer_waits_for_open_transaction() {
     let db = temporary_origin_path("busy");
     drop(OriginWriter::open(db.clone()).unwrap());
-    let holder = Connection::open(&db).unwrap();
+    let holder = open_writer(&db).unwrap();
     holder.execute_batch("BEGIN IMMEDIATE").unwrap();
     let release = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(300));
@@ -86,7 +86,7 @@ fn upgrade_drops_statistics() {
         )
         .unwrap()
     };
-    let watcher = Connection::open(&db).unwrap();
+    let watcher = sqlite::open_store(&db, Duration::ZERO).unwrap();
     assert!(!plan(&watcher).contains("idx_file_origin_fs_ino"));
     let conn = open_writer(&db).unwrap();
     // A statement that runs, unlike EXPLAIN, notices the schema changed.
@@ -278,7 +278,7 @@ const STORE_RECORDING_DEVICES: &str = "
 
 /// An old store at `db` with a row per `(path, ino)`, each on device `dev`.
 fn write_store_recording_devices(db: &Path, dev: i64, rows: &[(String, i64)]) {
-    let old = Connection::open(db).unwrap();
+    let old = sqlite::open_store(db, Duration::ZERO).unwrap();
     old.execute_batch(STORE_RECORDING_DEVICES).unwrap();
     for (path, ino) in rows {
         old.execute(
@@ -380,7 +380,7 @@ fn departures_settle_by_what_followed() {
     let folder = db.parent().unwrap().to_path_buf();
     let at = |name: &str| folder.join(name);
     let writer = OriginWriter::open(db.clone()).unwrap();
-    let conn = Connection::open(&db).unwrap();
+    let conn = open_writer(&db).unwrap();
     for (born, name) in (1..).zip(["a", "c", "old", "reused", "twice"]) {
         record(&conn, &at(name), born, name, 0);
     }

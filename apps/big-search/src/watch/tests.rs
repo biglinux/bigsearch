@@ -428,7 +428,7 @@ fn failed_index_passes_saves_on() {
     std::fs::write(&during, "during").unwrap();
     let (mut watch_loop, tx, history_rx) = stopping_loop(&base, &roots);
     // What a walk compares the disk with: without it every walk fails.
-    rusqlite::Connection::open(base.join("state.db"))
+    crate::sqlite::open_store(&base.join("state.db"), Duration::ZERO)
         .unwrap()
         .execute_batch("DROP TABLE file_state")
         .unwrap();
@@ -473,7 +473,7 @@ fn failed_index_settles_origins() {
     let (mut watch_loop, _tx, _history_rx) = stopping_loop(&base, &[]);
     let origin_db = base.join("origin.sqlite");
     watch_loop.origin_writer = origin::OriginWriter::open(origin_db.clone()).unwrap();
-    let records = rusqlite::Connection::open(&origin_db).unwrap();
+    let records = crate::sqlite::open_store(&origin_db, Duration::ZERO).unwrap();
     let deleted = base.join("deleted.pdf");
     records
         .execute(
@@ -510,7 +510,7 @@ fn stop_outranks_failed_batch() {
     for wakes in [vec![], vec![WatchMessage::Heard]] {
         let case = base.join(format!("case-{}", wakes.len()));
         let (watch_loop, tx, _history_rx) = stopping_loop(&case, &roots);
-        let db = rusqlite::Connection::open(case.join("state.db")).unwrap();
+        let db = crate::sqlite::open_store(&case.join("state.db"), Duration::ZERO).unwrap();
         db.execute_batch(
             "DROP TABLE file_state;
              INSERT INTO meta(key, value) VALUES ('watch_fingerprint', 7);",

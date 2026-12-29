@@ -178,6 +178,10 @@ fn still_on_disk(rows: Vec<(String, Option<String>, i64, i64)>) -> Vec<(PathBuf,
 /// When the browser writes anyway, SQLite may return an error or wrong rows.
 /// The caller drops the batch when the file's size or mtime moved during the
 /// read; a write the browser started before the read began goes unnoticed.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "kept: a browser's database, whose settings are not ours"
+)]
 fn open_readonly(path: &Path) -> Result<Connection> {
     Connection::open_with_flags(
         immutable_uri(path),
@@ -233,8 +237,9 @@ mod tests {
             let history = dir.join(std::ffi::OsStr::from_bytes(name));
             // Written through another name: this checks the reading side alone.
             let plain = dir.join("plain");
-            Connection::open(&plain)
-                .and_then(|db| db.execute_batch("CREATE TABLE downloads (id)"))
+            crate::sqlite::open_store(&plain, std::time::Duration::ZERO)
+                .unwrap()
+                .execute_batch("CREATE TABLE downloads (id)")
                 .unwrap();
             std::fs::rename(&plain, &history).unwrap();
             let tables: i64 = open_readonly(&history)

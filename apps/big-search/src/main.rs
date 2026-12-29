@@ -362,6 +362,10 @@ fn explain_unavailable(reason: big_indexd_client::Unavailable) -> &'static str {
         Unavailable::NoReflink => "this disk keeps no earlier versions",
         Unavailable::OldKernel => "this system's kernel is too old to keep versions",
         Unavailable::LiveSession => "a live session keeps nothing",
+        Unavailable::NewerStore => {
+            "a newer version of big-search keeps the versions here; update it to see them"
+        }
+        Unavailable::StoreFailed => "the versions kept cannot be read; the service's log says why",
         Unavailable::Unknown => "this service keeps no versions here",
     }
 }

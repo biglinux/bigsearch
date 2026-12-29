@@ -1,4 +1,8 @@
 //! Scratch directories for the tests.
+#![allow(
+    dead_code,
+    reason = "every test binary compiles this module; each uses part of it"
+)]
 
 use std::path::{Path, PathBuf};
 
@@ -58,10 +62,6 @@ pub fn scratch_dir_in(parent: &Path, name: &str) -> ScratchDir {
 
 /// Whether the tests run as root, who reads a folder of any mode: a test of a
 /// permission refusal has nothing to show then.
-#[allow(
-    dead_code,
-    reason = "every test binary compiles this module; only some test permissions"
-)]
 pub fn runs_as_root() -> bool {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata("/proc/self").is_ok_and(|process| process.uid() == 0)

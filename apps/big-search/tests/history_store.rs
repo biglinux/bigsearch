@@ -39,13 +39,13 @@ mod test_env;
 /// test would skip itself on the very machine it was meant to cover. And no
 /// hidden component anywhere in the path: the scanner excludes those, so the
 /// documents would not be eligible.
-fn scratch_home() -> PathBuf {
-    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("history-store");
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(root.join("Documentos")).expect("scratch home");
-    std::fs::create_dir_all(root.join("data")).expect("scratch data");
+fn scratch_home() -> test_env::scratch::ScratchDir {
     // Canonical, as the service's own paths are.
-    std::fs::canonicalize(&root).expect("canonical scratch home")
+    let build = std::fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).expect("canonical build folder");
+    let home = test_env::scratch::scratch_dir_in(&build, "history-store");
+    std::fs::create_dir(home.join("Documentos")).expect("scratch home");
+    std::fs::create_dir(home.join("data")).expect("scratch data");
+    home
 }
 
 fn write_by_replacing(path: &Path, contents: &str) {

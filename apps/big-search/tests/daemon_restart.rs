@@ -778,3 +778,59 @@ fn damaged_catalogue_rebuilds_names() {
         std::fs::remove_file(database.with_added_extension("damaged")).unwrap();
     }
 }
+
+/// After a downgrade the versions and origins a later release wrote are left
+/// as they are, and the commands that read them say why they show none.
+#[test]
+fn newer_stores_left_untouched() {
+    let sandbox = Sandbox::new("bs-restart-newer");
+    let data = sandbox.data.join("big-search");
+    std::fs::create_dir_all(&data).unwrap();
+    let stores = [
+        ("history.sqlite", "PRAGMA user_version = 99"),
+        (
+            "origin.sqlite",
+            "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO meta VALUES ('schema_version', '99')",
+        ),
+    ]
+    .map(|(name, schema)| {
+        let store = data.join(name);
+        rusqlite::Connection::open(&store)
+            .unwrap()
+            .execute_batch(&format!(
+                "PRAGMA journal_mode = WAL; CREATE TABLE later (x); {schema};"
+            ))
+            .unwrap();
+        let bytes = std::fs::read(&store).unwrap();
+        (store, bytes)
+    });
+    let configured = sandbox
+        .command(&["config", "set", "origin", "true"])
+        .status()
+        .unwrap();
+    assert!(configured.success());
+    let daemon = sandbox.start();
+    assert!(sandbox.await_idle());
+    let file = sandbox.docs.join("first.txt");
+    for command in ["versions", "origin"] {
+        let answer = sandbox
+            .command(&[command, file.to_str().unwrap()])
+            .output()
+            .unwrap();
+        let said = [answer.stdout, answer.stderr].concat();
+        let said = String::from_utf8_lossy(&said).into_owned();
+        assert!(said.contains("version of big-search"), "{command}: {said}");
+    }
+    sandbox.stop(daemon);
+    for (store, bytes) in stores {
+        assert!(
+            std::fs::read(&store).unwrap() == bytes,
+            "{}",
+            store.display()
+        );
+        let mut log = store.into_os_string();
+        log.push("-wal");
+        assert!(std::fs::metadata(log).map_or(0, |log| log.len()) == 0);
+    }
+}

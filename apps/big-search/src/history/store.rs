@@ -8,13 +8,15 @@
 use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::Departure;
 use super::disk::FileIdentity;
+use crate::epoch::now_secs;
+use crate::sqlite::{self, subtree_range};
 
 /// Whether this is a live session, where nothing survives the reboot: the root
 /// is an overlay.
@@ -54,18 +56,29 @@ const FILES_COLUMNS: &str = "(
     parked_from TEXT
 )";
 
+/// The format this build writes, kept as SQLite's `user_version`: 0 in a store
+/// that is new or older than the number. A format older builds cannot write
+/// takes the next one.
+const FORMAT: u32 = 1;
+
+/// The store at `path`, created or brought to [`FORMAT`]. One in a newer format
+/// is left as it is, and the error is an [`sqlite::OtherFormat`].
 pub(super) fn open_store(path: &Path) -> Result<Connection> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    let conn = sqlite::open_store(path, Duration::from_secs(1))?;
+    let found: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if found == FORMAT {
+        return Ok(conn);
     }
-    let conn = Connection::open(path)?;
-    conn.busy_timeout(std::time::Duration::from_secs(1))?;
+    anyhow::ensure!(
+        found < FORMAT,
+        sqlite::OtherFormat {
+            path: path.to_path_buf(),
+            found,
+            read: FORMAT,
+        }
+    );
     conn.execute_batch(&format!(
         "
-        PRAGMA journal_mode = WAL;
-        PRAGMA synchronous = NORMAL;
-        PRAGMA journal_size_limit = 1048576;
-        PRAGMA foreign_keys = ON;
         CREATE TABLE IF NOT EXISTS files {FILES_COLUMNS};
         CREATE TABLE IF NOT EXISTS versions (
             id INTEGER PRIMARY KEY,
@@ -82,15 +95,6 @@ pub(super) fn open_store(path: &Path) -> Result<Connection> {
         CREATE INDEX IF NOT EXISTS idx_versions_age ON versions(saved_at);
         "
     ))?;
-    // Stores created before the birth time was recorded.
-    let has_born: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('files') WHERE name = 'born')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !has_born {
-        conn.execute_batch("ALTER TABLE files ADD COLUMN born INTEGER")?;
-    }
     // Stores whose rows recorded `st_dev`, which btrfs draws anew at each
     // mount, and needed a key. SQLite lifts a column's not-null constraint
     // only by rebuilding the table, with foreign keys off, which it ignores
@@ -108,6 +112,7 @@ pub(super) fn open_store(path: &Path) -> Result<Connection> {
         rebuilt.context("rebuild the versions store's table of documents")?;
     }
     conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_files_fs_ino ON files(fs, ino)")?;
+    conn.pragma_update(None, "user_version", FORMAT)?;
     Ok(conn)
 }
 
@@ -268,13 +273,12 @@ pub(super) fn kept_under(conn: &Connection, path: &Path) -> Result<Vec<(PathBuf,
     let Some(key) = path.to_str() else {
         return Ok(Vec::new());
     };
-    // `0` follows `/` in byte order, so the range is every key starting
-    // `path/`, read from the unique index on the key.
+    let (low, high) = subtree_range(key);
     conn.prepare(
         "SELECT id, current_path, ino, born, missing_since FROM files
-          WHERE current_path = ?1 OR (current_path > ?2 AND current_path < ?3)",
+          WHERE current_path = ?1 OR (current_path >= ?2 AND current_path < ?3)",
     )?
-    .query_map(params![key, format!("{key}/"), format!("{key}0")], |row| {
+    .query_map(params![key, low, high], |row| {
         Ok((
             PathBuf::from(row.get::<_, String>("current_path")?),
             Kept::read(row)?,
@@ -422,11 +426,4 @@ pub(super) fn object_name() -> Result<String> {
     }
     let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
     Ok(format!("{}/{}", &hex[..2], &hex[2..]))
-}
-
-pub(super) fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs() as i64)
-        .unwrap_or(0)
 }

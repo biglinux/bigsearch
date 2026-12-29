@@ -38,7 +38,7 @@ impl History {
         let Some(conn) = &self.conn else {
             return Ok(());
         };
-        let mut kept: Vec<(i64, String)> = Vec::new();
+        let mut kept = 0;
         let mut dropped: Vec<(i64, String)> = Vec::new();
         let mut seen_buckets: Vec<i64> = Vec::new();
         let mut kept_hours = 0;
@@ -87,7 +87,7 @@ impl History {
                 && saved_at / DAY != now / DAY
                 && !seen_buckets.contains(&day_bucket(saved_at));
             let is_an_hour = of_last_day && !ends_its_day;
-            let too_many = kept.len() >= self.keep_versions as usize
+            let too_many = kept >= self.keep_versions
                 || (is_an_hour && kept_hours >= self.keep_versions.div_ceil(2));
             if newest
                 || (!too_old
@@ -100,7 +100,7 @@ impl History {
                     seen_buckets.push(day_bucket(saved_at));
                 }
                 kept_hours += u32::from(is_an_hour);
-                kept.push((id, object));
+                kept += 1;
             } else {
                 dropped.push((id, object));
             }

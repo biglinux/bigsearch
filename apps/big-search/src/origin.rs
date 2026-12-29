@@ -523,7 +523,7 @@ pub(crate) fn forget_all(path: &Path) -> Result<()> {
     }
     let conn = open_writer(path)?;
     conn.execute("DELETE FROM file_origin", [])?;
-    crate::catalogue::erase_deleted_rows(&conn)?;
+    sqlite::erase_deleted_rows(&conn)?;
     log::info!("every recorded file origin was forgotten");
     Ok(())
 }
@@ -573,7 +573,7 @@ fn open_writer(path: &Path) -> Result<Connection> {
         return Ok(conn);
     }
     if let Some(version) = version {
-        anyhow::ensure!(version < SCHEMA_VERSION, unreadable_format(path, version));
+        anyhow::ensure!(version < SCHEMA_VERSION, other_format(path, version));
         upgrade_first_format(&conn)?;
     }
     let transaction = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
@@ -598,7 +598,7 @@ fn open_reader(path: &Path) -> Result<Option<Connection>> {
     let Some(version) = schema_version(&conn)? else {
         return Ok(None);
     };
-    anyhow::ensure!(version == SCHEMA_VERSION, unreadable_format(path, version));
+    anyhow::ensure!(version == SCHEMA_VERSION, other_format(path, version));
     Ok(Some(conn))
 }
 
@@ -628,11 +628,12 @@ fn schema_version(conn: &Connection) -> Result<Option<u32>> {
         .transpose()
 }
 
-fn unreadable_format(path: &Path, version: u32) -> String {
-    format!(
-        "{} is in format {version}, and this version of big-search reads format {SCHEMA_VERSION}",
-        path.display()
-    )
+fn other_format(path: &Path, found: u32) -> sqlite::OtherFormat {
+    sqlite::OtherFormat {
+        path: path.to_path_buf(),
+        found,
+        read: SCHEMA_VERSION,
+    }
 }
 
 /// Bring a store in format 1 to the columns of format 2. Run again after an

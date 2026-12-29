@@ -97,11 +97,7 @@ pub(crate) fn identity(path: &Path, metadata: &std::fs::Metadata) -> io::Result<
 
 /// A file's birth time in nanoseconds, where its filesystem records one.
 pub(super) fn born(metadata: &std::fs::Metadata) -> Option<i64> {
-    metadata
-        .created()
-        .ok()
-        .and_then(|created| created.duration_since(std::time::UNIX_EPOCH).ok())
-        .and_then(|since| i64::try_from(since.as_nanos()).ok())
+    metadata.created().ok().and_then(crate::epoch::epoch_nanos)
 }
 
 /// The filesystem holding `path`: `f_fsid`, which ext4 and btrfs derive from

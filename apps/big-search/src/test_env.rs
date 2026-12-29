@@ -56,7 +56,7 @@ impl Drop for EnvVarGuard {
 }
 
 #[path = "../tests/scratch/mod.rs"]
-mod scratch;
+pub mod scratch;
 pub use scratch::{ScratchDir, runs_as_root, scratch_dir};
 
 #[expect(

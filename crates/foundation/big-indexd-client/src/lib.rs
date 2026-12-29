@@ -496,8 +496,8 @@ pub enum Reply {
         v: u32,
         /// The versions kept, newest first.
         versions: Vec<FileVersion>,
-        /// Why this machine keeps no versions, when it keeps none: `disabled`,
-        /// `no_reflink`, `old_kernel`, `live_session`. Empty when it does.
+        /// Why this machine keeps no versions, when it keeps none: a word of
+        /// [`Unavailable::as_str`]. Empty when it does.
         #[serde(default)]
         unavailable: String,
         /// The disk got too full, so new versions are not being kept. A
@@ -523,6 +523,12 @@ pub enum Unavailable {
     OldKernel,
     /// A live session: nothing here survives the reboot anyway.
     LiveSession,
+    /// A newer build keeps the versions here, in a format this one does not
+    /// read: they are left as they are until the program is updated again.
+    NewerStore,
+    /// The versions kept here cannot be read or written; the daemon's log says
+    /// why.
+    StoreFailed,
     /// A reason this build has never heard of, from a newer daemon. Not a
     /// catch-all for the screens to hide behind: it is the answer when an old
     /// program is talking to a new service.
@@ -538,6 +544,8 @@ impl Unavailable {
             Self::NoReflink => "no_reflink",
             Self::OldKernel => "old_kernel",
             Self::LiveSession => "live_session",
+            Self::NewerStore => "newer_store",
+            Self::StoreFailed => "store_failed",
             Self::Unknown => "unknown",
         }
     }
@@ -551,6 +559,8 @@ impl Unavailable {
             "no_reflink" => Some(Self::NoReflink),
             "old_kernel" => Some(Self::OldKernel),
             "live_session" => Some(Self::LiveSession),
+            "newer_store" => Some(Self::NewerStore),
+            "store_failed" => Some(Self::StoreFailed),
             _ => Some(Self::Unknown),
         }
     }

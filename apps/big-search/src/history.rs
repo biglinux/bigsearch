@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::{Instant, SystemTime};
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -50,12 +50,14 @@ pub use eligibility::may_be_a_document;
 pub use shared_history::SharedHistory;
 pub use worker::{HistoryEvent, Pending, check_kept_paths, run_worker};
 
+use crate::epoch::{epoch_nanos, now_secs};
+use crate::sqlite;
 use disk::{FileIdentity, born, disk_capacity};
 use eligibility::{eligible_name, work_tree};
 use store::{
     BEHIND_LINK, Kept, file_id_for_path, first_stored, follow_renames, is_live_session, kept_at,
-    kept_under, now_secs, object_name, open_store, park, parked_from, path_after_rename,
-    prepare_store, rows_of_file,
+    kept_under, object_name, open_store, park, parked_from, path_after_rename, prepare_store,
+    rows_of_file,
 };
 
 /// Why a version was written.
@@ -174,15 +176,6 @@ fn not_kept_error(why: &'static str) -> anyhow::Error {
     anyhow::Error::msg(why).context("the current state was not kept")
 }
 
-/// Now, in the nanoseconds [`born`] counts in.
-fn now_nanos() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|since| i64::try_from(since.as_nanos()).ok())
-        .unwrap_or(0)
-}
-
 /// The device holding a file, which a refusal to clone is filed against for
 /// this run.
 #[expect(
@@ -265,7 +258,7 @@ impl History {
                 skip_repositories: settings.skip_git_repositories,
                 respect_gitignore: settings.respect_gitignore,
             },
-            started_at: now_nanos(),
+            started_at: epoch_nanos(SystemTime::now()).unwrap_or(0),
             gone: HashMap::new(),
             restored: HashMap::new(),
             copying: HashMap::new(),
@@ -279,13 +272,17 @@ impl History {
         }
         if let Err(error) = prepare_store(&objects) {
             log::warn!("file history disabled: {error:#}");
-            return disabled(Unavailable::NoReflink);
+            return disabled(Unavailable::StoreFailed);
         }
         let conn = match open_store(&crate::config::history_db_path()) {
             Ok(conn) => conn,
             Err(error) => {
                 log::warn!("file history disabled: {error:#}");
-                return disabled(Unavailable::NoReflink);
+                return disabled(if error.is::<sqlite::OtherFormat>() {
+                    Unavailable::NewerStore
+                } else {
+                    Unavailable::StoreFailed
+                });
             }
         };
         let disk = disk_capacity(&crate::config::data_dir())
@@ -344,7 +341,7 @@ impl History {
             .collect::<rusqlite::Result<_>>()?;
         let erased = self.erase_rows(conn, &every_row);
         self.copying.clear();
-        crate::catalogue::erase_deleted_rows(conn)?;
+        sqlite::erase_deleted_rows(conn)?;
         erased?;
         self.paused_for_space = false;
         log::info!("every kept version was forgotten");
@@ -384,7 +381,7 @@ impl History {
         self.copying.retain(|_, id| !file_ids.contains(id));
         // The document's name goes from the disk with it, also when its row
         // went before: by housekeeping, or by a forget that failed here.
-        crate::catalogue::erase_deleted_rows(conn)?;
+        sqlite::erase_deleted_rows(conn)?;
         erased
     }
 

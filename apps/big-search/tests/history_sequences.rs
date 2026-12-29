@@ -25,6 +25,8 @@ use big_search::history::{History, Reason, SharedHistory, Support, Unavailable, 
 use big_search::settings::{normalized_client_path, sources};
 use rusqlite::{Connection, params};
 
+mod scratch;
+
 const SEQUENCES: u64 = 96;
 const STEPS: usize = 60;
 const FOLDER_NAMES: [&str; 3] = ["p", "q", "r"];
@@ -234,6 +236,10 @@ impl World {
         tree
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "an oracle apart from the store's own opener"
+    )]
     fn new(docs: PathBuf) -> Self {
         // The service creates the store the checks then read.
         let history = started();
@@ -927,15 +933,14 @@ impl World {
 
 #[test]
 fn every_sequence_keeps_the_promises() {
-    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("history-sequences");
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(root.join("data")).expect("scratch data");
     // Canonical, as the service's own paths are.
-    let home = std::fs::canonicalize(&root).expect("canonical scratch home");
+    let build = std::fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).expect("canonical build folder");
+    let home = scratch::scratch_dir_in(&build, "history-sequences");
+    std::fs::create_dir(home.join("data")).expect("scratch data");
     // SAFETY: this test binary is its own process and sets these once, before
     // anything reads them.
     unsafe {
-        std::env::set_var("HOME", &home);
+        std::env::set_var("HOME", &*home);
         std::env::set_var("XDG_DATA_HOME", home.join("data"));
         std::env::set_var("XDG_CONFIG_HOME", home.join("config"));
     }

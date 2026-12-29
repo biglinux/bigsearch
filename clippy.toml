@@ -29,6 +29,8 @@ disallowed-methods = [
     { path = "quick_xml::events::BytesStart::attributes", reason = "read them through extract::attributes: the default search for repeated names is quadratic" },
     { path = "libc::statvfs", reason = "ask history::disk (identity, disk_capacity), which reads f_fsid and the free space" },
     { path = "std::string::String::from_utf8_lossy_owned", reason = "decode through extract::lossy_utf8, whose from_utf8 validates ASCII a word at a time" },
+    { path = "rusqlite::Connection::open", reason = "open through sqlite::open_store, so a store misses none of the settings and its format is checked" },
+    { path = "rusqlite::Connection::open_with_flags", reason = "open through sqlite::open_read_only" },
     { path = "std::os::unix::fs::MetadataExt::dev", reason = "a file kept across a restart is told by history::identity: btrfs draws st_dev anew at each mount" },
 ]
 

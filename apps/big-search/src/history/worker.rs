@@ -14,8 +14,9 @@ use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
 
 use super::disk::{disk_capacity, low_disk_threshold, recovered_disk_target, shortfall};
-use super::store::{BEHIND_LINK, Kept, all_rows, kept_at, now_secs, park};
+use super::store::{BEHIND_LINK, Kept, all_rows, kept_at, park};
 use super::{Reason, SaveOutcome, SharedHistory};
+use crate::epoch::now_secs;
 
 /// How long a file is kept in the catalogue after its path disappears.
 const MISSING_GRACE_SECONDS: i64 = 7 * 24 * 60 * 60;
@@ -690,8 +691,6 @@ fn sweep_missing(history: &SharedHistory) {
 mod tests {
     use std::os::unix::fs::MetadataExt;
 
-    use rusqlite::Connection;
-
     use super::*;
     use crate::history::store::open_store;
     use crate::history::tests::store_with;
@@ -918,7 +917,7 @@ mod tests {
             return;
         }
         let (dir, history) = rows_of_own("bs-history-unreadable-mark");
-        let conn = Connection::open(dir.join("history.sqlite")).unwrap();
+        let conn = open_store(&dir.join("history.sqlite")).unwrap();
         let mark = "UPDATE files SET missing_since = ?1";
         conn.execute(mark, params![now_secs()]).unwrap();
         let mode = |mode| std::os::unix::fs::PermissionsExt::from_mode(mode);
@@ -951,7 +950,7 @@ mod tests {
     #[test]
     fn sweep_before_arrival_is_heard() {
         let (dir, history) = rows_of_own("bs-history-sweep-before-heard");
-        let conn = Connection::open(dir.join("history.sqlite")).unwrap();
+        let conn = open_store(&dir.join("history.sqlite")).unwrap();
         let mark = "UPDATE files SET missing_since = ?1";
         conn.execute(mark, params![now_secs()]).unwrap();
         check_kept_paths(&history).unwrap();

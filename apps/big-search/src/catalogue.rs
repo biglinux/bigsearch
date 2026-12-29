@@ -994,23 +994,5 @@ pub fn meta(path: &Path) -> Option<(i64, u64)> {
     Some(meta_pair(&std::fs::symlink_metadata(path).ok()?))
 }
 
-/// Remove deleted rows from the files of the database, not only from its
-/// tables: `VACUUM` writes the new pages to the write-ahead log, which keeps the
-/// old ones until it is emptied.
-///
-/// # Errors
-///
-/// Returns an error when the database cannot be rewritten, or another connection
-/// still reads the rows.
-pub(crate) fn erase_deleted_rows(conn: &Connection) -> Result<()> {
-    conn.execute_batch("VACUUM")?;
-    let busy: bool = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
-    anyhow::ensure!(
-        !busy,
-        "deleted rows stay on disk while another connection reads them; try again"
-    );
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests;

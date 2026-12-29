@@ -699,7 +699,7 @@ fn stale_document_keeps_its_way_back() {
     const DAY: i64 = 24 * 60 * 60;
     let (_dir, mut store) = store_with_versions("bs-history-stale", &["aa/a", "bb/b", "cc/c"]);
     store.keep_versions = 10;
-    let now = store::now_secs();
+    let now = now_secs();
     let conn = store.conn.as_ref().unwrap();
     for (object, saved_at) in [
         ("aa/a", now - 90 * DAY),
@@ -811,7 +811,7 @@ fn early_clock_drops_nothing() {
     store.keep_versions = 10;
     store.keep_days = 30;
     let conn = store.conn.as_ref().unwrap();
-    let real_time = store::now_secs();
+    let real_time = now_secs();
     for (age, object) in (1..).zip(&days) {
         conn.execute(
             "UPDATE versions SET saved_at = ?2 WHERE object = ?1",
@@ -829,7 +829,7 @@ fn early_clock_drops_nothing() {
 fn restore_keeps_the_chosen_version() {
     let (dir, mut store, real, _) = alias_fixture("bs-history-chosen");
     store.keep_versions = 10;
-    let now = store::now_secs();
+    let now = now_secs();
     let conn = store.conn.as_ref().unwrap();
     insert_kept(conn, &real, 1, &real);
     conn.execute("UPDATE versions SET saved_at = ?1", params![now - 7200])
@@ -872,7 +872,7 @@ fn forget_erases_the_name() {
 
     // One that could not erase is finished by the next, which finds no row.
     insert_kept(store.conn.as_ref().unwrap(), &file, 1, &file);
-    let other = Connection::open(dir.join("history.sqlite")).unwrap();
+    let other = open_store(&dir.join("history.sqlite")).unwrap();
     other
         .execute_batch("BEGIN; SELECT count(*) FROM files;")
         .unwrap();
@@ -1043,7 +1043,7 @@ type MigratedRow = (
 /// [`STORE_RECORDING_DEVICES`] at `db`, with a second document kept at
 /// `kept_here`.
 fn write_store_recording_devices(db: &Path, kept_here: &Path) {
-    let old = Connection::open(db).unwrap();
+    let old = sqlite::open_store(db, std::time::Duration::ZERO).unwrap();
     old.execute_batch(STORE_RECORDING_DEVICES).unwrap();
     old.execute(
         "INSERT INTO files(id, current_path, dev, ino, created_at) VALUES (6, ?1, 1, 2, 3)",
