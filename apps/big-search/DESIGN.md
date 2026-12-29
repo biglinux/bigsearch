@@ -114,9 +114,11 @@ watcher and a forced reindex alike. In order: hidden entries out; the built-in
 rules followed by the user's, so the user's win; then the nearest `.ignore`
 above the entry; then, inside a git or Jujutsu work tree, its `.gitignore`
 files, `info/exclude` and the global excludes. A source is always in scope, and
-an ignore file above it does not reach inside. The walk follows no symlink; with
-`follow_symlinks`, a link at the top of a source becomes a source of its own if
-`symlink_policy` admits its target.
+an ignore file above it does not reach inside. The ignore files of one folder,
+those above it included, count up to 256 KiB together. The `src/` and `pkg/`
+folders beside a `PKGBUILD` are left out unless a rule brings them back. The
+walk follows no symlink; with `follow_symlinks`, a link at the top of a source
+becomes a source of its own if `symlink_policy` admits its target.
 
 **Watching.** Every visible folder has an inotify watch, at about 1 KB of
 kernel memory each. A new folder is watched first and read after, so nothing
@@ -169,6 +171,8 @@ Every indexed file may have been written by someone else.
   (`pdf_timeout_secs`, doubled because the indexer's clock is held low). A
   wall-clock deadline only catches a hang: a process that ran, waited for a CPU
   or read anything gets another.
+- A page of an office document ends where the program that saved it recorded a
+  break. A document without one gives its text and no page numbers.
 - What a reader got before its limit is kept. A file whose disk fails, or read
   while the process is short of memory or descriptors, keeps the text indexed
   before: the shortage is retried, the failing disk at the next full pass.
@@ -235,10 +239,21 @@ version is kept: a plain copy of a large file is the cost this avoids.
 
 Versions are kept of office, text and drawing documents
 (`history/eligibility.rs`), up to 128 MiB each, outside git work trees unless
-configured. They are thinned to one an hour for the last day, one a day for the
-week, then one a week; the newest always stays. Together they use a twentieth of
-the disk, at most 10 GiB, one document at most a tenth of that, and they stop
-when the disk has less than 2 GiB free.
+configured. A name that marks a password or a key gets none, and a live session,
+which nothing outlives, keeps none. A `CACHEDIR.TAG` leaves the store out of
+backups that honor it.
+
+They are thinned to one an hour for the last day, one a day for the week, then
+one a week. The live file's own version, the one before it, the first ever kept
+and the undo of a restore stay beside those slots. The hours take at most half of
+`keep_versions`, or a day of work would push out the days before it. Age counts
+from the save that replaced a version: the text of a letter untouched for a year
+is its only way back once somebody saves over it.
+
+Together they use a twentieth of the disk, at most 10 GiB, and one document at
+most a tenth of that. They stop while the disk has less than 2 GiB free, or less
+than 10 times what they cost, and the oldest are dropped until free space is a
+quarter above that.
 
 A document's versions belong to a row keyed by its path, and the row follows the
 document only through what the watcher hears, in the order it hears it:
@@ -272,7 +287,9 @@ where it leads, parked from either, or recorded for that same file.
 
 A file's origin is recorded when a file manager reports a copy or a move, when a
 browser leaves its mark on a download, and, if turned on, from the download lists
-of Chromium-based browsers. The site is kept, never the address, which can carry
+of Chromium-based browsers. Those are read in place without a lock, the newest
+5,000 downloads of each profile, and a file modified after its download is
+skipped. The site is kept, never the address, which can carry
 a signed token. The record follows a rename. It is erased once the file has been
 gone from its path for 5 seconds, which spares a file that an editor deletes and
 writes again. A write the store refuses is tried for about 5 minutes.
@@ -316,4 +333,5 @@ Repeat the measurement before reversing one of these.
 | `antiword` | `catdoc` | it found no text in the 31 files LibreOffice had saved |
 | own suffix rules | Snowball stemming | on unaccented words it joined none of 1546 Portuguese plurals to their singulars |
 | merging small segments | Tantivy's merge policy alone | a cold search pays 70 to 100 ms per segment on a 5400 rpm disk |
+| fixed rules in `big-docinfo` | a small language model | the model took a minute or more per file on an old dual-core and got dates and kinds wrong |
 | every character of Chinese and Japanese text | expanding a typed character to pairs | the expansion missed documents in 35 to 65 % of searches |
