@@ -1,6 +1,6 @@
 //! How the store stays small: a document's versions thinned by age and count,
 //! the budget across every document, and the objects a crash left behind. When
-//! a missing document's versions expire is decided in `super::worker`.
+//! a missing document's versions expire is decided in `super::missing`.
 
 use anyhow::{Context, Result};
 use rusqlite::params;

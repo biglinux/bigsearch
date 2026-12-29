@@ -1,8 +1,9 @@
 //! Earlier versions of the documents in the sources, kept as `FICLONE` copies
 //! under the data folder. `shared_history` is what other modules call, `worker`
-//! follows the watcher's events, `store` is the schema, `disk` the copy,
-//! `eligibility` which files earn a version, `departures` renames and deletions,
-//! `retention` what is dropped.
+//! follows the watcher's events, `pending` holds the documents it waits for, `store`
+//! is the schema, `disk` the copy, `eligibility` which files earn a version,
+//! `departures` renames and deletions, `missing` the documents found gone, `retention`
+//! what is dropped.
 //!
 //! A copy shares the live file's blocks until the next save, which most editors
 //! make through a new file: each superseded version then costs its full size,
@@ -23,6 +24,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 mod departures;
 mod disk;
 mod eligibility;
+mod missing;
+mod pending;
 mod retention;
 mod shared_history;
 mod store;
@@ -32,8 +35,9 @@ mod worker;
 
 pub(crate) use disk::{Refusal, identity};
 pub(crate) use eligibility::may_be_a_document;
+pub use missing::check_kept_paths;
 pub use shared_history::SharedHistory;
-pub use worker::{HistoryEvent, check_kept_paths, run_worker};
+pub use worker::{HistoryEvent, run_worker};
 
 use crate::epoch::{epoch_nanos, now_secs};
 use crate::sqlite;

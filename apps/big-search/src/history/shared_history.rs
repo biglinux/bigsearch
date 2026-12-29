@@ -16,8 +16,8 @@ use anyhow::{Context, Result};
 
 use super::disk::{FileIdentity, clone_file, identity};
 use super::eligibility::eligible_metadata;
+use super::missing::is_below_link;
 use super::store::BEHIND_LINK;
-use super::worker::is_below_link;
 use super::{History, Reason, SaveOutcome, Version, not_kept_error, state_of};
 
 /// The one versions store of the process. Whether this disk can share blocks
