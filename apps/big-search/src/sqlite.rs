@@ -1,5 +1,5 @@
-//! How this program opens the databases it writes, and what each of them asks
-//! of a path key. A store adds its own schema and how long it waits for a lock.
+//! How this program opens the databases it writes, and what their stores share. A
+//! store adds its own schema and how long it waits for a lock.
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags};
@@ -31,8 +31,8 @@ pub(crate) fn open_store(path: &Path, busy_wait: Duration) -> Result<Connection>
     open().with_context(|| format!("open {}", path.display()))
 }
 
-/// Open the existing database at `path` to read it, waiting up to `busy_wait`
-/// for the rare moments a writer keeps readers out.
+/// Open the existing database at `path` to read it, waiting up to `busy_wait` for
+/// the rare moments a writer keeps readers out.
 #[expect(
     clippy::disallowed_methods,
     reason = "the owner of a store's connection"
@@ -56,8 +56,7 @@ fn limit_memory(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch("PRAGMA cache_size = -2048; PRAGMA temp_store = FILE;")
 }
 
-/// A store in a format this build does not read: a newer build wrote it, or an
-/// older one did and nothing has upgraded it yet.
+/// A store in a format this build does not read, written by another version.
 #[derive(Debug)]
 pub(crate) struct OtherFormat {
     pub(crate) path: PathBuf,
@@ -78,10 +77,9 @@ impl std::fmt::Display for OtherFormat {
 
 impl std::error::Error for OtherFormat {}
 
-/// Remove deleted rows from the files of the database, not only from its
-/// tables: `VACUUM` writes the new pages to the write-ahead log, which keeps the
-/// old ones until it is emptied. Another connection still reading the rows is
-/// an error.
+/// Remove deleted rows from the files, not only from the tables: `VACUUM` writes
+/// to the write-ahead log, and the old pages stay on disk until it is emptied. An
+/// error while another connection reads them.
 pub(crate) fn erase_deleted_rows(conn: &Connection) -> Result<()> {
     conn.execute_batch("VACUUM")?;
     let busy: bool = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
@@ -92,8 +90,8 @@ pub(crate) fn erase_deleted_rows(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// The keys strictly under the folder `key`, as a range closed below and open
-/// above: text compares bytewise and `0` is the byte after `/`.
+/// The range of the keys below the folder `key`, its end excluded: text compares
+/// bytewise and `0` is the byte after `/`.
 pub(crate) fn subtree_range(key: &str) -> (String, String) {
     (format!("{key}/"), format!("{key}0"))
 }

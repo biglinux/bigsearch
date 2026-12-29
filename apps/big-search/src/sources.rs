@@ -1,20 +1,20 @@
-//! The folders to index and what each one asks for. A source may be a removable
-//! or network mount; each carries its file system's identity, so that a hit on
-//! one that is unplugged is still found and says which device it is on.
+//! The folders to index and what each one asks for, read once from the
+//! configuration, and which paths a client may ask the service to read. A source
+//! carries its file system's identity, so a hit on an unplugged one is still found
+//! and names its device.
 use crate::{paths, settings};
 use big_search_config::{Defaults, SourceEntry as SourceConfiguration};
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
-/// A resolved indexing source: a directory, its extraction policy, and the
-/// device identity that recognizes it across (un)mounts.
+/// A folder to index, its links resolved, and what is read from its files.
 #[derive(Debug, Clone)]
 pub struct Source {
     pub path: PathBuf,
-    /// Stable id: the filesystem UUID when known, else the canonical path.
+    /// The file system's UUID, or the path when it has none.
     pub id: String,
-    /// Display / device name (config `name` › fs label › path basename).
+    /// The configured name, or the file system's label, or the folder's name.
     pub name: String,
     pub content: bool,
     pub metadata: bool,
@@ -27,29 +27,26 @@ impl Source {
         self.removable || self.network
     }
 
-    /// Whether its directory exists and is non-empty. An unplugged disk or an
-    /// unmounted share reads as empty or gone: its catalogue is kept, not
-    /// scanned again.
+    /// Whether its folder exists and is not empty. An unplugged disk or an unmounted
+    /// share reads as gone or empty, and its rows are kept.
     pub(crate) fn is_available(&self) -> bool {
         std::fs::read_dir(&self.path).is_ok_and(|mut entries| entries.next().is_some())
     }
 
-    /// Whether it may change where this machine does not see it: marked
-    /// removable or network, or on such a mount, or holding one where the walk
-    /// goes.
+    /// Whether files may change in it unseen by this machine: marked removable or
+    /// network, on such a mount, or holding one the walk reaches.
     pub fn is_detachable(&self, scope: &crate::scan::Scope) -> bool {
         self.retained_when_unavailable() || crate::mounts::detachable(&self.path, scope)
     }
 }
 
-/// The resolved source set, most-specific (longest path) first.
+/// Longest path first, so the first source that holds a path is its owner.
 pub struct Sources {
     list: Vec<Source>,
 }
 
 impl Sources {
-    /// Load config; fall back to the home root (symlink-expanded when enabled)
-    /// if no sources are configured.
+    /// Read the configuration; when it names no source, the home folder is one.
     pub fn load() -> Self {
         let config_file = settings::read_config();
         let default_follow = settings::follow_symlinks(&config_file.defaults);
@@ -78,9 +75,8 @@ impl Sources {
         &self.list
     }
 
-    /// The source owning `path` (longest matching prefix). A path with a `..`
-    /// component has none: `starts_with` compares components without resolving
-    /// them, so `<source>/..` would pass for the folder above the source.
+    /// The innermost source holding `path`. A path with `..` has none: `starts_with`
+    /// does not resolve it, so `<source>/..` would pass for a path inside the source.
     pub(crate) fn owner(&self, path: &Path) -> Option<&Source> {
         if path.components().any(|part| part == Component::ParentDir) {
             return None;
@@ -88,21 +84,20 @@ impl Sources {
         self.list.iter().find(|s| path.starts_with(&s.path))
     }
 
-    /// The catalogue key of a path a client asks the daemon to read: its
-    /// [`normalized_client_path`] with the longest existing ancestor resolved,
-    /// so a symlink inside a source is keyed where it leads. `None` when that
-    /// lands outside every source as resolved at load (a source folder since
-    /// replaced by a symlink leads nowhere new), or a lookup fails other than
-    /// by a missing component.
+    /// The catalogue key of a path a client asks the service to read: its links
+    /// resolved as far as it exists, so a file has one key however it is spelled.
+    ///
+    /// `None` when that lies outside every source, or a lookup fails for more than a
+    /// missing component. The sources stay as resolved at load, so replacing one by a
+    /// link leads nowhere new.
     pub fn resolved_client_path(&self, path: &Path) -> Option<PathBuf> {
         let spelled = normalized_client_path(path)?;
         let mut existing = spelled.as_path();
         let resolved = loop {
             match std::fs::canonicalize(existing) {
                 Ok(resolved) => break resolved,
-                // Missing (a component gone, or a file where a folder was),
-                // and no dangling symlink that could lead out once its target
-                // appears.
+                // Missing, and no dangling link, which could lead outside once its
+                // target appears.
                 Err(error)
                     if matches!(
                         error.kind(),
@@ -127,24 +122,22 @@ impl Sources {
             .then_some(key)
     }
 
-    /// The key rows about a client path are kept under: its
-    /// [`Self::resolved_client_path`] when inside a source, so every spelling
-    /// of one file finds the same rows; otherwise as spelled, for a file
-    /// anywhere or one whose source is gone. `None` when relative or holding
-    /// `..`.
+    /// The key of the rows kept about a client's path: [`Self::resolved_client_path`]
+    /// inside a source, otherwise the path as spelled, whose source may be gone. `None`
+    /// when relative or holding `..`.
     pub(crate) fn client_row_key(&self, path: &Path) -> Option<PathBuf> {
         self.resolved_client_path(path)
             .or_else(|| normalized_client_path(path))
     }
 }
 
-/// Process-wide resolved sources (loaded once: config + device probe).
+/// The sources, resolved once per process.
 pub fn configured() -> &'static Sources {
     static SOURCES: OnceLock<Sources> = OnceLock::new();
     SOURCES.get_or_init(Sources::load)
 }
 
-/// The configured sources available now, longest path first, as loaded.
+/// The sources that can be read now, longest path first.
 pub fn available() -> Vec<&'static Source> {
     configured()
         .all()
@@ -153,8 +146,8 @@ pub fn available() -> Vec<&'static Source> {
         .collect()
 }
 
-/// Extraction policy `(content, metadata)` for the source owning `path`; both
-/// default to on for a path under no configured source.
+/// Whether to read the `(content, metadata)` of `path`; both default to on under no
+/// source.
 pub(crate) fn policy_for(path: &Path) -> (bool, bool) {
     if settings::names_only() {
         return (false, false);
@@ -169,8 +162,8 @@ pub(crate) fn policy_for(path: &Path) -> (bool, bool) {
     )
 }
 
-/// Display name of the source owning `path` (empty if none). Stored on the doc
-/// so a hit can report which device it lives on, even while offline.
+/// The name of the source holding `path`, stored with it so that a hit on an
+/// unplugged disk says where it is; empty without one.
 pub(crate) fn name_of(path: &Path) -> String {
     configured()
         .owner(path)
@@ -178,8 +171,8 @@ pub(crate) fn name_of(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// `path` spelled the way the catalogue keys paths: `.`, repeated and trailing
-/// `/` dropped. `None` when relative or holding `..`, which a key never does.
+/// `path` as the catalogue spells it, with no `.` and no repeated or trailing `/`.
+/// `None` when relative or holding `..`.
 pub fn normalized_client_path(path: &Path) -> Option<PathBuf> {
     if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
         return None;
@@ -187,8 +180,6 @@ pub fn normalized_client_path(path: &Path) -> Option<PathBuf> {
     Some(path.components().collect())
 }
 
-/// Default source set when config lists none: the home root, symlink-expanded
-/// into extra real-path roots when `follow` is on.
 fn default_sources() -> Vec<SourceConfiguration> {
     vec![SourceConfiguration::new(paths::home_dir())]
 }
@@ -198,8 +189,8 @@ fn expand_source_configuration(
     defaults: &Defaults,
     default_follow: bool,
 ) -> Vec<SourceConfiguration> {
-    // What a removable disk or a server links to is the choice of whoever wrote
-    // it: followed only when its own source says so.
+    // Whoever wrote a removable disk or a share chose its links: followed only when
+    // its own source says so.
     let written_elsewhere = source_configuration.removable || source_configuration.network;
     let follow = source_configuration
         .follow_symlinks
@@ -246,8 +237,6 @@ fn resolve(source_configuration: SourceConfiguration, defaults: &Defaults) -> So
     }
 }
 
-/// Filesystem UUID + label for the mount backing `path`. `None` for either
-/// when unknown.
 fn device_uuid_label(path: &Path) -> (Option<String>, Option<String>) {
     crate::mounts::mount_for(path).map_or((None, None), |mount| {
         crate::mounts::uuid_label(&mount.source)
@@ -272,7 +261,7 @@ mod tests {
 
     #[test]
     fn owner_matches_longest_prefix() {
-        // load() sorts most-specific first; mirror that here.
+        // Longest path first, as `Sources::load` sorts them.
         let sources = Sources {
             list: vec![src("/home/u/code", false), src("/home/u", true)],
         };
@@ -285,7 +274,6 @@ mod tests {
             PathBuf::from("/home/u")
         );
         assert!(sources.owner(Path::new("/etc/x")).is_none());
-        // policy follows the owning source.
         assert_eq!(
             sources
                 .owner(Path::new("/home/u/code/x.rs"))
@@ -294,8 +282,8 @@ mod tests {
         );
     }
 
-    /// Guards: security refusal: the reindex, origin and versions requests
-    /// trust this answer to keep a client's path inside the searched folders.
+    /// The reindex, origin and versions requests trust this answer to keep a client's
+    /// path inside the sources.
     #[test]
     fn owner_refuses_parent_components() {
         let sources = Sources {
@@ -311,9 +299,8 @@ mod tests {
         assert!(sources.owner(Path::new("/home/u/docs/a..b")).is_some());
     }
 
-    /// A source `src` holding `docs/a.txt`, beside a folder `outside` holding
-    /// `secret.txt` and `sub/`: the scratch folder, its canonical path, and the
-    /// sources.
+    /// A source `src` holding `docs/a.txt`, beside `outside` holding `secret.txt` and
+    /// `sub/`.
     fn client_path_fixture(name: &str) -> (crate::test_env::ScratchDir, PathBuf, Sources) {
         let scratch = crate::test_env::scratch_dir(name);
         let base = std::fs::canonicalize(&scratch).unwrap();
@@ -329,9 +316,6 @@ mod tests {
         (scratch, base, sources)
     }
 
-    /// Guards: security refusal: a path a client names for the daemon to read
-    /// stays inside a source after every symlink on the way is followed, and
-    /// is keyed one way however it was spelled.
     #[test]
     fn client_paths_resolved_inside_sources() {
         let (_scratch, base, sources) = client_path_fixture("bs-client-path");
@@ -341,7 +325,7 @@ mod tests {
         std::os::unix::fs::symlink(source.join("docs"), source.join("inner")).unwrap();
         std::os::unix::fs::symlink(&source, base.join("via")).unwrap();
         std::os::unix::fs::symlink(outside.join("later"), source.join("dangling")).unwrap();
-        // A folder removed and a file of its name written in its place.
+        // A file where a folder was.
         std::fs::write(source.join("docs/proj"), "p").unwrap();
         let docs = source.join("docs");
         let text = |path: &Path| path.to_str().unwrap().to_owned();
@@ -356,8 +340,7 @@ mod tests {
             (text(&docs.join("proj/sub")), docs.join("proj/sub")),
             (text(&source), source.clone()),
         ];
-        // Keys are text: compared as such, since `Path` equality ignores a
-        // trailing `/`.
+        // Compared as text: `Path` equality ignores a trailing `/`.
         for (asked, key) in &accepted {
             assert_eq!(
                 sources
@@ -388,9 +371,6 @@ mod tests {
         }
     }
 
-    /// Guards: security refusal: a source folder replaced by a symlink while
-    /// the daemon runs leads the daemon nowhere new; the source stays the
-    /// folder resolved at load.
     #[test]
     fn replaced_source_leads_nowhere_new() {
         let (_scratch, base, sources) = client_path_fixture("bs-client-replaced");
@@ -401,7 +381,7 @@ mod tests {
         for asked in [outside.join("secret.txt"), source.join("secret.txt")] {
             assert_eq!(sources.resolved_client_path(&asked), None, "{asked:?}");
         }
-        // Rows keep their spelling, so a file once there is still found.
+        // The rows of a file once there are still found.
         assert_eq!(
             sources.client_row_key(&source.join("docs/a.txt")),
             Some(source.join("docs/a.txt"))
@@ -427,8 +407,6 @@ mod tests {
         }
     }
 
-    /// Guards: privacy: a link on a disk others write to must not add a folder of
-    /// this computer unless that disk's own source asks for it.
     #[test]
     fn links_on_foreign_disks_need_consent() {
         // Following links also resolves the source's own path, on any file system.
