@@ -13,22 +13,19 @@ use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 use tantivy::IndexWriter;
 
-/// What a start's catch-up compares again.
 pub(super) struct CatchUp {
-    /// Saved folders another folder took the place of while the daemon was
-    /// stopped (`mv proj.new proj`), or a file, a symlink or nothing did. Their
-    /// catalogue rows describe the old one.
+    /// Saved folders whose place another folder (`mv proj.new proj`), a file, a
+    /// link or nothing took while the service was stopped.
     replaced: Vec<PathBuf>,
     /// Folders whose entries changed since a watch last covered them.
     changed: Vec<PathBuf>,
-    /// Every folder watched at start; each one that changed has its own pass.
+    /// Every folder watched at the start; each one that changed has its own pass.
     watched: HashSet<PathBuf>,
 }
 
-/// Watch the folders a start begins with and say what the catch-up compares:
-/// a folder changed since the walk began, or since the last run started for
-/// the saved list. The walk's folders are every visible folder under `roots`
-/// when it found none.
+/// Watch the folders a start begins with, and return what the catch-up compares:
+/// folders changed since the walk began, or since the last run started for the
+/// saved list.
 pub(super) fn watch_initial_dirs(
     watches: &mut Watches,
     roots: &[PathBuf],
@@ -78,11 +75,12 @@ pub(super) fn watch_initial_dirs(
 }
 
 /// Watch the saved folders that are still the folders saved, and count the
-/// watches placed. A saved folder stays only while it is a directory, under a
-/// kept folder or as a root: inotify follows a symlink, at the folder or above
-/// it, and the walker never does. The list is in path order, a parent before
-/// its folders, which leave with it; the folders of one that cannot be read
-/// now stay listed, unchecked, for the start that can read them.
+/// watches placed.
+///
+/// A folder stays only as a directory under a kept folder or as a root: inotify
+/// follows a link, the walk never does. The list puts a parent before its
+/// folders, which leave with it. The folders below an unreadable one stay listed,
+/// unchecked, for the start that can read them.
 fn watch_saved(
     watches: &mut Watches,
     roots: &[PathBuf],
@@ -103,13 +101,12 @@ fn watch_saved(
             watches.dirs.remove(&dir);
             continue;
         }
-        // A root is never a catalogue entry, so it is never evicted: one made
-        // anew is a changed folder, its old entries leave by its pass, and its
-        // folders all have new inodes.
+        // A root is never a catalogue entry, so it is never evicted: a new folder in
+        // its place counts as changed, and its own pass drops the old entries.
         let same_folder = match still_listed(&dir, saved_inode, roots.contains(&dir)) {
             Ok(same) => same,
-            // Not readable now (EACCES, EIO on a disk going away): its entries
-            // stay, and this run is not recorded, so the next start walks.
+            // Not readable now (EACCES, EIO on a disk going away): its entries stay,
+            // and this run is not recorded, so the next start walks.
             Err(e) => {
                 log::warn!("cannot read {}: {e}", dir.display());
                 watches.missed = true;
@@ -130,8 +127,8 @@ fn watch_saved(
 }
 
 impl CatchUp {
-    /// `dir` is watched, and changed when its entries may have moved since
-    /// `since`; read after the watch, so a change after it is an event.
+    /// `dir` is watched, and changed when its entries may have moved since `since`.
+    /// The time is read after the watch is placed, so a later change is an event.
     fn note_watched(&mut self, dir: PathBuf, since: i64) {
         if std::fs::symlink_metadata(&dir).is_ok_and(|m| changed_since(&m, since)) {
             self.changed.push(dir.clone());
@@ -140,8 +137,8 @@ impl CatchUp {
     }
 }
 
-/// Whether `dir` is still the folder listed with `saved_inode`: a directory,
-/// the same one unless it is a root. An error when it cannot be read now.
+/// Whether `dir` is still the folder listed with `saved_inode`, or any directory
+/// for a root. An error when it cannot be read now.
 fn still_listed(dir: &Path, saved_inode: u64, is_root: bool) -> std::io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
     match std::fs::symlink_metadata(dir) {
@@ -158,17 +155,16 @@ fn still_listed(dir: &Path, saved_inode: u64, is_root: bool) -> std::io::Result<
     }
 }
 
-/// Whether a folder's entries may have changed since `since` (seconds since
-/// 1970). The change time counts too: `cp -a`, `rsync -a`, `tar` and a restore
-/// set the modification time back, and nothing sets the change time back.
+/// Whether a folder's entries may have changed since `since`, in seconds since
+/// 1970. The change time counts too: `cp -a`, `rsync -a` and `tar` set the
+/// modification time back, and nothing sets back the change time.
 fn changed_since(metadata: &std::fs::Metadata, since: i64) -> bool {
     use std::os::unix::fs::MetadataExt;
     metadata.mtime().max(metadata.ctime()) >= since
 }
 
-/// The entries of `dir` on disk; `None` when it is gone or this user cannot
-/// read it. Any other failure marks the run as having missed a folder, whose
-/// changes would go unseen once the run is recorded.
+/// The entries of `dir` on disk; `None` when it is gone or this user cannot read
+/// it. Any other failure marks the run as having missed a folder.
 fn listed_entries(dir: &Path, watches: &mut Watches) -> Option<HashSet<PathBuf>> {
     let listing = match std::fs::read_dir(dir) {
         Ok(listing) => listing,
@@ -201,12 +197,11 @@ fn listed_entries(dir: &Path, watches: &mut Watches) -> Option<HashSet<PathBuf>>
     Some(entries)
 }
 
-/// What changed in a folder while it had no watch: its entries on disk and in
-/// the catalogue are compared again, one folder at a time. Only its direct
-/// entries; a new folder among them is walked whole, a vanished one leaves
-/// with its tree. A replaced folder leaves with its tree, and what took its
-/// place is indexed: a folder walked whole. A file rewritten in place changes
-/// no folder and waits for `big-search rescan`.
+/// Compare each changed folder with the catalogue, its direct entries only: a new
+/// folder among them is walked whole, a vanished one leaves with its tree. A
+/// replaced folder leaves with its tree, and what took its place is read as new.
+///
+/// A file rewritten in place changes no folder and waits for `big-search rescan`.
 pub(super) fn catch_up_at_start(
     writer: &mut Option<IndexWriter>,
     f: &Fields,
@@ -249,7 +244,6 @@ pub(super) fn catch_up_at_start(
     Ok(())
 }
 
-/// Each replaced folder leaves with its tree, then is read as new.
 fn read_replaced_anew(
     index_writer: &mut IndexWriter,
     f: &Fields,

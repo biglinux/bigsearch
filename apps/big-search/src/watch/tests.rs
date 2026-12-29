@@ -5,8 +5,6 @@ use crate::test_env::{EnvVarGuard, env_lock, scratch_dir};
 use notify::event::{CreateKind, EventKind, Flag, ModifyKind, RenameMode};
 use std::collections::BTreeSet;
 
-/// Guards: persisted data: a rename the inotify thread passes on after the
-/// stop, behind a request, still reaches the versions worker.
 #[test]
 fn stop_window_keeps_late_rename() {
     let _lock = env_lock();
@@ -42,9 +40,7 @@ fn stop_window_keeps_late_rename() {
     );
 }
 
-/// Guards: persisted data: saves and renames heard while paused, before and
-/// after a stop, still reach the versions worker, or the next start parks
-/// those documents' rows.
+/// Without them the next start parks those documents' rows.
 #[test]
 fn paused_loop_keeps_history_events() {
     let _lock = env_lock();
@@ -83,9 +79,8 @@ fn paused_loop_keeps_history_events() {
     );
 }
 
-/// What names a document had reaches the versions worker in the order heard: a
-/// rename once, not also as its two halves or by the folder moved, unless it is
-/// a source; an atomic exchange with the save it is; and a lost event last.
+/// A rename is told once, by its pair; its halves, and the event of the moved folder
+/// itself, repeat it unless the folder is a source.
 #[test]
 fn history_events_keep_order() {
     let (wake, _woken) = std::sync::mpsc::channel();
@@ -144,9 +139,8 @@ fn history_events_keep_order() {
     assert!(heard.take().unwrap().history_missed);
 }
 
-/// A rename whose halves a taken batch parts is told by its pair, never as a
-/// save at the new name, where the row of a deleted document may still be. A
-/// file moved in from an unwatched folder has no pair.
+/// Told as a save at the new name, a rename would hand over a deleted document's
+/// row. A file moved in from an unwatched folder has no pair.
 #[test]
 fn parted_rename_told_by_pair() {
     let (wake, _woken) = std::sync::mpsc::channel();
@@ -177,7 +171,6 @@ fn parted_rename_told_by_pair() {
     }
 }
 
-/// What `batch` tells the versions worker, one line per event.
 fn history_told(batch: &WatchBatch) -> Vec<String> {
     batch
         .history_events
@@ -193,8 +186,6 @@ fn history_told(batch: &WatchBatch) -> Vec<String> {
         .collect()
 }
 
-/// Saves past what one batch offers the versions worker are not lost: the
-/// worker is offered the catalogue again, once it holds them.
 #[test]
 fn dropped_saves_begin_versions_pass() {
     let _lock = env_lock();
@@ -215,8 +206,6 @@ fn dropped_saves_begin_versions_pass() {
     }
 }
 
-/// A worker still busy with a page gets no other, and is offered the catalogue
-/// again after a file it had no place for.
 #[test]
 fn full_worker_paces_history_pass() {
     let _lock = env_lock();
@@ -243,8 +232,8 @@ fn full_worker_paces_history_pass() {
         assert_eq!(history_rx.try_iter().count(), pages);
         assert!(!watch_loop.history_has_room.load(Ordering::Relaxed));
     }
-    // A page without documents never reaches the worker, which would not ask
-    // for the next.
+    // A page without documents never reaches the worker, which would not ask for
+    // the next.
     let pictures = roots[0].join("zz.png");
     watch_loop.state.set(&pictures, 1, 1);
     watch_loop.state.persist().unwrap();
@@ -253,8 +242,6 @@ fn full_worker_paces_history_pass() {
     assert!(watch_loop.history_has_room.load(Ordering::Relaxed));
 }
 
-/// Files just saved wait fifteen minutes to be read again; their first versions
-/// do not.
 #[test]
 fn history_pass_runs_during_cooldown() {
     let _lock = env_lock();
@@ -280,10 +267,6 @@ fn history_pass_runs_during_cooldown() {
     assert_eq!(history_rx.try_iter().count(), 1);
 }
 
-/// A burst past [`MAX_PATHS`] collapses into the folders that hold its
-/// paths, a source standing for itself, and past [`MAX_FOLDERS`] into a walk
-/// of the sources, told apart from a kernel overflow; the loop is woken once
-/// per batch.
 #[test]
 fn heard_paths_collapse_then_rescan() {
     let root = PathBuf::from("/r");
@@ -336,8 +319,7 @@ fn heard_paths_collapse_then_rescan() {
     assert!(batch.paths.is_empty());
 }
 
-/// Guards: an in-place save heard among more paths than a batch holds still
-/// reaches the catalogue, through the walk of its folder.
+/// A save in place shows only through the walk of its folder.
 #[test]
 fn collapsed_folder_reads_changes() {
     let _lock = env_lock();
@@ -373,9 +355,8 @@ fn collapsed_folder_reads_changes() {
     assert_eq!(size(&watch_loop), Some(6));
 }
 
-/// Guards: recovery: a pause handled after its resume was accepted still
-/// drops the run record, or a stop before the resume's walk leaves one that
-/// vouches for the changes dropped while paused.
+/// A stop before the resume's walk would leave a record that vouches for the
+/// changes dropped while paused.
 #[test]
 fn overtaken_pause_forgets_the_run() {
     let _lock = env_lock();
@@ -415,7 +396,6 @@ fn overtaken_pause_forgets_the_run() {
     assert!(!recorded(&watch_loop));
 }
 
-/// Nothing heard while paused is indexed.
 #[test]
 fn pause_stops_indexing() {
     let _lock = env_lock();
@@ -435,7 +415,7 @@ fn pause_stops_indexing() {
     }
 }
 
-/// A rebuild answered `ok` survives a pause that overtakes it.
+/// The rebuild was already answered `ok` when the pause overtook it.
 #[test]
 fn overtaken_rebuild_runs_on_resume() {
     let _lock = env_lock();
@@ -465,8 +445,7 @@ fn overtaken_rebuild_runs_on_resume() {
     assert!(!watch_loop.history_pass_done);
 }
 
-/// Guards: persisted data: a save the index failed on, and one heard after the
-/// failure, reach the versions worker, or the next start parks their rows.
+/// The next start parks the rows of documents whose saves are not passed on.
 #[test]
 fn failed_index_passes_saves_on() {
     let _lock = env_lock();
@@ -479,7 +458,7 @@ fn failed_index_passes_saves_on() {
     let (during, after) = (roots[0].join("during.odt"), roots[0].join("after.odt"));
     std::fs::write(&during, "during").unwrap();
     let (mut watch_loop, tx, history_rx) = stopping_loop(&base, &roots);
-    // What a walk compares the disk with: without it every walk fails.
+    // Without this table every walk fails.
     crate::sqlite::open_store(&base.join("state.db"), Duration::ZERO)
         .unwrap()
         .execute_batch("DROP TABLE file_state")
@@ -521,8 +500,6 @@ const FILL_DISK: &str = "
     BEGIN SELECT RAISE(ABORT, 'disk full'); END;";
 const FREE_DISK: &str = "DROP TRIGGER full_for_insert; DROP TRIGGER full_for_delete;";
 
-/// The start after one that a full disk refused walks, also when the disk
-/// refused to forget the saved run until the stop.
 #[test]
 fn failed_start_forgets_saved_run() {
     let _lock = env_lock();
@@ -579,8 +556,6 @@ fn failed_start_forgets_saved_run() {
     assert!(!run_is_recorded(&open_state(crate::catalogue::WATCH_NAMESPACE)).unwrap());
 }
 
-/// Guards: privacy: a file deleted while the daemon waits after a failure
-/// takes its recorded origin along.
 #[test]
 fn failed_index_settles_origins() {
     let _lock = env_lock();
@@ -612,8 +587,6 @@ fn failed_index_settles_origins() {
     assert_eq!(left, 0);
 }
 
-/// Guards: recovery: a stop already taken ends the daemon with its own status,
-/// also when the batch before it fails, and the next start walks.
 #[test]
 fn stop_outranks_failed_batch() {
     let _lock = env_lock();
@@ -650,7 +623,6 @@ fn created(path: PathBuf) -> notify::Event {
     notify::Event::new(EventKind::Create(CreateKind::File)).add_path(path)
 }
 
-/// The name index and the content index, under `base`.
 fn empty_indexes(base: &std::path::Path) -> (Index, Index) {
     let content_index = crate::index::create_content_fixture(
         &base.join("content"),
@@ -660,9 +632,8 @@ fn empty_indexes(base: &std::path::Path) -> (Index, Index) {
     (index.unwrap(), content_index.unwrap())
 }
 
-/// A watcher loop over `roots` with its index and catalogue under `base`, and
-/// the ends a test drives it through: its message sender and what the
-/// versions worker hears.
+/// A watcher loop over `roots` with its index and catalogue under `base`, its
+/// message sender, and what the versions worker hears.
 fn stopping_loop<'a>(
     base: &std::path::Path,
     roots: &'a [PathBuf],
@@ -702,8 +673,6 @@ fn stopping_loop<'a>(
     (watch_loop, tx, history_rx)
 }
 
-/// A rescan offers every document to the versions worker and has every
-/// file's content checked.
 #[test]
 fn rescan_begins_both_passes() {
     let _lock = env_lock();
@@ -735,8 +704,7 @@ fn rescan_begins_both_passes() {
     );
 }
 
-/// Guards: performance: a disk mounted in a source walks the sources once,
-/// frees the mount watch to ask again, and leaves the versions pass alone.
+/// The walk leaves the versions pass alone and frees the mount watch to ask again.
 #[test]
 fn mount_walk_clears_its_request() {
     let _lock = env_lock();
@@ -786,8 +754,6 @@ fn mount_walk_clears_its_request() {
     );
 }
 
-/// A document written in a new folder before the folder was watched is told to
-/// the versions worker too, and one its event told is not told twice.
 #[test]
 fn unheard_saves_reach_versions() {
     let _lock = env_lock();
@@ -816,8 +782,6 @@ fn unheard_saves_reach_versions() {
     assert_eq!(told, [heard, unheard]);
 }
 
-/// Saves lost with an overflowed kernel queue are offered again by the
-/// versions pass the rescan begins.
 #[test]
 fn overflow_begins_versions_pass() {
     let _lock = env_lock();
@@ -835,8 +799,6 @@ fn overflow_begins_versions_pass() {
     assert!(!watch_loop.history_pass_done);
 }
 
-/// Guards: performance: with versions turned off a start spawns no versions
-/// worker and opens no channel to one.
 #[test]
 fn no_versions_means_no_worker() {
     let _lock = env_lock();
@@ -857,8 +819,7 @@ fn no_versions_means_no_worker() {
     assert!(sender.is_none() && worker.is_none());
 }
 
-/// makepkg extracts `src/` before it makes `pkg/`: the watcher indexes the
-/// sources, and `pkg/` appearing beside the `PKGBUILD` takes them out.
+/// makepkg extracts `src/` before it makes `pkg/`, so the sources are indexed first.
 #[test]
 fn makepkg_pkg_evicts_its_sources() {
     let _lock = env_lock();

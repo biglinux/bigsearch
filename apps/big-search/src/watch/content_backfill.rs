@@ -1,8 +1,7 @@
-//! The content backfill: extracting file bodies into the content index a batch
-//! at a time while the watcher in `watch.rs` is otherwise idle, then tidying
-//! both indexes once a pass ends. The watcher owns the writers and decides when
-//! a batch runs; this module decides what one batch does and when the next is
-//! due.
+//! What one batch of the content backfill does and when the next is due: it
+//! reads file contents into the content index while the watcher is idle. The
+//! watcher loop in `watch.rs` owns the writers and runs the batches; choosing and
+//! reading the files is in `content`.
 use super::{close_index_writer, open_content_writer};
 use crate::catalogue::MAX_LISTED;
 use crate::content;
@@ -15,15 +14,13 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tantivy::{Index, IndexWriter};
-/// Longest wait after content backfill batches keep failing (a full disk, a
-/// damaged index) or passes keep finding every file busy (a process out of
-/// descriptors): the daemon must not wake every few seconds to fail again.
+/// Longest wait after batches keep failing (a full disk, a damaged index) or
+/// passes keep finding every file busy (a process out of descriptors).
 const MAX_BACKFILL_RETRY: Duration = Duration::from_secs(600);
 
-/// Where a pass takes its files from.
 enum Pass {
-    /// Every catalogue entry, compared with the content state in one join:
-    /// costs the catalogue's size however little changed.
+    /// Every catalogue entry, joined with the content rows: costs the catalogue's
+    /// size however little changed.
     Catalogue,
     /// The paths changes were reported for: costs their number.
     Listed(BTreeSet<String>),
@@ -33,10 +30,8 @@ pub(super) struct ContentBackfill {
     batch_limit: usize,
     idle_delay: Duration,
     is_pending: bool,
-    /// Keyset position inside the current pass over the catalogue (`None` at
-    /// pass boundaries). Batches resume here instead of rescanning from the start.
+    /// Where the running pass over the catalogue resumes; `None` at its ends.
     cursor: content::CatalogCursor,
-    /// The running pass; `None` between passes.
     pass: Option<Pass>,
     /// The next pass compares the whole catalogue: after a start, a rescan, a
     /// rebuild, or more changes than [`MAX_LISTED`].
@@ -45,42 +40,37 @@ pub(super) struct ContentBackfill {
     changed: BTreeSet<String>,
     /// Files among `changed` that may hold text.
     changed_unread: usize,
-    /// Files the running listed pass has not reached.
+    /// Files the running pass has not reached.
     pass_ahead: usize,
     /// Paths dropped from the catalogue since the last pass started.
     gone: BTreeSet<String>,
-    /// Extract even files still inside the edit cooldown (a content search
-    /// wants them now). Reset when a pass completes with nothing deferred.
+    /// Read files still inside the edit cooldown too, for a content search. Reset
+    /// when a pass ends.
     bypass_cooldown: bool,
-    /// All remaining pending files are inside their cooldown: sleep until the
-    /// earliest one becomes eligible instead of polling every idle tick.
+    /// Every file left is inside its cooldown: sleep until the earliest may be read.
     pub(super) snooze_until: Option<Instant>,
-    /// When the next batch is due: in a running pass, set from how long the
-    /// last batch took and how busy the machine is; before one, by the first
-    /// content search (see [`Self::warm`]). A deadline, not a delay: file
-    /// events and searches that arrive meanwhile must not keep pushing it back.
+    /// When the next batch is due, set by the last batch's pace or by the first
+    /// content search. A deadline, since the events and searches that arrive
+    /// meanwhile would keep pushing a delay back.
     pub(super) next_batch_at: Option<Instant>,
-    /// Files this pass has left unread so far, counted over every batch: a
-    /// file an early batch left keeps the pass pending as much as one the last
-    /// batch left.
+    /// Files this pass left unread, over all its batches: one an early batch left
+    /// keeps the pass pending too.
     pass_deferred: usize,
     pass_busy: usize,
-    /// The files counted in `pass_deferred` and `pass_busy`, which the next
-    /// pass lists rather than comparing the whole catalogue again; `None` past
-    /// [`MAX_LISTED`] of them, when it compares the whole catalogue.
+    /// The files counted in `pass_deferred` and `pass_busy`, for the next pass to
+    /// list; `None` past [`MAX_LISTED`], when it compares the whole catalogue.
     pass_unread: Option<BTreeSet<String>>,
-    /// This pass read or refused at least one file rather than leaving it busy.
+    /// This pass read or refused at least one file instead of finding it busy.
     pass_settled_any: bool,
-    /// Passes in a row that left files busy and settled none; each one doubles
-    /// the wait before the next.
+    /// Passes in a row that found every file busy; each one doubles the wait
+    /// before the next.
     busy_passes: u32,
     /// When the earliest file this pass deferred leaves its cooldown.
     pass_retry_at: Option<Instant>,
-    /// Told how many files wait, for a search to say its matches may not be all.
+    /// Told how many files wait, so a search says its matches may be incomplete.
     status: Arc<DaemonStatus>,
-    /// Documents may be left behind by deletions that were not listed (a whole
-    /// folder, or too many): the next pass compares every content row with the
-    /// catalogue.
+    /// A deletion went unlisted (a whole folder, or too many files): the next pass
+    /// compares every content row with the catalogue.
     deletion_seen: bool,
     /// Batches that failed in a row; each one doubles the wait before the next.
     pub(super) failures: u32,
@@ -109,19 +99,17 @@ impl ContentBackfill {
             busy_passes: 0,
             pass_retry_at: None,
             status,
-            // The first pass after a start compares everything: files may have
-            // changed or gone while the daemon was down.
+            // Files may have changed or gone while the service was stopped.
             deletion_seen: true,
             failures: 0,
         }
     }
 
-    /// A batch failed: try again later, waiting longer after each failure in a
-    /// row. A file change in between asks again at the normal cadence.
+    /// Try a failed batch again later, waiting longer after each failure in a row.
+    /// A file change in between asks for one at the normal pace.
     pub(super) fn retry_after_failure(&mut self) {
-        // The cursor already passed the failed batch: read the pass again from
-        // its start, which skips the files already read, and count its
-        // deferred and busy files once.
+        // The cursor passed the failed batch: read the pass again from its start,
+        // which skips the files already read.
         self.cursor = None;
         self.pass_deferred = 0;
         self.pass_busy = 0;
@@ -131,16 +119,14 @@ impl ContentBackfill {
         self.snooze_until = Some(Instant::now() + self.doubled_delay(self.failures));
     }
 
-    /// The idle delay doubled `times` times, at most [`MAX_BACKFILL_RETRY`].
     fn doubled_delay(&self, times: u32) -> Duration {
         self.idle_delay
             .saturating_mul(1 << times.min(10))
             .min(MAX_BACKFILL_RETRY)
     }
 
-    /// Take in what the name catalogue changed. A path set and removed across
-    /// persists stays in both lists: the pass and the prune each ask the
-    /// catalogue whether it still holds it.
+    /// Take in what the name catalogue changed. A path set and removed since stays
+    /// in both lists: the pass and the prune each ask the catalogue about it.
     pub(super) fn note_changes(&mut self, changes: crate::catalogue::Changes) {
         self.deletion_seen |= changes.tree_removed || changes.overflow;
         if changes.overflow {
@@ -159,12 +145,12 @@ impl ContentBackfill {
         self.request();
     }
 
-    /// List `path` for the next pass, which reads it when its content row
-    /// differs from the catalogue.
+    /// List `path` for the next pass, which reads it when its content row differs
+    /// from the catalogue.
     pub(super) fn touch(&mut self, path: &Path) {
         let key = path.to_string_lossy().into_owned();
         self.gone.remove(&key);
-        // Counted before any pass runs: a search in between must say so.
+        // Counted before any pass runs, for a search made in between.
         if self.changed.insert(key)
             && content::is_extraction_candidate(path)
             && std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
@@ -176,7 +162,6 @@ impl ContentBackfill {
         self.request();
     }
 
-    /// Publish how many files are known to hold text not read yet.
     fn publish_unread(&self) {
         let unread = self.pass_deferred + self.pass_busy + self.pass_ahead + self.changed_unread;
         self.status
@@ -189,7 +174,6 @@ impl ContentBackfill {
         self.changed_unread = 0;
     }
 
-    /// Note files the running pass leaves unread, for the next pass to list.
     fn leave_unread(&mut self, paths: &[PathBuf]) {
         let Some(unread) = &mut self.pass_unread else {
             return;
@@ -209,26 +193,23 @@ impl ContentBackfill {
         }
     }
 
-    /// The next pass compares the whole catalogue.
     pub(super) fn request_full(&mut self) {
         self.full = true;
         self.request();
     }
 
-    /// Whether to prune now, clearing the flag.
     fn take_deletion_seen(&mut self) -> bool {
         std::mem::replace(&mut self.deletion_seen, false)
     }
 
     pub(super) fn request(&mut self) {
         self.is_pending = true;
-        // New work may be older than the deferred set: wake at the normal cadence.
+        // The new file may be due before the files put off.
         self.snooze_until = None;
     }
 
-    /// A content search happened: run a cooldown-free pass once the idle delay
-    /// has passed since the first search. A deadline: searches typed faster
-    /// than the delay must not keep pushing the pass back.
+    /// A content search happened: run a pass without cooldown once the idle delay
+    /// has passed since the first search. Later searches do not push it back.
     pub(super) fn warm(&mut self) {
         if !self.is_pending {
             return; // every file the catalogue holds is read already
@@ -243,7 +224,6 @@ impl ContentBackfill {
         self.is_pending = false;
     }
 
-    /// Close the running pass, returning its source.
     fn reset_pass(&mut self) -> Option<Pass> {
         self.cursor = None;
         self.bypass_cooldown = false;
@@ -256,13 +236,12 @@ impl ContentBackfill {
         self.pass.take()
     }
 
-    /// Work reported since the running pass took its list.
     fn has_fresh_work(&self) -> bool {
         self.full || self.deletion_seen || !self.changed.is_empty() || !self.gone.is_empty()
     }
 
-    /// End-of-pass bookkeeping: `true` when the backfill is fully done, `false`
-    /// when a change arrived mid-pass and one more pass must run.
+    /// End a pass: `true` when the backfill is done, `false` when a change arrived
+    /// during the pass and one more must run.
     fn finish_pass(&mut self) -> bool {
         self.reset_pass();
         if self.has_fresh_work() {
@@ -272,13 +251,12 @@ impl ContentBackfill {
         true
     }
 
-    /// End of a pass that left files unread: stay pending and sleep until
-    /// `retry_at`.
+    /// End a pass that left files unread: stay pending and sleep until `retry_at`.
     fn finish_pass_deferred(&mut self, retry_at: Instant) {
         let fresh = self.has_fresh_work();
-        // What the pass left unread is read again by the next one. Too many
-        // to list, the next pass compares the whole catalogue; no deletion
-        // went unlisted, so nothing asks for the orphan prune.
+        // The next pass reads what this one left. With too many to list, it
+        // compares the whole catalogue; no deletion went unlisted, so nothing asks
+        // for the orphan prune.
         let unread = self.pass_unread.take();
         self.reset_pass();
         match unread {
@@ -307,7 +285,6 @@ impl ContentBackfill {
             .is_some_and(|deadline| deadline > Instant::now() + wait)
     }
 
-    /// How long the watcher may sleep before the next backfill attempt.
     pub(super) fn wait_before_batch(&self) -> Duration {
         match self.snooze_until {
             Some(deadline) => deadline
@@ -320,8 +297,8 @@ impl ContentBackfill {
     }
 }
 
-/// One batch of the content backfill; `true` when it finished a pass with
-/// nothing left to read.
+/// Run one batch, and return `true` when it finished a pass with nothing left to
+/// read.
 pub(super) fn run_content_backfill_batch(
     content_index: &Index,
     writer: &mut Option<IndexWriter>,
@@ -354,9 +331,8 @@ pub(super) fn run_content_backfill_batch(
     };
     content_backfill.publish_unread();
     let work = started.elapsed();
-    // Mid-pass the writer stays open, so a batch costs its own commit and not a
-    // wait for every merge the pass has started so far; the rest before the
-    // next one follows how long this one took and how busy the machine is.
+    // Mid-pass the writer stays open: closing it would wait for every merge the
+    // pass has started.
     let pace = batch.has_more.then(|| crate::throttle::backfill_pace(work));
     if let Some((attempted, indexed)) = processed {
         let next = pace.map_or_else(String::new, |(load, pause)| {
@@ -376,7 +352,7 @@ pub(super) fn run_content_backfill_batch(
     end_pass(writer, content_backfill)
 }
 
-/// The next files to read, the cursor moved past them; the files the policy
+/// The next files to read, with the cursor moved past them. Files the policy
 /// skips are recorded as such.
 fn next_batch(content_backfill: &mut ContentBackfill) -> Result<content::PendingContentBatch> {
     let cooldown = if content_backfill.bypass_cooldown {
@@ -420,9 +396,9 @@ fn next_batch(content_backfill: &mut ContentBackfill) -> Result<content::Pending
     Ok(batch)
 }
 
-/// At the start of a pass, drop content documents whose files left the
-/// catalogue: the listed ones, or every one found by comparing the content
-/// rows with the catalogue when a deletion went unlisted.
+/// At the start of a pass, drop the content documents whose files left the
+/// catalogue: the listed ones, or, when a deletion went unlisted, all that a
+/// comparison of the content rows with the catalogue finds.
 fn prune_orphans_after_deletion(
     content_index: &Index,
     writer: &mut Option<IndexWriter>,
@@ -444,8 +420,7 @@ fn prune_orphans_after_deletion(
             log::info!("content prune: dropped {removed} document(s) for deleted files");
         }
     }
-    // Proving "no orphans" costs a full scan of the content namespace, so it
-    // runs only when a deletion went unlisted.
+    // This costs a scan of every content row.
     if content_backfill.take_deletion_seen() {
         close_index_writer(writer).context("close content writer before prune")?;
         match content::prune_orphaned_content(content_index, content::ORPHAN_PRUNE_STEADY_LIMIT) {
@@ -455,8 +430,8 @@ fn prune_orphans_after_deletion(
                     "content prune: dropped {removed} document(s) for deleted files{}",
                     if more { ", more remain" } else { "" }
                 );
-                // The prune runs at a pass's start only: ask for another pass,
-                // or a large deleted tree would leave orphans until a restart.
+                // The prune runs at a pass's start only: without another pass, a large
+                // deleted tree would leave orphans until a restart.
                 if more {
                     content_backfill.deletion_seen = true;
                     content_backfill.request();
@@ -471,9 +446,8 @@ fn prune_orphans_after_deletion(
     Ok(())
 }
 
-/// A batch that reached the end of the catalogue: close the writer, then
-/// either sleep until a file the pass left unread may be read or finish the
-/// pass. `true` when the backfill is fully done.
+/// End a pass at the end of its list: close the writer, then finish, or sleep
+/// until a file left unread may be read. `true` when the backfill is done.
 fn end_pass(
     writer: &mut Option<IndexWriter>,
     content_backfill: &mut ContentBackfill,
@@ -488,9 +462,8 @@ fn end_pass(
         content_backfill.busy_passes = 0;
     }
     if deferred > 0 || busy > 0 {
-        // A busy file is tried again after the idle delay, doubled for each pass
-        // in a row that settled nothing; a deferred one once the earliest leaves
-        // its cooldown. A file change or a content search asks again sooner.
+        // A busy file is tried again after the idle delay, doubled for each pass in
+        // a row that settled nothing; a deferred one once it leaves its cooldown.
         let now = Instant::now();
         let busy_retry_at =
             (busy > 0).then(|| now + content_backfill.doubled_delay(content_backfill.busy_passes));
@@ -515,21 +488,17 @@ fn end_pass(
     Ok(false)
 }
 
-/// Segments at which the small ones are joined. A join rewrites them, and until
+/// Segments at which the small ones are joined: a join rewrites them, and until
 /// then a search reads a few more segments.
 const JOIN_SEGMENTS: usize = 5;
 
 /// Merge every segment of `index` into one when enough has changed (see
-/// [`crate::index::worth_compacting`]); short of that, merge the small segments
-/// that piled up beside the largest into one. Each segment costs a cold query
-/// its own disk reads, and joining the small ones costs a fraction of a full
-/// merge.
+/// [`crate::index::worth_compacting`]), else join the small segments that piled up
+/// beside the largest: each segment costs a cold query its own disk reads.
 ///
-/// The writer's merge thread does the work, at the indexer's idle priority, and
-/// publishes the result itself; nothing waits for it here, and whoever closes
-/// the writer next waits for it to end. A merge already running on one of the
-/// segments makes tantivy refuse this one, which the next finished pass asks
-/// again.
+/// The writer's merge thread does the work and publishes the result; whoever
+/// closes the writer next waits for it. tantivy refuses a merge of segments
+/// already in one, and the next finished pass asks again.
 pub(super) fn compact_when_worth_it(index: &Index, writer: &mut IndexWriter, label: &str) {
     let Ok(metas) = index.searchable_segment_metas() else {
         return;
@@ -569,7 +538,6 @@ mod tests {
     use crate::test_env::{EnvVarGuard, env_lock};
     use std::path::{Path, PathBuf};
 
-    /// Isolated settings and data for one backfill test.
     fn backfill_env(base: &Path, batch: &str, cooldown_secs: &str) -> [EnvVarGuard; 5] {
         [
             EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap()),
@@ -590,9 +558,7 @@ mod tests {
         catalog.persist().unwrap();
     }
 
-    /// A file another process holds busy keeps the backfill pending, so a
-    /// later pass reads it although the file never changes again; passes that
-    /// read nothing wait longer each time.
+    /// Passes that read nothing wait longer each time.
     #[test]
     fn busy_file_keeps_the_backfill_pending() {
         let _lock = env_lock();
@@ -635,8 +601,7 @@ mod tests {
         assert_eq!(hits.len(), 1);
     }
 
-    /// A changed document counts as unread before any pass has seen it, and once
-    /// however often it changes; a file with no text to read never does.
+    /// A folder has no text to read and never counts.
     #[test]
     fn changed_file_counts_as_unread() {
         let _lock = env_lock();
@@ -667,8 +632,6 @@ mod tests {
         }
     }
 
-    /// A pass over the whole catalogue counts the files it has not reached, so a
-    /// search during the first index tells that matches may be missing.
     #[test]
     fn catalogue_pass_counts_files_ahead() {
         let _lock = env_lock();
@@ -693,8 +656,6 @@ mod tests {
         assert_eq!(left, [2, 1, 0]);
     }
 
-    /// A file the cooldown deferred in an early batch of a pass still keeps the
-    /// pass pending when the last batch defers nothing.
     #[test]
     fn early_deferral_keeps_pass_pending() {
         let _lock = env_lock();
@@ -704,7 +665,7 @@ mod tests {
         for path in &files {
             std::fs::write(path, b"note body").unwrap();
         }
-        // a.md was just edited; b.md and c.md are old and fill one batch each.
+        // `a.md` was just edited; `b.md` and `c.md` are old and fill one batch each.
         let long_ago = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
         for path in &files[1..] {
             std::fs::File::options()
@@ -730,9 +691,7 @@ mod tests {
         assert!(backfill.should_run_when_idle(false));
     }
 
-    /// A pass over the whole catalogue that the cooldown leaves unfinished is
-    /// retried with the files it left, not with the whole catalogue again: a
-    /// file being edited must not make every change cost the catalogue.
+    /// A file being edited must not make every change cost the whole catalogue.
     #[test]
     fn deferred_catalogue_pass_retries_its_files() {
         let _lock = env_lock();
@@ -776,8 +735,7 @@ mod tests {
         assert_eq!(content_hits(&index, "silent"), 0);
     }
 
-    /// A listed pass puts back only what it left unread, not the files it
-    /// read, or a file kept inside the cooldown would grow the list forever.
+    /// Otherwise a file kept inside the cooldown would grow the list forever.
     #[test]
     fn listed_pass_retries_only_unread() {
         let _lock = env_lock();
@@ -814,8 +772,6 @@ mod tests {
         );
     }
 
-    /// More files left unread than a list holds: the retry compares the whole
-    /// catalogue, without the orphan prune that only a lost deletion needs.
     #[test]
     fn too_many_unread_retries_whole_catalogue() {
         let _lock = env_lock();
@@ -843,7 +799,6 @@ mod tests {
         assert!(!backfill.deletion_seen, "no deletion went unlisted");
     }
 
-    /// Runs batches until a pass completes.
     fn run_until_done(
         index: &Index,
         writer: &mut Option<IndexWriter>,
@@ -863,9 +818,8 @@ mod tests {
             .len()
     }
 
-    /// After the first pass only the files a change was reported for are
-    /// read: a catalogue entry nobody reported proves no pass compares the
-    /// whole catalogue.
+    /// A catalogue entry nobody reported proves that no pass compares the whole
+    /// catalogue.
     #[test]
     fn reported_changes_only_are_read() {
         let _lock = env_lock();
@@ -894,9 +848,7 @@ mod tests {
         assert!(!backfill.full);
     }
 
-    /// A file the catalogue dropped loses its document without comparing every
-    /// content row with the catalogue; one removed and written again before the
-    /// pass is read again.
+    /// A file removed and written again before the pass is listed as gone and as set.
     #[test]
     fn listed_deletion_drops_the_document() {
         let _lock = env_lock();
@@ -915,8 +867,7 @@ mod tests {
         run_until_done(&index, &mut writer, &f, &mut backfill);
         assert_eq!(content_hits(&index, "vanished"), 1);
 
-        // One take after two persists: both files removed, then `back`
-        // written again, so it is listed as gone and as set.
+        // One take after two persists: both removed, then `back` written again.
         let mut state = name_state();
         state.remove(&gone);
         state.remove(&back);
@@ -933,8 +884,6 @@ mod tests {
         assert_eq!(content_hits(&index, "again"), 1);
     }
 
-    /// A batch that fails is read again by the retry, although the pass's
-    /// cursor had already moved past it.
     #[test]
     fn failed_batch_is_read_again() {
         let _lock = env_lock();
@@ -959,8 +908,6 @@ mod tests {
         assert_eq!(content_hits(&index, "later"), 1);
     }
 
-    /// Searches typed faster than the idle delay must not keep restarting it,
-    /// or the bodies they ask for are never extracted.
     #[test]
     fn repeated_warm_keeps_the_deadline() {
         let mut backfill = ContentBackfill::new(Arc::default());
@@ -972,8 +919,6 @@ mod tests {
         assert!(backfill.wait_before_batch() < first);
     }
 
-    /// The merge is left running on the writer's merge thread; it must still
-    /// land, and an index with nothing to tidy must be left alone.
     #[test]
     fn compaction_merges_into_one_segment() {
         let dir = crate::test_env::scratch_dir("bs-compact");
@@ -997,9 +942,8 @@ mod tests {
         writer.wait_merging_threads().unwrap();
         assert_eq!(index.searchable_segment_ids().unwrap(), before);
 
-        // A large segment beside small ones. Fewer than JOIN_SEGMENTS of them
-        // are not worth a rewrite; the one that makes JOIN_SEGMENTS joins the
-        // small ones beside the largest, while under a tenth has changed.
+        // Fewer than JOIN_SEGMENTS segments are not worth a rewrite; the one that
+        // makes them joins the small ones, while under a tenth has changed.
         let mut writer = crate::index::background_writer(&index).unwrap();
         for n in 1000..1200 {
             let path = std::path::PathBuf::from(format!("/docs/{n}.md"));
@@ -1035,7 +979,6 @@ mod tests {
         let before = sizes(&index);
         compact_when_worth_it(&index, &mut writer, "test");
         writer.wait_merging_threads().unwrap();
-        // The largest is left as it was; the small ones become one.
         let small: u32 = before[..before.len() - 1].iter().sum();
         assert_eq!(sizes(&index), vec![small, before[before.len() - 1]]);
     }
