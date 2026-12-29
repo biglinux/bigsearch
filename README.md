@@ -2,8 +2,6 @@
 
 Find files by name and content, kept current as they change, light on old hardware.
 
-Pre-release: the socket protocol, the configuration file and the on-disk format may still change.
-
 - **Find a file by part of its name**, in milliseconds, accents and case aside.
 - **Find a document by what it says:** plain text, source code, HTML, PDF,
   OpenDocument, Microsoft Office, EPUB, saved e-mail and RTF, in any script,
