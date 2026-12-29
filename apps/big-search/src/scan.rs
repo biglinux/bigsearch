@@ -698,6 +698,17 @@ mod tests {
         assert!(!plain);
     }
 
+    #[test]
+    fn clone_inside_follows_own_rules() {
+        let base = scratch_dir("lsearch-scan-nested-clone");
+        std::fs::create_dir_all(base.join(".git")).unwrap();
+        std::fs::create_dir_all(base.join("clone/.git")).unwrap();
+        std::fs::create_dir(base.join("folder")).unwrap();
+        std::fs::write(base.join(".gitignore"), "*.key\n").unwrap();
+        assert!(repo_ignored(&base.join("folder/a.key"), false));
+        assert!(!repo_ignored(&base.join("clone/a.key"), false));
+    }
+
     /// An unpacked archive can hold both files; a plain open of the FIFO waits
     /// for a writer.
     #[test]

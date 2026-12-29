@@ -253,15 +253,16 @@ fn clamp_cgroup(index: &std::path::Path) -> bool {
 
 /// This process's cgroup, when systemd delegated it as `<unit>.service/main`.
 fn delegated_cgroup() -> Option<std::path::PathBuf> {
-    let own = own_cgroup_dir()?;
-    let unit = own.parent()?;
-    let delegated = own.file_name()? == "main"
-        && (unit == std::path::Path::new(CGROUP_ROOT)
-            || unit
-                .file_name()?
-                .to_str()
-                .is_some_and(|name| name.ends_with(".service")));
-    delegated.then_some(own)
+    own_cgroup_dir().filter(|own| is_delegated(own))
+}
+
+/// `<unit>.service/main`, or `main` at the root of a cgroup namespace.
+fn is_delegated(own: &std::path::Path) -> bool {
+    own.file_name().is_some_and(|name| name == "main")
+        && own.parent().is_some_and(|unit| {
+            unit == std::path::Path::new(CGROUP_ROOT)
+                || unit.extension().is_some_and(|kind| kind == "service")
+        })
 }
 
 /// Return freed heap pages to the kernel. glibc retains them by default, so a
@@ -302,5 +303,29 @@ pub(crate) fn release_page_cache(path: &std::path::Path) {
     // file, and the advice only drops clean pages: no data changes.
     unsafe {
         libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The daemon writes in this folder: one systemd did not hand it is another
+    /// program's.
+    #[test]
+    fn only_delegated_cgroup_taken() {
+        let below = |path: &str| std::path::Path::new(CGROUP_ROOT).join(path);
+        for own in ["app.slice/big-search.service/main", "main"] {
+            assert!(is_delegated(&below(own)), "{own}");
+        }
+        for own in [
+            "",
+            "app.slice/big-search.service",
+            "app.slice/app-terminal.scope",
+            "app.slice/main",
+            "app.slice/big-search.service/other",
+        ] {
+            assert!(!is_delegated(&below(own)), "{own}");
+        }
     }
 }

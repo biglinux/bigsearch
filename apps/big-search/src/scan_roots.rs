@@ -406,6 +406,55 @@ mod tests {
         );
     }
 
+    /// A link to a system's folder, or to a disk that holds a system and no
+    /// personal folder, adds nothing.
+    #[test]
+    fn linked_system_folders_left_out() {
+        let base = crate::test_env::scratch_dir("lsearch-syslink");
+        let base = std::fs::canonicalize(&base).unwrap();
+        let home = base.join("home");
+        std::fs::create_dir(&home).unwrap();
+        let link = |name: &str, target: &str, holds: &[&str]| {
+            let target = base.join(target);
+            std::fs::create_dir_all(&target).unwrap();
+            for folder in holds {
+                std::fs::create_dir_all(target.join(folder)).unwrap();
+            }
+            std::os::unix::fs::symlink(&target, home.join(name)).unwrap();
+        };
+        for (n, system) in [
+            "Windows",
+            "Program Files",
+            "Program Files (x86)",
+            "ProgramData",
+            "$Recycle.Bin",
+            "System Volume Information",
+            "Recovery",
+            "EFI",
+            "usr",
+            "etc",
+            "var",
+            "opt",
+            "boot",
+            "root",
+        ]
+        .iter()
+        .enumerate()
+        {
+            link(&format!("system{n}"), &format!("disk/{system}"), &["x"]);
+        }
+        link("windows", "c", &["Windows", "Program Files"]);
+        link("linux", "old", &["etc", "usr", "var"]);
+        link("photos", "disk/photos", &["x"]);
+        let roots = resolve_roots_with_mount_classifier(
+            std::slice::from_ref(&home),
+            true,
+            SymlinkPolicy::PersonalLocal,
+            |_| MountKind::Local,
+        );
+        assert_eq!(roots, [base.join("disk/photos"), home]);
+    }
+
     /// Guards: security refusal: a linked disk names no folder outside itself.
     #[test]
     fn linked_disk_cannot_redirect() {

@@ -10,6 +10,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 use super::Unavailable;
+use crate::regular_file::{self, OnLease, Unopened};
 
 /// Free disk below which versions stop and space is given back, whatever the
 /// store costs: the machine must stay usable.
@@ -156,13 +157,12 @@ pub(crate) fn clone_file(
     // `O_NOFOLLOW`: a link is not a document, and following one would keep a
     // version of whatever it points at, filters and all.
     let file =
-        crate::extract::open_regular_with(source, libc::O_NOFOLLOW, crate::extract::OnLease::Fail)
-            .map_err(|unopened| match unopened {
-                crate::extract::Unopened::Busy => Refusal::Busy,
-                crate::extract::Unopened::NotAFile | crate::extract::Unopened::Unreadable => {
-                    Refusal::File
-                }
-            })?;
+        regular_file::open_with(source, libc::O_NOFOLLOW, OnLease::Fail).map_err(|unopened| {
+            match unopened {
+                Unopened::Busy => Refusal::Busy,
+                Unopened::NotAFile | Unopened::Unreadable => Refusal::File,
+            }
+        })?;
     if !file.metadata().is_ok_and(is_judged) {
         return Err(Refusal::File);
     }

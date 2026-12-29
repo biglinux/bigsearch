@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_env::{EnvVarGuard, env_lock};
+use crate::test_env::{EnvVarGuard, env_lock, fake_programs, scratch_dir};
 
 fn index_files(index: &Index, files: Vec<PathBuf>) -> Result<u64> {
     let mut writer = crate::index::background_writer(index)?;
@@ -10,7 +10,7 @@ fn index_files(index: &Index, files: Vec<PathBuf>) -> Result<u64> {
 
 #[test]
 fn catalog_batch_defers_recent_edits() {
-    let base = crate::test_env::scratch_dir("lsearch-content-cooldown");
+    let base = scratch_dir("lsearch-content-cooldown");
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -54,7 +54,7 @@ fn catalog_batch_defers_recent_edits() {
 #[test]
 fn deleted_files_stop_answering_content_searches() {
     let _lock = env_lock();
-    let base = crate::test_env::scratch_dir("lsearch-ghost");
+    let base = scratch_dir("lsearch-ghost");
     std::fs::create_dir_all(base.join("files")).unwrap();
     let _env = [
         EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap()),
@@ -129,7 +129,7 @@ fn deleted_files_stop_answering_content_searches() {
 #[test]
 fn unopenable_catalogue_sweeps_nothing() {
     let _lock = env_lock();
-    let base = crate::test_env::scratch_dir("lsearch-empty-catalogue");
+    let base = scratch_dir("lsearch-empty-catalogue");
     let _env = [
         EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap()),
         EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap()),
@@ -150,7 +150,7 @@ fn unopenable_catalogue_sweeps_nothing() {
 #[test]
 fn clearing_state_rearms_unreferenced_sweep() {
     let _lock = env_lock();
-    let base = crate::test_env::scratch_dir("lsearch-rearm");
+    let base = scratch_dir("lsearch-rearm");
     let _env = [
         EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap()),
         EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap()),
@@ -170,7 +170,7 @@ fn clearing_state_rearms_unreferenced_sweep() {
 
 #[test]
 fn skipped_entries_become_tombstones() {
-    let base = crate::test_env::scratch_dir("lsearch-content-tombstone");
+    let base = scratch_dir("lsearch-content-tombstone");
 
     let movie = base.join("filme.bin");
     let note = base.join("nota.md");
@@ -245,7 +245,7 @@ fn symlinks_skip_content_extraction() {
     // own XDG_DATA_HOME: without the lock it would race other tests for the
     // process-wide variable and, with none set, write to the real database.
     let _lock = env_lock();
-    let base = crate::test_env::scratch_dir("lsearch-content-symlink");
+    let base = scratch_dir("lsearch-content-symlink");
     let target = base.join("target.md");
     let link = base.join("link.md");
     let _env = [
@@ -266,7 +266,7 @@ fn symlinks_skip_content_extraction() {
 #[test]
 fn extraction_passes_over_fifo() {
     let _lock = env_lock();
-    let base = crate::test_env::scratch_dir("lsearch-content-fifo");
+    let base = scratch_dir("lsearch-content-fifo");
     let note = base.join("note.md");
     let pipe = base.join("pipe.txt");
     let _env = [
@@ -297,7 +297,7 @@ fn extraction_passes_over_fifo() {
 #[test]
 fn leased_file_waits_for_next_pass() {
     let _lock = env_lock();
-    let base = crate::test_env::scratch_dir("lsearch-content-lease");
+    let base = scratch_dir("lsearch-content-lease");
     let shared = base.join("shared.md");
     let _env = [
         EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap()),
@@ -321,16 +321,16 @@ fn leased_file_waits_for_next_pass() {
 #[test]
 fn failed_read_is_no_answer() {
     let _lock = env_lock();
-    let base = crate::test_env::scratch_dir("lsearch-content-eio");
+    let base = scratch_dir("lsearch-content-eio");
     for name in [
         "a.txt", "a.html", "a.docx", "a.epub", "a.eml", "a.rtf", "a.doc", "a.pdf", "a.png",
         "a.mp3", "a",
     ] {
         let path = base.join(name);
         std::os::unix::fs::symlink("/proc/self/mem", &path).unwrap();
-        let read = extract::unless_faulted(|| extract_body(&path));
+        let read = regular_file::unless_faulted(|| extract_body(&path));
         assert!(
-            matches!(read, Err(extract::Unopened::Unreadable)),
+            matches!(read, Err(Unopened::Unreadable)),
             "{name}: a failed read"
         );
         // Read whole, a file without text is an answer.
@@ -342,7 +342,7 @@ fn failed_read_is_no_answer() {
         ] {
             std::fs::remove_file(&path).unwrap();
             std::fs::write(&path, bytes).unwrap();
-            let read = extract::unless_faulted(|| extract_body(&path));
+            let read = regular_file::unless_faulted(|| extract_body(&path));
             assert!(read.is_ok(), "{name}: {bytes:?}");
         }
     }
@@ -358,32 +358,31 @@ disk=${3%/*}
 mv "$disk" "$disk.away"
 exit 1
 "#;
-    crate::extract_pdf::tests::with_fake_pdftotext("pulled-disk", script, |path| {
-        let base = path.parent().unwrap();
-        let _env = [
-            EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap()),
-            EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap()),
-        ];
-        let document = base.join("disk/a.pdf");
-        std::fs::create_dir(base.join("disk")).unwrap();
-        std::fs::write(&document, "%PDF first").unwrap();
-        let index = crate::index::open_content_or_create(&base.join("idx")).unwrap();
-        assert_eq!(index_files(&index, vec![document.clone()]).unwrap(), 1);
+    let _programs = fake_programs(&[("pdftotext", script)]);
+    let base = scratch_dir("lsearch-pulled-disk");
+    let _env = [
+        EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap()),
+        EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap()),
+    ];
+    let document = base.join("disk/a.pdf");
+    std::fs::create_dir(base.join("disk")).unwrap();
+    std::fs::write(&document, "%PDF first").unwrap();
+    let index = crate::index::open_content_or_create(&base.join("idx")).unwrap();
+    assert_eq!(index_files(&index, vec![document.clone()]).unwrap(), 1);
 
-        std::fs::write(&document, "%PDF second, longer").unwrap();
-        let (mtime, size) = catalogue::meta(&document).unwrap();
-        std::fs::write(base.join("disk.pulled"), "").unwrap();
-        assert_eq!(index_files(&index, vec![document.clone()]).unwrap(), 0);
+    std::fs::write(&document, "%PDF second, longer").unwrap();
+    let (mtime, size) = catalogue::meta(&document).unwrap();
+    std::fs::write(base.join("disk.pulled"), "").unwrap();
+    assert_eq!(index_files(&index, vec![document.clone()]).unwrap(), 0);
 
-        let hits = crate::query::search_content(&index.reader().unwrap(), "zebra", 10).unwrap();
-        assert_eq!(hits.len(), 1);
-        let rows = catalogue::State::open(
-            &crate::paths::state_db_path(),
-            crate::catalogue::CONTENT_NAMESPACE,
-        )
-        .unwrap();
-        assert!(!rows.unchanged(&document, mtime, size).unwrap());
-    });
+    let hits = crate::query::search_content(&index.reader().unwrap(), "zebra", 10).unwrap();
+    assert_eq!(hits.len(), 1);
+    let rows = catalogue::State::open(
+        &crate::paths::state_db_path(),
+        crate::catalogue::CONTENT_NAMESPACE,
+    )
+    .unwrap();
+    assert!(!rows.unchanged(&document, mtime, size).unwrap());
 }
 
 /// A note and a letter that say "zebra", in `dir`.
@@ -438,28 +437,29 @@ fn few_descriptors_leave_files_busy() {
         return;
     }
     let script = "#!/bin/sh\necho zebra\n";
-    crate::extract_pdf::tests::with_fake_pdftotext("few-descriptors", script, |pdf| {
-        let [note, letter] = readable_files(pdf.parent().unwrap());
-        let files = [&note, &letter, pdf];
-        let busy = || files.iter().filter(|path| found_busy(path)).count();
-        assert_eq!(busy(), 0);
-        let mut taken: Vec<_> =
-            std::iter::from_fn(|| std::fs::File::open("/dev/null").ok()).collect();
-        let mut delayed = 0;
-        for _ in 0..20 {
-            delayed += busy();
-            taken.pop();
-        }
-        assert!(delayed > files.len(), "none was busy past the first open");
-        assert_eq!(busy(), 0);
-    });
+    let _programs = fake_programs(&[("pdftotext", script)]);
+    let dir = scratch_dir("lsearch-few-descriptors");
+    let pdf = dir.join("document.pdf");
+    std::fs::write(&pdf, "%PDF fake").unwrap();
+    let [note, letter] = readable_files(&dir);
+    let files = [&note, &letter, &pdf];
+    let busy = || files.iter().filter(|path| found_busy(path)).count();
+    assert_eq!(busy(), 0);
+    let mut taken: Vec<_> = std::iter::from_fn(|| std::fs::File::open("/dev/null").ok()).collect();
+    let mut delayed = 0;
+    for _ in 0..20 {
+        delayed += busy();
+        taken.pop();
+    }
+    assert!(delayed > files.len(), "none was busy past the first open");
+    assert_eq!(busy(), 0);
 }
 
 /// The service can stop between the commit of a document and its row.
 #[test]
 fn emptied_file_without_row_stops_answering() {
     let _lock = env_lock();
-    let base = crate::test_env::scratch_dir("lsearch-content-rowless");
+    let base = scratch_dir("lsearch-content-rowless");
     let _env = [
         EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap()),
         EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap()),
@@ -549,7 +549,7 @@ fn worker_pool_width_follows_machine() {
 
 #[test]
 fn catalog_byte_budget_is_exclusive() {
-    let base = crate::test_env::scratch_dir("lsearch-catalog-byte-boundary");
+    let base = scratch_dir("lsearch-catalog-byte-boundary");
     let mib = 1u64 << 20;
     // The catalogue records the sizes the budget uses; the files only have to
     // exist, since a missing one is tombstoned instead of queued.
@@ -581,7 +581,7 @@ fn catalog_byte_budget_is_exclusive() {
 #[test]
 fn catalog_pass_indexes_every_batch() {
     let _lock = env_lock();
-    let base = crate::test_env::scratch_dir("lsearch-catalog-pass");
+    let base = scratch_dir("lsearch-catalog-pass");
     std::fs::create_dir_all(base.join("files")).unwrap();
     let _env = [
         EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap()),
@@ -642,7 +642,7 @@ fn unreadable_file_keeps_its_text() {
         return;
     }
     let _lock = env_lock();
-    let base = crate::test_env::scratch_dir("lsearch-unreadable");
+    let base = scratch_dir("lsearch-unreadable");
     let _env = [
         EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap()),
         EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap()),
@@ -671,7 +671,7 @@ fn unreadable_file_keeps_its_text() {
 #[test]
 fn older_readings_read_again_once() {
     let _lock = env_lock();
-    let base = crate::test_env::scratch_dir("lsearch-reread");
+    let base = scratch_dir("lsearch-reread");
     let _env = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
     let open = || {
         catalogue::State::open(
@@ -716,7 +716,7 @@ fn unreachable_file_stays_pending() {
         eprintln!("skipped: root reads any folder");
         return;
     }
-    let base = crate::test_env::scratch_dir("lsearch-unreachable");
+    let base = scratch_dir("lsearch-unreachable");
     let folder = base.join("folder");
     std::fs::create_dir(&folder).unwrap();
     std::fs::write(folder.join("a.md"), "zebra").unwrap();
@@ -734,7 +734,7 @@ fn unreachable_file_stays_pending() {
 #[test]
 fn document_text_indexed_once() {
     let _lock = env_lock();
-    let dir = crate::test_env::scratch_dir("lsearch-body-once");
+    let dir = scratch_dir("lsearch-body-once");
     let page = "<!DOCTYPE html><html><body>segredo</body></html>";
     let marked = format!("\u{feff}\n{page}");
     for (name, page) in [
@@ -755,7 +755,7 @@ fn document_text_indexed_once() {
 
 #[test]
 fn body_upsert_keeps_one_document() {
-    let base = crate::test_env::scratch_dir("lsearch-content");
+    let base = scratch_dir("lsearch-content");
     let path = base.join("note.txt");
 
     let content_index = crate::index::open_content_or_create(&base.join("content-idx")).unwrap();

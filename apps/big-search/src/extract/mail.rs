@@ -23,7 +23,7 @@ const INDEXED_HEADERS: [(&str, &str); 4] = [
 /// The message is read as Latin-1 (one character per byte, nothing lost) so it
 /// can be split into headers and parts before each body is decoded by its own
 /// charset.
-pub(crate) fn read_eml(bytes: &[u8]) -> Option<(String, Option<String>)> {
+pub fn mail_text(bytes: &[u8]) -> Option<(String, Option<String>)> {
     let message: String = bytes.iter().map(|&b| char::from(b)).collect();
     let message = message.replace("\r\n", "\n");
     let (headers, body) = split_message(&message);
@@ -111,7 +111,7 @@ fn body_text(headers: &str, body: &str, depth: usize) -> Option<String> {
     };
     let text = decode_charset(&raw, parameter(&content_type, "charset").as_deref());
     Some(if kind == "text/html" {
-        crate::extract::html_text(&text)
+        super::html_text(&text)
     } else {
         text
     })
@@ -299,7 +299,7 @@ Segue o or=C3=A7amento, com valores =\r\natualizados.\r\n\
 --b2\r\nContent-Type: text/html\r\n\r\n<p>Segue o <b>or&ccedil;amento</b></p>\r\n--b2--\r\n\
 --b1\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=a.pdf\r\n\
 Content-Transfer-Encoding: base64\r\n\r\nJVBERi0=\r\n--b1--\r\n";
-        let (text, subject) = read_eml(eml.as_bytes()).expect("text");
+        let (text, subject) = mail_text(eml.as_bytes()).expect("text");
         assert_eq!(subject.as_deref(), Some("Orçamento da reforma"));
         assert!(
             text.starts_with("Subject: Orçamento da reforma\nFrom: João <joao@example.org>\n"),
@@ -316,18 +316,32 @@ Content-Transfer-Encoding: base64\r\n\r\nJVBERi0=\r\n--b1--\r\n";
     #[test]
     fn encoded_bodies_and_charsets_decode() {
         let eml = "Subject: Aviso\nContent-Type: text/html; charset=utf-8\nContent-Transfer-Encoding: base64\n\nPHA+UmV1bmnDo288L3A+\n";
-        let (text, _) = read_eml(eml.as_bytes()).expect("text");
+        let (text, _) = mail_text(eml.as_bytes()).expect("text");
         assert!(text.contains("Reunião"), "{text}");
         let latin = b"Subject: Ola\nContent-Type: text/plain; charset=ISO-8859-1\n\nRelat\xf3rio\n";
-        assert!(read_eml(latin).expect("text").0.contains("Relatório"));
+        assert!(mail_text(latin).expect("text").0.contains("Relatório"));
     }
 
     /// RFC 2046, section 5.1: a part may have no headers, and is then plain text.
     #[test]
     fn headerless_part_keeps_first_paragraph() {
         let eml = "Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\r\nPrimeiro\r\n\r\nSegundo\r\n--b--\r\n";
-        let (text, _) = read_eml(eml.as_bytes()).expect("text");
+        let (text, _) = mail_text(eml.as_bytes()).expect("text");
         assert_eq!(text.trim(), "Primeiro\n\nSegundo");
+    }
+
+    #[test]
+    fn nested_parts_read_to_depth_limit() {
+        let nested = |levels: usize| {
+            let part = (0..levels).rev().fold("\nzebra\n".to_owned(), |inner, level| {
+                format!(
+                    "Content-Type: multipart/mixed; boundary=b{level}\n\n--b{level}\n{inner}--b{level}--\n"
+                )
+            });
+            mail_text(part.as_bytes())
+        };
+        assert!(nested(MAX_DEPTH).expect("text").0.contains("zebra"));
+        assert!(nested(MAX_DEPTH + 1).is_none_or(|(text, _)| !text.contains("zebra")));
     }
 
     #[test]

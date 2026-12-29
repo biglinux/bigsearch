@@ -1,9 +1,9 @@
 //! EPUB text: the package document named by `META-INF/container.xml`, then
 //! each spine chapter in reading order, read as HTML by [`super::html_text`].
-use super::{
-    decode_entities, html_text, max_extract_bytes, open_archive, push_xml_text, read_part,
-    zip_entry,
+use super::archive::{
+    ARCHIVE_MARKUP_CAPS, attributes, open_archive, push_xml_text, read_part, zip_entry,
 };
+use super::{decode_entities, html_text, lossy_utf8, max_extract_bytes, within_cap};
 use std::path::Path;
 
 /// Spine documents read from one EPUB, against a book built to be endless.
@@ -19,10 +19,10 @@ pub(super) fn read_epub(path: &Path) -> Option<(String, Option<String>)> {
     // Chapters of markup alone yield no text, so the output cap never stops a
     // spine of them; this bounds what the whole book may inflate, a part that
     // turns out damaged included.
-    let mut inflate_budget = cap.saturating_mul(4);
+    let mut inflate_budget = cap.saturating_mul(ARCHIVE_MARKUP_CAPS);
     let mut part = |name: &str| -> Option<String> {
         let entry = zip_entry(&mut zip, name).ok()?;
-        read_part(entry, cap, &mut inflate_budget).map(crate::extract::lossy_utf8)
+        read_part(entry, cap, &mut inflate_budget).map(lossy_utf8)
     };
     let container = part("META-INF/container.xml")?;
     let opf_path = epub_package(container.as_bytes())?;
@@ -45,11 +45,10 @@ pub(super) fn read_epub(path: &Path) -> Option<(String, Option<String>)> {
             text.push('\n');
         }
         if text.len() >= cap {
-            text.truncate(text.floor_char_boundary(cap));
             break;
         }
     }
-    (!text.trim().is_empty()).then_some((text, title))
+    Some((within_cap(text)?, title))
 }
 
 /// The local name of an XML element, without its namespace prefix.
@@ -58,7 +57,7 @@ fn local_name(e: &quick_xml::events::BytesStart<'_>) -> String {
 }
 
 fn xml_attribute(e: &quick_xml::events::BytesStart<'_>, name: &str) -> Option<String> {
-    crate::extract::attributes(e)
+    attributes(e)
         .find(|a| a.key.local_name().as_ref() == name)
         .map(|a| decode_entities(a.value.into_owned()))
 }
@@ -144,5 +143,5 @@ fn percent_decoded(href: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    crate::extract::lossy_utf8(out)
+    lossy_utf8(out)
 }

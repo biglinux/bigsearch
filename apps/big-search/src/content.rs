@@ -2,6 +2,7 @@
 //! worker pool, then enrich the (already name-indexed) docs with a `body` field.
 //! Workers run extraction concurrently; a single writer applies the results.
 use crate::index::{ContentFields, content_fields};
+use crate::regular_file::{self, OnLease, Unopened};
 use crate::{catalogue, extract, throttle};
 use anyhow::{Context, Result};
 use std::collections::BTreeSet;
@@ -356,23 +357,22 @@ fn run_extraction_worker(
         // Only a regular file is read: a link would duplicate its target's body.
         // The descriptor is held through the extraction: while it is open no
         // other process can take a write lease, so no reader below skips the file.
-        let read = match extract::open_regular_with(&path, libc::O_NOFOLLOW, extract::OnLease::Fail)
-        {
-            Ok(_lease_bar) => extract::unless_faulted(|| extract_body(&path)),
-            Err(extract::Unopened::NotAFile) => Ok(None),
-            Err(extract::Unopened::Unreadable) => {
+        let read = match regular_file::open_with(&path, libc::O_NOFOLLOW, OnLease::Fail) {
+            Ok(_lease_bar) => regular_file::unless_faulted(|| extract_body(&path)),
+            Err(Unopened::NotAFile) => Ok(None),
+            Err(Unopened::Unreadable) => {
                 unreadable = true;
                 Ok(None)
             }
-            Err(busy @ extract::Unopened::Busy) => Err(busy),
+            Err(busy @ Unopened::Busy) => Err(busy),
         };
         let body = match read {
             Ok(body) => body,
-            Err(extract::Unopened::Busy) => {
+            Err(Unopened::Busy) => {
                 busy.push(path);
                 continue;
             }
-            Err(extract::Unopened::Unreadable | extract::Unopened::NotAFile) => continue,
+            Err(Unopened::Unreadable | Unopened::NotAFile) => continue,
         };
         let sent = tx.send(ContentResult {
             path,

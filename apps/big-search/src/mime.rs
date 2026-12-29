@@ -231,7 +231,7 @@ fn sniff(path: &Path) -> Option<String> {
     // Room for the whole head up front: an empty Vec makes `read_to_end` probe
     // with a tiny read and then grow, several syscalls for every file sniffed.
     let mut head = Vec::with_capacity(HEAD_BYTES as usize);
-    crate::extract::open_regular(path)?
+    crate::regular_file::open(path)?
         .take(HEAD_BYTES)
         .read_to_end(&mut head)
         .ok()?;

@@ -6,7 +6,8 @@
 //! crafted media file cannot corrupt memory here as it could in a C decoder.
 //! The one text read from here is that of a document without an extension,
 //! which goes through [`crate::extract`] like any other.
-use crate::extract::{ext_of, open_regular};
+use crate::extract::ext_of;
+use crate::regular_file;
 use std::path::Path;
 
 /// Largest file whose kind, length or size is read; a larger one keeps its
@@ -182,7 +183,7 @@ pub fn metadata_text(path: &Path, with_text: bool) -> Option<String> {
     let mut kind = ext.as_deref().and_then(kind_from_ext);
     let mut sniffed_mime: Option<String> = None;
     if kind.is_none()
-        && let Some(file) = open_regular(path)
+        && let Some(file) = regular_file::open(path)
         && let Ok(fmt) = file_format::FileFormat::from_reader(file)
     {
         let mime = fmt.media_type();
@@ -236,7 +237,7 @@ fn media_text(path: &Path) -> Vec<String> {
     use symphonia::core::units::{Duration, Timestamp};
 
     let mut out = Vec::new();
-    let Some(file) = open_regular(path) else {
+    let Some(file) = regular_file::open(path) else {
         return out;
     };
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
@@ -287,7 +288,7 @@ fn media_text(path: &Path) -> Vec<String> {
 
 /// Image dimensions via imagesize (header only, no decode).
 fn image_text(path: &Path) -> Vec<String> {
-    let Some(file) = open_regular(path) else {
+    let Some(file) = regular_file::open(path) else {
         return Vec::new();
     };
     match imagesize::reader_size(std::io::BufReader::new(file)) {

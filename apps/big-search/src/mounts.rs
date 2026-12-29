@@ -353,6 +353,12 @@ mod tests {
         assert_eq!(at("/home/p/stacked/x").as_deref(), Some("tmpfs"));
     }
 
+    #[test]
+    fn unresolved_source_taken_as_detachable() {
+        let (_lock, _env, scope) = scope_leaving_out_build();
+        assert!(detachable(Path::new("/nonexistent/source"), &scope));
+    }
+
     /// Guards: performance: a share mounted in a hidden or ignored folder
     /// leaves the source's saved folder list trusted, so a start does not walk.
     #[test]

@@ -7,11 +7,12 @@
 //! the font size each paragraph and run resolves to through its styles.
 //! Presentations: the first slide's title box. Markdown and HTML: their top
 //! headings, which name their own prominence.
-
+use super::archive::{attributes, open_archive, push_xml_text, zip_entry_bytes};
+use super::office::slide_names;
+use super::pdf;
+use quick_xml::events::{BytesStart, Event};
 use std::collections::HashMap;
 use std::path::Path;
-
-use quick_xml::events::{BytesStart, Event};
 
 /// A run counts as prominent when its type is this much larger than the body.
 const PROMINENT: f32 = 1.15;
@@ -23,10 +24,10 @@ const OPENING_PARAGRAPHS: usize = 40;
 const MAX_RUN_CHARS: usize = 300;
 
 /// Prominent lines of `path`, largest type first; empty when nothing stands out.
-pub fn prominent_lines(path: &Path, ext: &str) -> Vec<String> {
+pub(super) fn prominent_lines(path: &Path, ext: &str) -> Vec<String> {
     match ext {
         // A PDF title broken over lines is one run; an office paragraph is one already.
-        "pdf" => crate::extract_pdf::read_pdf_first_page_layout(path)
+        "pdf" => pdf::first_page_layout(path)
             .map(|xhtml| ranked(pdf_lines(&xhtml), true))
             .unwrap_or_default(),
         // Below an office document's largest type come its section headings
@@ -101,7 +102,7 @@ fn ranked(lines: Vec<(String, f32)>, join: bool) -> Vec<String> {
 }
 
 fn attr(e: &BytesStart<'_>, name: &str) -> Option<String> {
-    crate::extract::attributes(e)
+    attributes(e)
         .find(|a| a.key.as_ref() == name)
         .map(|a| a.value.into_owned())
 }
@@ -110,7 +111,7 @@ fn attr(e: &BytesStart<'_>, name: &str) -> Option<String> {
 /// `largest` size to the `size` it is set in.
 fn push_sized_text(event: &Event<'_>, text: &mut String, largest: &mut f32, size: f32) {
     let before = text.len();
-    crate::extract::push_xml_text(event, text);
+    push_xml_text(event, text);
     if text[before..].chars().any(|c| !c.is_whitespace()) {
         *largest = largest.max(size);
     }
@@ -151,7 +152,7 @@ fn pdf_lines(xhtml: &[u8]) -> Vec<(String, f32)> {
                 text.push(' ');
             }
             Ok(ev @ (Event::Text(_) | Event::GeneralRef(_))) if in_word => {
-                crate::extract::push_xml_text(ev, &mut text);
+                push_xml_text(ev, &mut text);
             }
             Ok(Event::End(e)) if e.name().as_ref() == "line" => {
                 if let Some((height, width)) = line.take()
@@ -263,10 +264,10 @@ fn read_odf_styles(xml: &[u8], styles: &mut Styles) {
 /// is set in (a span may be larger than its paragraph).
 fn odf_lines(path: &Path) -> Vec<(String, f32)> {
     let mut styles = Styles::default();
-    if let Some(xml) = crate::extract::zip_entry_bytes(path, "styles.xml") {
+    if let Some(xml) = zip_entry_bytes(path, "styles.xml") {
         read_odf_styles(&xml, &mut styles);
     }
-    let Some(content) = crate::extract::zip_entry_bytes(path, "content.xml") else {
+    let Some(content) = zip_entry_bytes(path, "content.xml") else {
         return Vec::new();
     };
     read_odf_styles(&content, &mut styles);
@@ -397,10 +398,10 @@ fn read_docx_styles(xml: &[u8]) -> (DocxStyles, f32) {
 /// Opening paragraphs of a docx with the largest size their text is set in:
 /// direct run formatting, else the run's or the paragraph's style.
 fn docx_lines(path: &Path) -> Vec<(String, f32)> {
-    let (styles, default) = crate::extract::zip_entry_bytes(path, "word/styles.xml")
+    let (styles, default) = zip_entry_bytes(path, "word/styles.xml")
         .map(|xml| read_docx_styles(&xml))
         .unwrap_or_else(|| (HashMap::new(), 20.0));
-    let Some(xml) = crate::extract::zip_entry_bytes(path, "word/document.xml") else {
+    let Some(xml) = zip_entry_bytes(path, "word/document.xml") else {
         return Vec::new();
     };
     docx_opening_paragraphs(&xml, &styles, default)
@@ -480,9 +481,9 @@ fn docx_opening_paragraphs(xml: &[u8], styles: &DocxStyles, default: f32) -> Vec
 
 /// The text of the first slide's title placeholder.
 fn pptx_title(path: &Path) -> Option<String> {
-    let zip = crate::extract::open_archive(path)?;
-    let first = crate::extract::slide_names(&zip).into_iter().next()?;
-    let xml = crate::extract::zip_entry_bytes(path, &first)?;
+    let zip = open_archive(path)?;
+    let first = slide_names(&zip).into_iter().next()?;
+    let xml = zip_entry_bytes(path, &first)?;
     let mut reader = quick_xml::Reader::from_reader(xml.as_slice());
     let mut buf = Vec::new();
     let (mut depth, mut shape_start, mut is_title, mut in_text) = (0usize, None, false, false);
@@ -506,7 +507,7 @@ fn pptx_title(path: &Path) -> Option<String> {
                 is_title |= matches!(attr(e, "type").as_deref(), Some("title" | "ctrTitle"));
             }
             Ok(ev @ (Event::Text(_) | Event::GeneralRef(_))) if in_text => {
-                crate::extract::push_xml_text(ev, &mut text)
+                push_xml_text(ev, &mut text)
             }
             Ok(Event::End(e)) => {
                 match e.name().as_ref() {
@@ -531,7 +532,7 @@ fn pptx_title(path: &Path) -> Option<String> {
 
 /// The text of the first page's title frame in an ODF presentation.
 fn odp_title(path: &Path) -> Option<String> {
-    let xml = crate::extract::zip_entry_bytes(path, "content.xml")?;
+    let xml = zip_entry_bytes(path, "content.xml")?;
     let mut reader = quick_xml::Reader::from_reader(xml.as_slice());
     let mut buf = Vec::new();
     let (mut in_title, mut pages) = (false, 0);
@@ -549,7 +550,7 @@ fn odp_title(path: &Path) -> Option<String> {
                 in_title = attr(e, "presentation:class").as_deref() == Some("title");
             }
             Ok(ev @ (Event::Text(_) | Event::GeneralRef(_))) if in_title => {
-                crate::extract::push_xml_text(ev, &mut text)
+                push_xml_text(ev, &mut text)
             }
             Ok(Event::End(e)) if in_title && e.name().as_ref() == "text:p" => text.push(' '),
             Ok(Event::End(e)) if e.name().as_ref() == "draw:frame" && in_title => {

@@ -71,7 +71,7 @@ const GROUP_START: Group = Group {
 
 /// The text of an RTF document and its declared title, or `None` when the bytes
 /// are not RTF.
-pub(crate) fn read_rtf(bytes: &[u8]) -> Option<(String, Option<String>)> {
+pub fn rtf_text(bytes: &[u8]) -> Option<(String, Option<String>)> {
     let bytes = bytes
         .trim_prefix(b"\xEF\xBB\xBF".as_slice())
         .trim_ascii_start();
@@ -279,7 +279,7 @@ mod tests {
 \pard\f0\fs24 ATA DA REUNI\'C3O ORDIN\'C1RIA\par
 Aos onze dias, \u8220?reuni\u227?o\u8221? \endash  pauta\tab item\par
 {\pict\pngblip 89504e47}Fim\par}";
-        let (text, title) = read_rtf(rtf).expect("text");
+        let (text, title) = rtf_text(rtf).expect("text");
         assert_eq!(title.as_deref(), Some("Ata da reunião"));
         assert!(text.contains("ATA DA REUNIÃO ORDINÁRIA\n"), "{text:?}");
         assert!(
@@ -291,7 +291,7 @@ Aos onze dias, \u8220?reuni\u227?o\u8221? \endash  pauta\tab item\par
             !text.contains("Arial") && !text.contains("89504e47") && !text.contains("Bruno"),
             "{text:?}"
         );
-        assert!(read_rtf(b"not rtf").is_none());
+        assert!(rtf_text(b"not rtf").is_none());
     }
 
     /// Bytes counted by `\\bin` are no markup, and a count past the end takes the
@@ -307,7 +307,7 @@ Aos onze dias, \u8220?reuni\u227?o\u8221? \endash  pauta\tab item\par
             (br"{\rtf1 before\bin-3 after}", "beforeafter"),
             (b"\xEF\xBB\xBF{\\rtf1 marked}", "marked"),
         ] {
-            let (read, _) = read_rtf(rtf).unwrap();
+            let (read, _) = rtf_text(rtf).unwrap();
             assert_eq!(read, text);
         }
     }
@@ -322,7 +322,7 @@ Aos onze dias, \u8220?reuni\u227?o\u8221? \endash  pauta\tab item\par
         rtf.extend_from_slice(b"deep");
         rtf.extend(std::iter::repeat_n(b'}', depth));
         rtf.extend_from_slice(br"\par after}");
-        let (text, title) = read_rtf(&rtf).expect("text");
+        let (text, title) = rtf_text(&rtf).expect("text");
         assert_eq!(title.as_deref(), Some("T"));
         assert_eq!(text, "deep\nafter");
     }
@@ -337,7 +337,7 @@ Aos onze dias, \u8220?reuni\u227?o\u8221? \endash  pauta\tab item\par
         rtf.extend_from_slice(br"{\*\ignored hidden}parent");
         rtf.extend(std::iter::repeat_n(b'}', DEPTH));
         rtf.extend_from_slice(br"after}");
-        let (text, _) = read_rtf(&rtf).expect("text");
+        let (text, _) = rtf_text(&rtf).expect("text");
         assert_eq!(text, "after");
     }
 
@@ -348,7 +348,7 @@ Aos onze dias, \u8220?reuni\u227?o\u8221? \endash  pauta\tab item\par
         rtf.extend(std::iter::repeat_n(b'{', MAX_GROUP_DEPTH - 1));
         rtf.extend_from_slice(br"{\*\ignored hidden}visible");
         rtf.extend(std::iter::repeat_n(b'}', MAX_GROUP_DEPTH));
-        let (text, _) = read_rtf(&rtf).expect("text");
+        let (text, _) = rtf_text(&rtf).expect("text");
         assert_eq!(text, "visible");
     }
 }

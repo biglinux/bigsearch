@@ -1,4 +1,6 @@
-use super::epub::{MAX_EPUB_PARTS, epub_spine};
+use super::archive::{MAX_ZIP_ENTRIES, attributes, capped_zip, zip_entry};
+use super::epub::{MAX_EPUB_PARTS, epub_spine, read_epub};
+use super::office::slide_names;
 use super::*;
 use std::io::Write;
 
@@ -21,38 +23,6 @@ fn readers_pass_over_fifo() {
             .unwrap_or_else(|_| panic!("{name}: the reader waits on the FIFO"));
         assert_eq!(text, None, "{name}");
     }
-    let file = dir.join("b.txt");
-    std::fs::write(&file, "beta").unwrap();
-    let link = dir.join("link.txt");
-    std::os::unix::fs::symlink(&file, &link).unwrap();
-    for opened in [&file, &link] {
-        let mut text = String::new();
-        open_regular(opened)
-            .unwrap()
-            .read_to_string(&mut text)
-            .unwrap();
-        assert_eq!(text, "beta", "{}", opened.display());
-    }
-    assert!(open_regular_with(&link, libc::O_NOFOLLOW, OnLease::Fail).is_err());
-    assert!(open_regular(&dir).is_none());
-}
-
-/// A write lease held by another process (a Samba oplock, an NFS delegation)
-/// skips the file at once instead of waiting `lease-break-time` for its break.
-#[test]
-fn readers_pass_over_write_lease() {
-    let dir = temporary_extract_dir("lease");
-    let path = dir.join("shared.txt");
-    std::fs::write(&path, "beta").unwrap();
-    let mut holder = crate::test_env::hold_write_lease(&path);
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = done_tx.send(open_regular(&path).is_none());
-    });
-    let skipped = done_rx.recv_timeout(std::time::Duration::from_secs(10));
-    holder.kill().unwrap();
-    holder.wait().unwrap();
-    assert_eq!(skipped, Ok(true), "the reader waits on the lease break");
 }
 
 #[test]
@@ -192,36 +162,74 @@ fn text_file_and_binary_reject() {
     assert!(content(&unknown).is_none()); // not content-eligible
 }
 
+/// Each kind of document is read up to the input cap that governs it, and
+/// refused past it.
 #[test]
-fn office_skips_oversized_input() {
-    let _lock = crate::test_env::env_lock();
-    let dir = temporary_extract_dir("cap");
-    let path = dir.join("huge.docx");
-    let _cap = crate::test_env::EnvVarGuard::set("BIG_SEARCH_OFFICE_MAX_MB", "1");
-    let file = std::fs::File::create(&path).unwrap();
-    file.set_len(2 * 1024 * 1024).unwrap();
-    drop(file);
-    assert!(exceeds_input_cap(&path));
-}
-
-#[test]
-fn text_skips_oversized_input() {
-    let _lock = crate::test_env::env_lock();
-    let dir = temporary_extract_dir("textcap");
-    let path = dir.join("huge.txt");
-    let _cap = crate::test_env::EnvVarGuard::set("BIG_SEARCH_TEXT_MAX_MB", "1");
-    let file = std::fs::File::create(&path).unwrap();
-    file.set_len(2 * 1024 * 1024).unwrap();
-    drop(file);
-    assert!(text_input_size(&open_regular(&path).unwrap()).is_none());
-    assert!(content(&path).is_none());
+fn documents_over_input_cap_refused() {
+    let _programs = crate::test_env::fake_programs(&[
+        ("antiword", "#!/bin/sh\necho zebra\n"),
+        ("pdftotext", "#!/bin/sh\necho zebra\n"),
+    ]);
+    let dir = temporary_extract_dir("input-cap");
+    let padding = " ".repeat(1 << 20);
+    let zipped = |mut parts: Vec<(String, String)>| {
+        parts.push(("padding".to_owned(), padding.clone()));
+        office_zip(&parts).into_inner()
+    };
+    let word = [
+        [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1].as_slice(),
+        padding.as_bytes(),
+    ]
+    .concat();
+    let docx = zipped(vec![(
+        "word/document.xml".to_owned(),
+        "<w:document><w:p><w:t>zebra</w:t></w:p></w:document>".to_owned(),
+    )]);
+    let epub = zipped(book(&["<p>zebra</p>"]));
+    let (text, office, pdf) = (
+        "BIG_SEARCH_TEXT_MAX_MB",
+        "BIG_SEARCH_OFFICE_MAX_MB",
+        "BIG_SEARCH_PDF_MAX_MB",
+    );
+    for (name, bytes, setting) in [
+        ("a.txt", format!("zebra{padding}").into_bytes(), text),
+        (
+            "a.html",
+            format!("<p>zebra</p>{padding}").into_bytes(),
+            text,
+        ),
+        (
+            "a.eml",
+            format!("Subject: a\n\nzebra{padding}").into_bytes(),
+            text,
+        ),
+        (
+            "a.rtf",
+            format!("{{\\rtf1 zebra{padding}}}").into_bytes(),
+            text,
+        ),
+        ("a.docx", docx, office),
+        ("a.epub", epub, office),
+        ("a.doc", word, office),
+        ("a.pdf", format!("%PDF-1.4{padding}").into_bytes(), pdf),
+    ] {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let read_with_cap = |megabytes| {
+            let _cap = crate::test_env::EnvVarGuard::set(setting, megabytes);
+            content(&path)
+        };
+        let read = read_with_cap("2").unwrap_or_default();
+        assert!(read.contains("zebra"), "{name} within the cap: {read:.80}");
+        assert_eq!(read_with_cap("1"), None, "{name} over the cap");
+    }
 }
 
 /// An office archive in memory holding `parts`.
-fn office_zip(parts: &[(&str, impl AsRef<[u8]>)]) -> std::io::Cursor<Vec<u8>> {
+fn office_zip(parts: &[(impl AsRef<str>, impl AsRef<[u8]>)]) -> std::io::Cursor<Vec<u8>> {
     let mut zw = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     for (name, body) in parts {
-        zw.start_file(*name, stored_zip_options()).unwrap();
+        zw.start_file(name.as_ref(), stored_zip_options()).unwrap();
         zw.write_all(body.as_ref()).unwrap();
     }
     let mut zip = zw.finish().unwrap();
@@ -421,6 +429,45 @@ fn docx_zip_xml_extraction() {
     let text = content(&path).unwrap();
     assert!(text.contains("quarterly"));
     assert!(text.contains("budget"));
+}
+
+/// The parts of an EPUB whose spine lists `chapters` in their order.
+fn book(chapters: &[&str]) -> Vec<(String, String)> {
+    let container = r#"<container><rootfile full-path="book.opf"/></container>"#;
+    let items: String = (0..chapters.len())
+        .map(|n| format!(r#"<item id="c{n}" href="c{n}.xhtml"/>"#))
+        .collect();
+    let spine: String = (0..chapters.len())
+        .map(|n| format!(r#"<itemref idref="c{n}"/>"#))
+        .collect();
+    let package = format!("<package><manifest>{items}</manifest><spine>{spine}</spine></package>");
+    let mut parts = vec![
+        ("META-INF/container.xml".to_owned(), container.to_owned()),
+        ("book.opf".to_owned(), package),
+    ];
+    for (n, chapter) in chapters.iter().enumerate() {
+        parts.push((format!("c{n}.xhtml"), (*chapter).to_owned()));
+    }
+    parts
+}
+
+/// Chapters of markup without text never reach the output cap: the book stops
+/// at its own budget of four extraction caps.
+#[test]
+fn epub_markup_budget_stops_reading() {
+    let _lock = crate::test_env::env_lock();
+    let _cap = crate::test_env::EnvVarGuard::set("BIG_SEARCH_EXTRACT_MAX_MB", "1");
+    let dir = temporary_extract_dir("epub-budget");
+    let path = dir.join("a.epub");
+    let markup = "<b></b> ".repeat((1 << 20) / 8);
+    let read = |empty_chapters| {
+        let mut chapters = vec![markup.as_str(); empty_chapters];
+        chapters.push("<p>fim</p>");
+        std::fs::write(&path, office_zip(&book(&chapters)).into_inner()).unwrap();
+        content(&path)
+    };
+    assert_eq!(read(3).as_deref().map(str::trim), Some("fim"));
+    assert_eq!(read(4), None);
 }
 
 /// An EPUB reads in its spine's order, from the package `container.xml`
@@ -643,4 +690,94 @@ fn repeated_attributes_read_plainly() {
         .map(|attribute| attribute.key.as_ref().to_owned())
         .collect();
     assert_eq!(names, ["a", "a", "t"]);
+}
+
+/// The real programs accept the options they are given and write UTF-8: a
+/// document LibreOffice saved as Word 97, and the smallest PDF with text.
+#[test]
+fn installed_programs_read_documents() {
+    // Another test's stand-ins would be first on `PATH`.
+    let _lock = crate::test_env::env_lock();
+    let dir = temporary_extract_dir("installed");
+    let word = dir.join("-report.doc");
+    std::fs::write(&word, include_bytes!("fixtures/word97.doc")).unwrap();
+    let text = content(&word).expect("antiword gives the text");
+    assert!(text.contains("Relatório da reunião\n"), "{text:.80}");
+    assert!(text.contains("Parágrafo 60: ação, coração, preço de €60,00"));
+
+    let pdf = dir.join("-page.pdf");
+    let page = b"BT /F 12 Tf 20 20 Td (Cora\\347\\343o) Tj ET";
+    let mut source = b"%PDF-1.4
+1 0 obj <</Type/Catalog/Pages 2 0 R>> endobj
+2 0 obj <</Type/Pages/Kids[3 0 R]/Count 1>> endobj
+3 0 obj <</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]/Contents 4 0 R
+/Resources<</Font<</F<</Type/Font/Subtype/Type1/BaseFont/Helvetica
+/Encoding/WinAnsiEncoding>>>>>>>> endobj
+"
+    .to_vec();
+    source.extend_from_slice(format!("4 0 obj <</Length {}>> stream\n", page.len()).as_bytes());
+    source.extend_from_slice(page);
+    source.extend_from_slice(b"\nendstream endobj\ntrailer <</Root 1 0 R>>\n%%EOF\n");
+    std::fs::write(&pdf, source).unwrap();
+    assert_eq!(content(&pdf).as_deref().map(str::trim), Some("Coração"));
+}
+
+/// A `.doc` is read by what it holds: OLE2 through `antiword` (argv checked by
+/// a fake one on PATH), RTF and PDF saved as `.doc` by their readers, text as
+/// text.
+#[test]
+fn doc_files_route_by_content() {
+    let _programs = crate::test_env::fake_programs(&[
+        ("antiword", "#!/bin/sh\necho \"Relatório $*\"\n"),
+        (
+            "pdftotext",
+            "#!/bin/sh\ncase \"$*\" in *header.txt*) exit 1;; esac\necho 'Contrato'\n",
+        ),
+    ]);
+    let dir = temporary_extract_dir("doc");
+    let word = dir.join("-word.doc");
+    let mut ole2 = vec![0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+    ole2.resize(512, 0);
+    std::fs::write(&word, ole2).unwrap();
+    let rtf = dir.join("saved-as.doc");
+    std::fs::write(
+        &rtf,
+        br"{\rtf1\ansi{\info{\title Ata}}Ata da reuni\'e3o\par}",
+    )
+    .unwrap();
+    let other = dir.join("other.doc");
+    std::fs::write(&other, b"PK\x03\x04\0\0 binary").unwrap();
+    let pdf = dir.join("contract.doc");
+    std::fs::write(&pdf, b"%PDF-1.4 source").unwrap();
+    let named_text = dir.join("contract.txt");
+    std::fs::write(&named_text, b"%PDF-1.4 source").unwrap();
+    // What only looks like a PDF is still a text.
+    let about_pdf = dir.join("header.txt");
+    std::fs::write(&about_pdf, b"%PDF- opens every PDF").unwrap();
+    let text = dir.join("README.DOC");
+    std::fs::write(&text, b"Keymap notes\n").unwrap();
+
+    let word_text = content(&word);
+    let rtf_described = described(&rtf);
+    let other_text = content(&other);
+    let plain_text = content(&text);
+    let pdf_texts = [&pdf, &named_text].map(|path| content(path));
+    let about_text = content(&about_pdf);
+
+    assert_eq!(
+        word_text.as_deref().map(str::trim_end),
+        Some(format!("Relatório -m UTF-8.txt -w 0 -- {}", word.display()).as_str())
+    );
+    let rtf_described = rtf_described.expect("rtf text");
+    assert!(rtf_described.text.contains("Ata da reunião"));
+    assert_eq!(rtf_described.declared_title.as_deref(), Some("Ata"));
+    assert!(other_text.is_none());
+    assert_eq!(
+        pdf_texts
+            .each_ref()
+            .map(|text| text.as_deref().map(str::trim)),
+        [Some("Contrato"); 2]
+    );
+    assert_eq!(about_text.as_deref(), Some("%PDF- opens every PDF"));
+    assert_eq!(plain_text.as_deref(), Some("Keymap notes\n"));
 }

@@ -55,6 +55,38 @@ impl Drop for EnvVarGuard {
     }
 }
 
+/// Shell scripts standing in for the programs that read documents, first on
+/// `PATH` and with a time setting of 1 s for as long as this is alive. It holds
+/// [`env_lock`].
+pub struct FakePrograms {
+    // Dropped in this order: the environment is restored under the lock.
+    _environment: [EnvVarGuard; 2],
+    _dir: ScratchDir,
+    _lock: MutexGuard<'static, ()>,
+}
+
+/// Put `programs`, a name and a script each, on `PATH`.
+pub fn fake_programs(programs: &[(&str, &str)]) -> FakePrograms {
+    use std::os::unix::fs::PermissionsExt as _;
+    let lock = env_lock();
+    let tests = std::env::current_exe().unwrap();
+    let dir = scratch::scratch_dir_in(tests.parent().unwrap(), "bs-programs");
+    for (name, script) in programs {
+        let program = dir.join(name);
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = std::env::var("PATH").unwrap();
+    FakePrograms {
+        _environment: [
+            EnvVarGuard::set("PATH", &format!("{}:{path}", dir.display())),
+            EnvVarGuard::set("BIG_SEARCH_PDF_TIMEOUT_SECS", "1"),
+        ],
+        _dir: dir,
+        _lock: lock,
+    }
+}
+
 #[path = "../tests/scratch/mod.rs"]
 pub mod scratch;
 pub use scratch::{ScratchDir, runs_as_root, scratch_dir};

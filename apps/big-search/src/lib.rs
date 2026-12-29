@@ -8,8 +8,7 @@
 //! - `scan`, `scan_roots`, `watch`, `mounts`: walking the sources and following changes.
 //! - `index`, `nosync_dir`, `catalogue`, `recovery`: the tantivy indexes, the state
 //!   they are checked against, and how the two are brought back in line.
-//! - `content`, `extract`, `extract_pdf`, `extract_mail`,
-//!   `extract_rtf`, `prominent`, `meta`, `mime`: reading what files say.
+//! - `content`, `extract`, `meta`, `mime`, `regular_file`: reading what files say.
 //! - `fold`: the one form names, pages and content words are compared in.
 //! - `cjk_tokenizer`, `simplified_chinese`: indexing scripts written without spaces.
 //! - `query`, `ipc`: answering searches, in-process and over the socket.
@@ -24,9 +23,6 @@ pub mod content;
 pub mod daemon_status;
 pub mod epoch;
 pub mod extract;
-mod extract_mail;
-mod extract_pdf;
-mod extract_rtf;
 pub mod fold;
 pub mod history;
 pub mod index;
@@ -37,9 +33,9 @@ pub mod mounts;
 mod nosync_dir;
 pub mod origin;
 pub mod paths;
-pub mod prominent;
 pub mod query;
 pub mod recovery;
+mod regular_file;
 pub mod scan;
 pub mod scan_roots;
 pub mod settings;

@@ -82,7 +82,8 @@ A query never waits for extraction, and indexing yields the CPU to queries
 | `watch.rs` | inotify, coalescing, overflow rescans, segment compaction |
 | `mounts.rs` | which mount holds a path, from `/proc/self/mountinfo`; removable and network sources |
 | `content.rs` | the background content pass |
-| `extract*.rs`, `mime.rs`, `meta.rs`, `prominent.rs` | text, media type and metadata of an untrusted file; the lines it sets as its title |
+| `regular_file.rs`, `mime.rs`, `meta.rs` | opening, media type and metadata of an untrusted file |
+| `extract.rs`, `extract/` | its text, a module per format, and the lines it sets as its title; `external.rs` runs `pdftotext` and `antiword` |
 | `index.rs`, `nosync_dir.rs`, `cjk_tokenizer.rs` | the two tantivy indexes, their analyzers and directory |
 | `fold.rs`, `simplified_chinese.rs` | case and script folding; Traditional to Simplified Chinese |
 | `query.rs` | name, content and combined search, ranking, page lookup |
@@ -401,8 +402,8 @@ match the state store are never read again.
 | PDF | `pdftotext` subprocess |
 | `docx odt ods odp pptx xlsx` | in-process `zip` and `quick-xml` |
 | EPUB | container, package and spine chapters, read as HTML |
-| `eml` | headers and the plain or HTML body: MIME parts, base64, quoted-printable, RFC 2047 (`extract_mail.rs`) |
-| RTF | control words, `\'hh` and `\u` escapes, skipped destinations (`extract_rtf.rs`) |
+| `eml` | headers and the plain or HTML body: MIME parts, base64, quoted-printable, RFC 2047 (`extract/mail.rs`) |
+| RTF | control words, `\'hh` and `\u` escapes, skipped destinations (`extract/rtf.rs`) |
 | `doc` | refused past `office_max_mb`; OLE2 through the `antiword` subprocess |
 
 A document that opens as a PDF, an RTF file, a web page or OLE2 goes to that
@@ -410,7 +411,7 @@ reader whatever its extension says, except a page under a text extension, which
 is indexed as its source. One that declares no type is read as plain text when
 the reader of its extension finds nothing (`extract::read_document`).
 A zip under `.doc` or `.rtf` goes to the office reader, and the main part an
-office archive holds says its format (`extract::office_format`).
+office archive holds says its format (`office::office_format`).
 
 When the readers of some formats improve, `content::READERS_VERSION` goes up: the
 next start marks the rows of those extensions stale and the paced content pass
@@ -418,7 +419,7 @@ reads them again, once, each keeping its old text until then.
 
 Every indexed file is untrusted input. Subprocesses get argv arrays, never a
 shell, a null stdin and a capped stdout, with `RLIMIT_AS`, a CPU-time limit and
-a wall-clock deadline (`extract_pdf::run_capped`). The text kept per file is
+a wall-clock deadline (`external::run_capped`). The text kept per file is
 capped by `extract_max_mb`; at 0, the default, the cap follows the memory the
 service may use, from 4 MiB under 3 GiB to 32 MiB from 12 GiB. Office archives
 are refused past `office_max_mb` (0 chooses 64 or 256 MiB by machine), 4096
