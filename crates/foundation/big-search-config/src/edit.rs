@@ -4,7 +4,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::{Preset, SourceEntry, home_dir, parse, path};
+use crate::{Preset, SourceEntry, home_dir, parse, path, text_at};
 
 /// Write one preset's whole set of values.
 ///
@@ -62,7 +62,8 @@ pub fn set_history(values: &[(&str, &str)]) -> io::Result<()> {
 ///
 /// When the file cannot be read or written.
 pub fn add_source(source: &SourceEntry) -> io::Result<()> {
-    edit(|lines| add_source_to(lines, source, &home_dir()))
+    let home = home_dir()?;
+    edit(|lines| add_source_to(lines, source, &home))
 }
 
 /// Decided on the lines read under the write lock, so a folder another writer
@@ -191,7 +192,8 @@ fn same_value(left: &toml::Value, right: &toml::Value) -> bool {
 /// since a file that lists none catalogues home; otherwise when the file
 /// cannot be read or written.
 pub fn remove_source(path: &Path) -> io::Result<()> {
-    edit(|lines| remove_source_from(lines, path, &home_dir()))
+    let home = home_dir()?;
+    edit(|lines| remove_source_from(lines, path, &home))
 }
 
 pub(crate) fn remove_source_from(
@@ -236,8 +238,9 @@ pub(crate) fn remove_source_from(
 /// [`io::ErrorKind::NotFound`] when the file has no `[[source]]` for `path`;
 /// otherwise when the file cannot be read or written.
 pub fn set_source_content(path: &Path, content: bool) -> io::Result<()> {
+    let home = home_dir()?;
     edit(|lines| {
-        if set_content_in(lines, path, &home_dir(), content)? {
+        if set_content_in(lines, path, &home, content)? {
             Ok(())
         } else {
             Err(missing_source(path))
@@ -296,9 +299,8 @@ fn missing_source(path: &Path) -> io::Error {
     io::Error::new(
         io::ErrorKind::NotFound,
         format!(
-            "no [[source]] for {} in {}",
-            path.display(),
-            self::path().display()
+            "no [[source]] for {} in the search settings file",
+            path.display()
         ),
     )
 }
@@ -333,7 +335,7 @@ pub fn string_literal(value: &str) -> String {
 /// the config, so two writers at once keep both changes. The lines keep the
 /// file's own line ending.
 pub(crate) fn edit(change: impl FnOnce(&mut Vec<String>) -> io::Result<()>) -> io::Result<()> {
-    edit_file(&path(), change)
+    edit_file(&path()?, change)
 }
 
 pub(crate) fn edit_file(
@@ -344,22 +346,15 @@ pub(crate) fn edit_file(
     // the rename replaces the target and the link stays.
     let path = match std::fs::canonicalize(path) {
         Ok(target) => target,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => path.to_path_buf(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !path.is_symlink() => {
+            path.to_path_buf()
+        }
         Err(error) => return Err(error),
     };
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(lock_path(&path))?;
-    lock.lock()?;
-    let (text, permissions) = match std::fs::read_to_string(&path) {
-        Ok(text) => (text, Some(std::fs::metadata(&path)?.permissions())),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => (String::new(), None),
-        Err(error) => return Err(error),
+    let _lock = lock_beside(&path)?;
+    let (text, permissions) = match text_at(&path)? {
+        Some(text) => (text, Some(std::fs::metadata(&path)?.permissions())),
+        None => (String::new(), None),
     };
     if let Err(error) = parse(&text) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, error));
@@ -402,10 +397,44 @@ pub(crate) fn edit_file(
     write_atomically(&path, &edited, permissions)
 }
 
-/// The lock beside the file a link points at, so two names for one config
-/// share one lock. It is never removed: a writer waiting on a removed lock
-/// would hold a lock nobody else sees.
-pub(crate) fn lock_path(path: &Path) -> PathBuf {
+/// Write `text` as the file at `path` when nothing is there, for a person to
+/// find and edit. A link whose target is away counts as a file.
+///
+/// # Errors
+///
+/// When the file cannot be looked for or written.
+pub fn seed(path: &Path, text: &str) -> io::Result<()> {
+    let taken = || Ok::<_, io::Error>(path.is_symlink() || path.try_exists()?);
+    if taken()? {
+        return Ok(());
+    }
+    let _lock = lock_beside(path)?;
+    // Another writer may have created it while this one waited.
+    if taken()? {
+        return Ok(());
+    }
+    write_atomically(path, text, None)
+}
+
+/// The lock every writer of the file at `path` takes, held while the returned
+/// file is open; it creates the folder. Taken beside the file a link points
+/// at, so two names for one config share one lock.
+fn lock_beside(path: &Path) -> io::Result<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(lock_path(path))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+/// Never removed: a writer waiting on a removed lock would hold a lock nobody
+/// else sees.
+fn lock_path(path: &Path) -> PathBuf {
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -413,16 +442,18 @@ pub(crate) fn lock_path(path: &Path) -> PathBuf {
     path.with_file_name(format!(".{name}.lock"))
 }
 
-/// Write beside the file and rename over it, keeping `permissions` when the
-/// file had some.
+/// Write beside the file and rename over it, with `permissions` when given: a
+/// reader sees the old text or the new one, never half of each.
 ///
-/// A rename is the one filesystem operation that either happened or did not, so
-/// a reader either sees the old configuration or the new one and never half of
-/// each, including the reader that is a running service. There is no fsync:
-/// this is program state, and losing the last change to a power cut costs
-/// repeating it. The temporary name is unique per writer and created new, so
-/// no writer ever writes into another's.
-pub(crate) fn write_atomically(
+/// There is no fsync: this is for program state, where losing the last change
+/// to a power cut costs repeating it. The temporary name is unique per writer
+/// and created new, so no writer ever writes into another's.
+///
+/// # Errors
+///
+/// When the file beside it cannot be written or renamed; the file at `path` is
+/// then as it was.
+pub fn write_atomically(
     path: &Path,
     text: &str,
     permissions: Option<std::fs::Permissions>,

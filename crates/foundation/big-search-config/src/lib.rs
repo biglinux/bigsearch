@@ -41,16 +41,15 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 
 mod edit;
 pub use edit::{
-    add_source, apply_preset, remove_source, set_defaults, set_history, set_origin,
-    set_source_content, string_literal,
+    add_source, apply_preset, remove_source, seed, set_defaults, set_history, set_origin,
+    set_source_content, string_literal, write_atomically,
 };
 
-/// What the file says. Missing pieces read as their defaults; a file that
-/// cannot be parsed is read by [`read_text`], which keeps the search running
-/// with privacy features off.
+/// What the file says. Missing pieces read as their defaults.
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(default)]
 pub struct SearchConfig {
@@ -75,8 +74,8 @@ pub struct SearchConfig {
 pub struct Defaults {
     /// Read the text inside files, not only their names.
     pub content: bool,
-    /// Read the details a file carries: kind, how long a video runs, how large
-    /// a picture is.
+    /// Read the details a file of up to 64 MiB carries: kind, how long a video
+    /// runs, how large a picture is; and the tags on a file of any size.
     pub metadata: bool,
     /// Names only, whatever else is set. The one switch that turns off all
     /// reading of file contents.
@@ -129,8 +128,8 @@ impl Default for Defaults {
 pub struct Origin {
     /// Remember where files came from at all.
     pub enabled: bool,
-    /// Also read the download list the web browsers keep. Off by default: that
-    /// list is the browser's.
+    /// Also read the download list that Chromium-based browsers keep. Off by
+    /// default: that list is the browser's.
     pub browser_history: bool,
 }
 
@@ -228,16 +227,12 @@ impl ContentIndexMode {
         }
     }
 
-    /// Reads a value from the file or the command line, ignoring case and
-    /// accepting the aliases. `None` for an unknown one.
+    /// The mode of this name, or `None` for an unknown one.
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "auto" => Some(Self::Auto),
-            "basic" | "docids" | "doc-ids" => Some(Self::Basic),
-            "freqs" | "with-freqs" | "frequency" | "frequencies" => Some(Self::Freqs),
-            _ => None,
-        }
+        [Self::Auto, Self::Basic, Self::Freqs]
+            .into_iter()
+            .find(|mode| mode.as_str() == value)
     }
 }
 
@@ -260,11 +255,20 @@ pub enum SymlinkPolicy {
 
 impl SymlinkPolicy {
     /// The value written in the file.
-    pub(crate) fn as_str(self) -> &'static str {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::LocalExact => "local-exact",
             Self::PersonalLocal => "personal-local",
         }
+    }
+
+    /// The policy of this name, or `None` for an unknown one.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        [Self::LocalExact, Self::PersonalLocal]
+            .into_iter()
+            .find(|policy| policy.as_str() == value)
     }
 }
 
@@ -304,95 +308,157 @@ impl SourceEntry {
 }
 
 /// Where the file lives.
-#[must_use]
-pub fn path() -> PathBuf {
-    config_home().join("big-search").join("config.toml")
+///
+/// # Errors
+///
+/// When the account has no home folder, as for [`home_dir`].
+pub fn path() -> io::Result<PathBuf> {
+    Ok(config_home()?.join("big-search").join("config.toml"))
 }
 
 /// `$XDG_CONFIG_HOME`, or `~/.config` when it is unset or not absolute: the XDG
 /// spec says a relative value is invalid and must be ignored, and an empty one
 /// is relative too.
-#[must_use]
-pub fn config_home() -> PathBuf {
+///
+/// # Errors
+///
+/// When the variable names no folder and the account has no home folder.
+pub fn config_home() -> io::Result<PathBuf> {
     match std::env::var_os("XDG_CONFIG_HOME").filter(|value| Path::new(value).is_absolute()) {
-        Some(dir) => PathBuf::from(dir),
-        None => home_dir().join(".config"),
+        Some(dir) => Ok(PathBuf::from(dir)),
+        None => Ok(home_dir()?.join(".config")),
     }
 }
 
 /// The person's home folder, which is also the folder the service catalogues
 /// when the file names none.
-#[must_use]
-pub fn home_dir() -> PathBuf {
-    std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
+///
+/// # Errors
+///
+/// When neither `$HOME` nor the account names an absolute folder. No other
+/// folder can stand in for it: the service would catalogue that one.
+pub fn home_dir() -> io::Result<PathBuf> {
+    std::env::home_dir()
+        .filter(|home| home.is_absolute())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "HOME does not name an absolute folder",
+            )
+        })
 }
 
-/// What the file says now.
-///
-/// A missing file reads as the defaults. A file that exists but cannot be read
-/// is treated like a malformed one (see [`read_text`]). This never creates the
-/// file: writing is the caller's decision, and the service that reads it is
-/// not allowed to write anyway.
+/// What the file says now, as [`read_reporting`] reads it.
 #[must_use]
 pub fn read() -> SearchConfig {
-    match std::fs::read_to_string(path()) {
-        Ok(text) => read_text(&text),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => SearchConfig::default(),
-        Err(_) => unreadable(),
-    }
+    read_reporting().0
 }
 
-/// Each choice in `text` this build does not know, as `key = "value"`: it
-/// reads as the default (`auto`, `personal-local`), so a typo would otherwise
-/// pass unseen.
-#[must_use]
-pub fn unknown_choices(text: &str) -> Vec<String> {
-    // Each key, its values, and whether a folder may set it for itself.
-    const CHOICES: [(&str, &[&str], bool); 2] = [
-        ("content_index_mode", &["auto", "basic", "freqs"], false),
-        ("symlink_policy", &["local-exact", "personal-local"], true),
-    ];
-    let Ok(table) = text.parse::<toml::Table>() else {
-        return Vec::new();
-    };
-    let defaults = table.get("defaults").and_then(toml::Value::as_table);
-    let sources = table
-        .get("source")
-        .and_then(toml::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(toml::Value::as_table);
-    let blocks = defaults
-        .into_iter()
-        .map(|block| (block, false))
-        .chain(sources.map(|block| (block, true)));
-    let mut unknown = Vec::new();
-    for (block, in_folder) in blocks {
-        for (key, known, per_folder) in CHOICES {
-            if in_folder && !per_folder {
-                continue;
-            }
-            if let Some(value) = block.get(key).and_then(toml::Value::as_str)
-                && !known.contains(&value)
-            {
-                unknown.push(format!("{key} = {}", string_literal(value)));
-            }
-        }
-    }
-    unknown
-}
-
-/// What `text` says, keeping the search running when it is malformed.
+/// What the file says now, and what is wrong with it, one line for each fault.
 ///
-/// A malformed file must not take the search down, and it must not turn on what
-/// the person turned off either. So when the whole file does not parse, each
-/// table that still parses on its own (`[defaults]`, `[origin]`, `[history]`,
-/// every `[[source]]`) is kept, and everything else is replaced by the defaults
-/// with remembering where files came from (`[origin]`) and keeping earlier
-/// versions (`[history]`) off. When no `[[source]]` survives, the service
-/// falls back to the home folder, as for an empty file.
+/// A missing file reads as the defaults. A malformed one keeps the search
+/// running and turns on nothing the person turned off: each table that parses
+/// on its own (`[defaults]`, `[origin]`, `[history]`, every `[[source]]`) is
+/// kept, and the others read as the defaults with remembering where files came
+/// from (`[origin]`) and keeping earlier versions (`[history]`) off. A file
+/// that cannot be read says nothing, so both are off.
+///
+/// This never creates the file: writing is the caller's decision, and the
+/// service that reads it is not allowed to write anyway.
 #[must_use]
-pub fn read_text(text: &str) -> SearchConfig {
+pub fn read_reporting() -> (SearchConfig, Vec<String>) {
+    match path().and_then(|path| text_at(&path)) {
+        Ok(Some(text)) => (read_text(&text), faults(&text)),
+        Ok(None) => (SearchConfig::default(), Vec::new()),
+        Err(error) => (
+            unreadable(),
+            vec![format!(
+                "the file cannot be read ({error}): origins and versions are off"
+            )],
+        ),
+    }
+}
+
+/// The text at `path`, or `None` when nothing is there. A link whose target is
+/// away is an error: what the person set is unknown, not absent.
+fn text_at(path: &Path) -> io::Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !path.is_symlink() => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// What is wrong with `text`: where it does not parse, each name this build
+/// does not know, and each choice that reads as the default for the same reason.
+fn faults(text: &str) -> Vec<String> {
+    let mut faults = Vec::new();
+    if let Err(error) = parse(text) {
+        faults.push(format!(
+            "{error}: only the tables that read are used, origins and versions are off without theirs"
+        ));
+    }
+    let Ok(file) = text.parse::<toml::Table>() else {
+        return faults;
+    };
+    for (name, value) in &file {
+        let block_faults = match (name.as_str(), value) {
+            ("defaults", toml::Value::Table(block)) => {
+                block_faults::<Defaults>("[defaults]", block)
+            }
+            ("origin", toml::Value::Table(block)) => block_faults::<Origin>("[origin]", block),
+            ("history", toml::Value::Table(block)) => {
+                block_faults::<FileHistory>("[history]", block)
+            }
+            ("source", toml::Value::Array(blocks)) => blocks
+                .iter()
+                .filter_map(toml::Value::as_table)
+                .flat_map(|block| block_faults::<SourceEntry>("[[source]]", block))
+                .collect(),
+            _ if knows::<SearchConfig>(name) => Vec::new(),
+            _ => vec![format!("{name:?} is not a table of this file")],
+        };
+        faults.extend(block_faults);
+    }
+    faults
+}
+
+/// The faults of the block under `header`, which reads as a `Block`.
+fn block_faults<Block: DeserializeOwned>(header: &str, block: &toml::Table) -> Vec<String> {
+    block
+        .iter()
+        .filter_map(|(key, value)| {
+            if !knows::<Block>(key) {
+                return Some(format!("{key:?} is not a setting of {header}"));
+            }
+            let choice = value.as_str()?;
+            let known = match key.as_str() {
+                "content_index_mode" => ContentIndexMode::parse(choice).is_some(),
+                "symlink_policy" => SymlinkPolicy::parse(choice).is_some(),
+                _ => true,
+            };
+            (!known).then(|| {
+                format!(
+                    "{key} = {} is not a known value and reads as the default",
+                    string_literal(choice)
+                )
+            })
+        })
+        .collect()
+}
+
+/// Whether `Block` has a field `key`. Serde skips a name it does not know, and
+/// no setting takes a negative number: only a known name refuses one.
+fn knows<Block: DeserializeOwned>(key: &str) -> bool {
+    toml::Table::from_iter([(key.to_owned(), toml::Value::Integer(-1))])
+        .try_into::<Block>()
+        .is_err()
+}
+
+/// What `text` says; when the whole does not parse, what its tables say on
+/// their own. With no `[[source]]` left, the service falls back to the home
+/// folder, as for an empty file.
+fn read_text(text: &str) -> SearchConfig {
     parse(text).unwrap_or_else(|_| salvage(text))
 }
 
@@ -436,15 +502,7 @@ fn salvage(text: &str) -> SearchConfig {
     config
 }
 
-/// Parse the file's text, reporting what is wrong with it.
-///
-/// For the service, the one place that can tell somebody their hand-edited
-/// file has a typo; everything else uses [`read`] and its defaults.
-///
-/// # Errors
-///
-/// Returns the parse error, with the line the file went wrong on.
-pub fn parse(text: &str) -> Result<SearchConfig, toml::de::Error> {
+fn parse(text: &str) -> Result<SearchConfig, toml::de::Error> {
     toml::from_str(text)
 }
 
@@ -474,15 +532,12 @@ impl Preset {
         }
     }
 
+    /// The preset of this name, or `None` for an unknown one.
     #[must_use]
     pub fn parse(name: &str) -> Option<Self> {
-        match name {
-            "names-only" | "name-only" => Some(Self::NamesOnly),
-            "low-memory" | "lowmem" => Some(Self::Light),
-            "balanced" | "auto" => Some(Self::Balanced),
-            "complete" | "full" => Some(Self::Complete),
-            _ => None,
-        }
+        Self::all()
+            .into_iter()
+            .find(|preset| preset.as_str() == name)
     }
 
     /// Every preset, in the order a person reads them: least work first.

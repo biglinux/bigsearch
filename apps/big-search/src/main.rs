@@ -32,7 +32,7 @@ Usage:
   big-search [--color auto|always|never] <query>
   big-search content <query>           search inside the indexed files
   big-search both <query>              names and contents, without duplicates
-  big-search config show               the effective profile
+  big-search config show               the settings in force
   big-search config preset low-memory  the profile for a weak machine
   big-search reindex                   rebuild the index of the searched folders
   big-search reindex ROOT...           an index of only these folders, until the
@@ -129,6 +129,8 @@ fn run() -> Result<()> {
         println!("big-search {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    // Every path starts from it, and no other folder may stand in for it.
+    big_search_config::home_dir()?;
     prepare_data_dir();
     match command.as_str() {
         "reindex" => cmd_reindex(rest),

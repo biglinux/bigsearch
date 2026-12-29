@@ -89,19 +89,19 @@ const USER_IGNORE_TEMPLATE: &str = "\
 #   big-search config set follow-symlinks true # index top-level symlinked dirs
 ";
 
-/// Seed `USER_IGNORE_TEMPLATE` at the user ignore path if it does not exist
-/// yet. Never overwrites: the user's edits are kept. Called from the CLI only:
-/// the service never writes under `$XDG_CONFIG_HOME`.
-pub fn seed_user_ignore() {
-    let path = crate::config::user_ignore();
-    if path.exists() {
-        return;
-    }
-    let Some(parent) = path.parent() else { return };
-    if std::fs::create_dir_all(parent).is_err() {
-        return;
-    }
-    let _ = std::fs::write(&path, USER_IGNORE_TEMPLATE);
+/// Seed `USER_IGNORE_TEMPLATE` at the user ignore path if nothing is there yet.
+/// Called from the CLI only: the service never writes under `$XDG_CONFIG_HOME`.
+///
+/// # Errors
+///
+/// When the file cannot be written.
+pub fn seed_user_ignore() -> std::io::Result<()> {
+    big_search_config::seed(&crate::config::user_ignore(), USER_IGNORE_TEMPLATE)
+}
+
+/// Whether a file or folder of this name is hidden, and so never indexed.
+pub(crate) fn is_hidden(name: &OsStr) -> bool {
+    name.as_bytes().starts_with(b".")
 }
 
 /// Write the effective ignore file: built-in defaults followed by the user's
@@ -131,7 +131,7 @@ pub fn write_effective_ignore() -> Result<String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && !user.is_symlink() => {}
         Err(error) => return Err(error).with_context(|| format!("read {}", user.display())),
     }
-    std::fs::write(&path, &content).context("write effective ignore")?;
+    big_search_config::write_atomically(&path, &content, None).context("write effective ignore")?;
     Ok(content)
 }
 
@@ -230,9 +230,7 @@ impl Scope {
         path: &Path,
         is_dir: bool,
     ) -> bool {
-        let hidden = path
-            .file_name()
-            .is_some_and(|name| name.as_bytes().first() == Some(&b'.'));
+        let hidden = path.file_name().is_some_and(is_hidden);
         let ruled = self.rules.matched(below(path, source_len), is_dir);
         hidden
             || ruled.is_ignore()
