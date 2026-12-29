@@ -38,7 +38,7 @@ pub(super) struct ContentBackfill {
     pub(super) full: bool,
     /// Paths changed or left unread since the last pass started.
     changed: BTreeSet<String>,
-    /// Files among `changed` that may hold text.
+    /// Files changed since the last pass started that may hold text, listed or not.
     changed_unread: usize,
     /// Files the running pass has not reached.
     pass_ahead: usize,
@@ -89,7 +89,8 @@ impl ContentBackfill {
             gone: BTreeSet::new(),
             bypass_cooldown: false,
             snooze_until: None,
-            next_batch_at: None,
+            // Until this pass begins, nothing says how much the last run left unread.
+            next_batch_at: Some(Instant::now()),
             pass_deferred: 0,
             pass_busy: 0,
             pass_unread: Some(BTreeSet::new()),
@@ -128,8 +129,9 @@ impl ContentBackfill {
         self.deletion_seen |= changes.tree_removed || changes.overflow;
         if changes.overflow {
             self.full = true;
-            self.clear_changed();
+            self.changed.clear();
             self.gone.clear();
+            self.count_changed(changes.unlisted_texts);
         } else {
             for path in changes.set {
                 self.touch(&path);
@@ -151,11 +153,17 @@ impl ContentBackfill {
             && content::is_extraction_candidate(path)
             && std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
         {
-            self.changed_unread += 1;
-            self.status.pending_content.fetch_add(1, Ordering::Relaxed);
+            self.count_changed(1);
         }
         self.cap_listed();
         self.request();
+    }
+
+    fn count_changed(&mut self, files: usize) {
+        self.changed_unread += files;
+        self.status
+            .pending_content
+            .fetch_add(files as u64, Ordering::Relaxed);
     }
 
     fn publish_unread(&self) {
@@ -163,11 +171,6 @@ impl ContentBackfill {
         self.status
             .pending_content
             .store(unread as u64, Ordering::Relaxed);
-    }
-
-    fn clear_changed(&mut self) {
-        self.changed.clear();
-        self.changed_unread = 0;
     }
 
     fn leave_unread(&mut self, paths: &[PathBuf]) {
@@ -184,14 +187,17 @@ impl ContentBackfill {
         if self.changed.len() + self.gone.len() > MAX_LISTED {
             self.full = true;
             self.deletion_seen = true;
-            self.clear_changed();
+            self.changed.clear();
             self.gone.clear();
         }
     }
 
+    /// Compare the whole catalogue at once: until that pass begins, nothing says how
+    /// many files wait.
     pub(super) fn request_full(&mut self) {
         self.full = true;
         self.request();
+        self.next_batch_at = Some(Instant::now());
     }
 
     fn take_deletion_seen(&mut self) -> bool {
@@ -260,7 +266,7 @@ impl ContentBackfill {
             }
             _ => {
                 self.full = true;
-                self.clear_changed();
+                self.changed.clear();
             }
         }
         if fresh {
@@ -355,11 +361,12 @@ fn next_batch(content_backfill: &mut ContentBackfill) -> Result<content::Pending
     };
     let begins = content_backfill.pass.is_none();
     let pass = content_backfill.pass.get_or_insert_with(|| {
+        let changed = std::mem::take(&mut content_backfill.changed);
+        content_backfill.pass_ahead = std::mem::take(&mut content_backfill.changed_unread);
         if std::mem::take(&mut content_backfill.full) {
             Pass::Catalogue
         } else {
-            content_backfill.pass_ahead = std::mem::take(&mut content_backfill.changed_unread);
-            Pass::Listed(std::mem::take(&mut content_backfill.changed))
+            Pass::Listed(changed)
         }
     });
     let cursor = content_backfill.cursor.take();
@@ -370,10 +377,13 @@ fn next_batch(content_backfill: &mut ContentBackfill) -> Result<content::Pending
     };
     // A pass over the whole catalogue seldom has more to read than one batch:
     // only the rest of a longer one is worth counting.
-    if begins && batch.has_more && matches!(pass, Pass::Catalogue) {
-        content_backfill.pass_ahead = batch.files.len()
-            + batch.deferred.len()
-            + content::count_unread_after(next_cursor.clone())?;
+    if begins && matches!(pass, Pass::Catalogue) {
+        let rest = if batch.has_more {
+            content::count_unread_after(next_cursor.clone())?
+        } else {
+            0
+        };
+        content_backfill.pass_ahead = batch.files.len() + batch.deferred.len() + rest;
         content_backfill.publish_unread();
     }
     content_backfill.cursor = next_cursor;
@@ -617,6 +627,41 @@ mod tests {
             run_content_backfill_batch(&index, &mut writer, &f, &mut backfill).unwrap();
             assert_eq!(unread(), left);
         }
+    }
+
+    #[test]
+    fn unlisted_changes_count_as_unread() {
+        let _lock = env_lock();
+        let base = crate::test_env::scratch_dir("bs-backfill-unlisted");
+        let _env = backfill_env(&base, "1", "0");
+        let file = base.join("a.md");
+        std::fs::write(&file, b"note body").unwrap();
+        catalogue_files(std::slice::from_ref(&file));
+        let index =
+            crate::index::open_content_or_create(&crate::paths::content_index_dir()).unwrap();
+        let f = crate::index::content_fields(&index).unwrap();
+        let status: Arc<DaemonStatus> = Arc::default();
+        let unread = || status.pending_content.load(Ordering::Relaxed);
+        let mut backfill = ContentBackfill::new(Arc::clone(&status));
+        backfill.touch(&file);
+        backfill.note_changes(catalogue::Changes {
+            overflow: true,
+            unlisted_texts: 5000,
+            ..Default::default()
+        });
+        assert_eq!(unread(), 5001);
+        run_until_done(&index, &mut None, &f, &mut backfill);
+        assert_eq!(unread(), 0);
+    }
+
+    #[test]
+    fn whole_catalogue_pass_begins_at_once() {
+        let mut backfill = ContentBackfill::new(Arc::default());
+        assert_eq!(backfill.wait_before_batch(), Duration::ZERO);
+        backfill.next_batch_at = None;
+        assert_ne!(backfill.wait_before_batch(), Duration::ZERO);
+        backfill.request_full();
+        assert_eq!(backfill.wait_before_batch(), Duration::ZERO);
     }
 
     #[test]
@@ -899,6 +944,7 @@ mod tests {
     fn repeated_warm_keeps_the_deadline() {
         let mut backfill = ContentBackfill::new(Arc::default());
         backfill.request();
+        backfill.next_batch_at = None;
         backfill.warm();
         let first = backfill.wait_before_batch();
         std::thread::sleep(Duration::from_millis(20));
