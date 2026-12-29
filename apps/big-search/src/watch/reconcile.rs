@@ -95,7 +95,7 @@ impl ReconcilePass<'_> {
         ));
         let metadata = stat.ok();
         let is_dir = metadata.as_ref().is_some_and(|m| m.is_dir());
-        let recorded = state.recorded(path);
+        let recorded = state.recorded(path)?;
         let judged = recorded.filter(|_| !self.forced);
         let out_of_scope = if judged.is_none() {
             self.scope.walk_skips(path, is_dir)
@@ -108,7 +108,7 @@ impl ReconcilePass<'_> {
             let sources = path.with_file_name("src");
             if is_dir
                 && path.file_name().is_some_and(|name| name == "pkg")
-                && state.recorded(&sources).is_some()
+                && state.contains(&sources)?
                 && self.scope.walk_skips(&sources, true)
                 && evict(
                     self.writer,
@@ -161,7 +161,7 @@ impl ReconcilePass<'_> {
         // A folder renamed over a listed one can match its time and size (a
         // small ext4 folder is one block): the inode tells them apart, and the
         // old folder's rows leave before the new one is read.
-        if recorded.is_some() && watches.listed_as_other(path, metadata) {
+        if recorded.is_some() && watches.listed_as_other(path, metadata)? {
             evict(
                 self.writer,
                 self.f,

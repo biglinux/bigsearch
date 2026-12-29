@@ -303,7 +303,13 @@ fn collapsed_folder_reads_changes() {
     std::fs::write(&file, "a").unwrap();
     let (mut watch_loop, _tx, _history_rx) = stopping_loop(&base, &roots);
     watch_loop.walk_sources().unwrap();
-    let size = |watch_loop: &WatchLoop<'_>| watch_loop.state.recorded(&file).map(|(_, size)| size);
+    let size = |watch_loop: &WatchLoop<'_>| {
+        watch_loop
+            .state
+            .recorded(&file)
+            .unwrap()
+            .map(|(_, size)| size)
+    };
     assert_eq!(size(&watch_loop), Some(1));
 
     // Rewritten in place, so its folder's time does not move.
@@ -330,7 +336,7 @@ fn overtaken_pause_forgets_the_run() {
     let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
     let roots = [base.join("docs")];
     let (mut watch_loop, _tx, _history_rx) = stopping_loop(&base, &roots);
-    let watch_list = State::empty(&base.join("state.db"), crate::catalogue::WATCH_NAMESPACE);
+    let watch_list = State::open(&base.join("state.db"), crate::catalogue::WATCH_NAMESPACE);
     let inotify = start_inotify(std::sync::mpsc::channel().0, roots.to_vec()).unwrap();
     watch_loop.watches = Watches::new(
         inotify.watcher,
@@ -373,7 +379,7 @@ fn pause_stops_indexing() {
         watch_loop.runtime.paused.store(paused, Ordering::Relaxed);
         watch_loop.heard.hear(Ok(created(file.clone())));
         watch_loop.handle(WatchMessage::Heard).unwrap();
-        assert_eq!(watch_loop.state.contains(&file), !paused);
+        assert_eq!(watch_loop.state.contains(&file).unwrap(), !paused);
     }
 }
 
@@ -548,7 +554,7 @@ fn stopping_loop<'a>(
         Arc::default(),
         Arc::default(),
     );
-    let watch_list = State::empty(&state_db, crate::catalogue::WATCH_NAMESPACE).unwrap();
+    let watch_list = State::open(&state_db, crate::catalogue::WATCH_NAMESPACE).unwrap();
     let inotify = start_inotify(tx.clone(), roots.to_vec()).unwrap();
     let watches = Watches::new(inotify.watcher, &runtime, watch_list, None);
     let watch_loop = WatchLoop {
@@ -570,7 +576,7 @@ fn stopping_loop<'a>(
         f: fields(&index).unwrap(),
         rx,
         runtime,
-        state: State::empty(&state_db, crate::catalogue::NAME_NAMESPACE).unwrap(),
+        state: State::open(&state_db, crate::catalogue::NAME_NAMESPACE).unwrap(),
         roots,
         content_index,
         index,
@@ -634,7 +640,10 @@ fn mount_walk_clears_its_request() {
         "a paused watcher kept the request"
     );
     assert!(
-        !watch_loop.state.contains(&roots[0].join("disk/report.txt")),
+        !watch_loop
+            .state
+            .contains(&roots[0].join("disk/report.txt"))
+            .unwrap(),
         "a paused watcher walked"
     );
     watch_loop.runtime.paused.store(false, Ordering::Relaxed);
@@ -647,7 +656,10 @@ fn mount_walk_clears_its_request() {
         "the request stayed pending"
     );
     assert!(
-        watch_loop.state.contains(&roots[0].join("disk/report.txt")),
+        watch_loop
+            .state
+            .contains(&roots[0].join("disk/report.txt"))
+            .unwrap(),
         "the walk did not find the mounted file"
     );
     assert!(
@@ -716,7 +728,7 @@ fn makepkg_pkg_evicts_its_sources() {
     let batch = watch_loop.heard.take().unwrap();
     watch_loop.apply_batch(batch).unwrap();
     assert!(
-        watch_loop.state.contains(&source),
+        watch_loop.state.contains(&source).unwrap(),
         "the sources were not indexed"
     );
 
@@ -725,8 +737,8 @@ fn makepkg_pkg_evicts_its_sources() {
     let batch = watch_loop.heard.take().unwrap();
     watch_loop.apply_batch(batch).unwrap();
     assert!(
-        !watch_loop.state.contains(&source),
+        !watch_loop.state.contains(&source).unwrap(),
         "the sources stayed after pkg/ made the pair a build"
     );
-    assert!(!watch_loop.state.contains(&build.join("src")));
+    assert!(!watch_loop.state.contains(&build.join("src")).unwrap());
 }

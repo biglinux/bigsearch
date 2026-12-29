@@ -6,21 +6,26 @@ fn dedup_roundtrip() {
     let file = dir.join("state.sqlite");
     let p = Path::new("/x/y.txt");
 
-    let mut s = State::empty(&file, NAME_NAMESPACE).unwrap();
-    assert!(!s.unchanged(p, 100, 5));
+    let mut s = State::open(&file, NAME_NAMESPACE).unwrap();
+    assert!(!s.unchanged(p, 100, 5).unwrap());
     s.set(p, 100, 5);
-    assert!(s.unchanged(p, 100, 5));
-    assert!(!s.unchanged(p, 101, 5)); // mtime changed
-    assert!(!s.unchanged(p, 100, 6)); // size changed
+    assert!(s.unchanged(p, 100, 5).unwrap());
+    assert!(!s.unchanged(p, 101, 5).unwrap()); // mtime changed
+    assert!(!s.unchanged(p, 100, 6).unwrap()); // size changed
     s.persist().unwrap();
 
     // Survives a reload.
-    assert!(State::load(&file, NAME_NAMESPACE).unchanged(p, 100, 5));
+    assert!(
+        State::open(&file, NAME_NAMESPACE)
+            .unwrap()
+            .unchanged(p, 100, 5)
+            .unwrap()
+    );
 
     // Removal forgets it.
-    let mut s2 = State::load(&file, NAME_NAMESPACE);
+    let mut s2 = State::open(&file, NAME_NAMESPACE).unwrap();
     s2.remove(p);
-    assert!(!s2.unchanged(p, 100, 5));
+    assert!(!s2.unchanged(p, 100, 5).unwrap());
 }
 
 /// A folder's inode, kept in the size column of the watch list, reads back as
@@ -31,10 +36,13 @@ fn full_width_inode_kept() {
     let file = dir.join("state.sqlite");
     let folder = Path::new("/x/folder");
     let inode = u64::MAX - 7;
-    let mut state = State::empty(&file, WATCH_NAMESPACE).unwrap();
+    let mut state = State::open(&file, WATCH_NAMESPACE).unwrap();
     state.set(folder, 0, inode);
     state.persist().unwrap();
-    let recorded = State::load(&file, WATCH_NAMESPACE).recorded(folder);
+    let recorded = State::open(&file, WATCH_NAMESPACE)
+        .unwrap()
+        .recorded(folder)
+        .unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(recorded, Some((0, inode)));
 }
@@ -48,21 +56,24 @@ fn cleared_state_hides_persisted_rows() {
     let file = dir.join("state.sqlite");
     let path = Path::new("/x/persisted.md");
 
-    let mut seeded = State::empty(&file, NAME_NAMESPACE).unwrap();
+    let mut seeded = State::open(&file, NAME_NAMESPACE).unwrap();
     seeded.set(path, 100, 5);
     seeded.persist().unwrap();
 
     // contains() must see persisted rows (else sync would re-add duplicate docs)…
-    let reloaded = State::load(&file, NAME_NAMESPACE);
-    assert!(reloaded.contains(path));
-    assert!(reloaded.unchanged(path, 100, 5));
+    let reloaded = State::open(&file, NAME_NAMESPACE).unwrap();
+    assert!(reloaded.contains(path).unwrap());
+    assert!(reloaded.unchanged(path, 100, 5).unwrap());
 
     // …but a cleared (not yet persisted) state must deny both, and report
     // nothing pending for extraction.
-    let mut cleared = State::load(&file, NAME_NAMESPACE);
+    let mut cleared = State::open(&file, NAME_NAMESPACE).unwrap();
     cleared.clear();
-    assert!(!cleared.contains(path), "clear() must hide persisted rows");
-    assert!(!cleared.unchanged(path, 100, 5));
+    assert!(
+        !cleared.contains(path).unwrap(),
+        "clear() must hide persisted rows"
+    );
+    assert!(!cleared.unchanged(path, 100, 5).unwrap());
     assert!(
         cleared
             .entries_stale_against(CONTENT_NAMESPACE, None, 10)
@@ -70,10 +81,6 @@ fn cleared_state_hides_persisted_rows() {
             .is_empty(),
         "cleared state must not stream stale entries"
     );
-
-    // A fresh empty state (clear_before_persist) also denies persisted rows.
-    let empty = State::empty(&file, NAME_NAMESPACE).unwrap();
-    assert!(!empty.contains(path));
 }
 
 /// The pages of the two sides end at different paths; whatever the page
@@ -81,7 +88,7 @@ fn cleared_state_hides_persisted_rows() {
 #[test]
 fn scan_changes_ignore_page_size() {
     let dir = crate::test_env::scratch_dir("bs-state-scan");
-    let mut state = State::empty(&dir.join("state.sqlite"), NAME_NAMESPACE).unwrap();
+    let mut state = State::open(&dir.join("state.sqlite"), NAME_NAMESPACE).unwrap();
     for (path, mtime) in [("/a", 1), ("/b", 1), ("/d", 1), ("/e", 1), ("/g", 1)] {
         state.set(Path::new(path), mtime, 1);
     }
@@ -119,7 +126,7 @@ fn scan_changes_ignore_page_size() {
 #[test]
 fn children_are_one_level_deep() {
     let dir = crate::test_env::scratch_dir("bs-state-children");
-    let mut state = State::empty(&dir.join("state.sqlite"), NAME_NAMESPACE).unwrap();
+    let mut state = State::open(&dir.join("state.sqlite"), NAME_NAMESPACE).unwrap();
     for path in ["/p/ção", "/p/ção/a", "/p/ção/s", "/p/ção/s/b", "/p/ção-2/c"] {
         state.set(Path::new(path), 1, 1);
     }
@@ -135,7 +142,7 @@ fn children_are_one_level_deep() {
 #[test]
 fn removed_tree_spares_its_siblings() {
     let dir = crate::test_env::scratch_dir("bs-state-tree");
-    let mut state = State::empty(&dir.join("state.sqlite"), NAME_NAMESPACE).unwrap();
+    let mut state = State::open(&dir.join("state.sqlite"), NAME_NAMESPACE).unwrap();
     for path in ["/p/t", "/p/t/a", "/p/t/s/b", "/p/t-2", "/p/t0"] {
         state.set(Path::new(path), 1, 1);
     }
@@ -145,11 +152,11 @@ fn removed_tree_spares_its_siblings() {
     state.remove_tree(Path::new("/p/t"));
     // Recreated before the persist: the new row must survive the range.
     state.set(Path::new("/p/t/a"), 2, 2);
-    assert_eq!(state.recorded(Path::new("/p/t/s/b")), None);
-    assert_eq!(state.recorded(Path::new("/p/t/a")), Some((2, 2)));
+    assert_eq!(state.recorded(Path::new("/p/t/s/b")).unwrap(), None);
+    assert_eq!(state.recorded(Path::new("/p/t/a")).unwrap(), Some((2, 2)));
     state.persist().unwrap();
 
-    let state = State::load(&dir.join("state.sqlite"), NAME_NAMESPACE);
+    let state = State::open(&dir.join("state.sqlite"), NAME_NAMESPACE).unwrap();
     let kept: Vec<_> = [
         "/p/t",
         "/p/t/a",
@@ -159,7 +166,7 @@ fn removed_tree_spares_its_siblings() {
         "/p/t0",
     ]
     .into_iter()
-    .filter(|path| state.contains(Path::new(path)))
+    .filter(|path| state.contains(Path::new(path)).unwrap())
     .collect();
     assert_eq!(kept, ["/p/t/a", "/p/t-2", "/p/t0"]);
 }
@@ -167,7 +174,7 @@ fn removed_tree_spares_its_siblings() {
 #[test]
 fn retained_prefix_keeps_accented_paths() {
     let dir = crate::test_env::scratch_dir("bs-state-retain");
-    let mut state = State::empty(&dir.join("state.sqlite"), NAME_NAMESPACE).unwrap();
+    let mut state = State::open(&dir.join("state.sqlite"), NAME_NAMESPACE).unwrap();
     for path in [
         "/run/media/joão/USB",
         "/run/media/joão/USB/a.txt",
@@ -192,7 +199,7 @@ fn retained_prefix_keeps_accented_paths() {
 fn entries_after_merges_pending_rows() {
     let dir = crate::test_env::scratch_dir("bs-state-paths");
     let mut state =
-        State::empty(&dir.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
+        State::open(&dir.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
     state.set(Path::new("/a/kept.md"), 1, 1);
     state.set(Path::new("/b/removed.md"), 1, 1);
     state.persist().unwrap();
@@ -212,15 +219,14 @@ fn entries_after_merges_pending_rows() {
     // Keyset cursor applies to pending entries too.
     let after = state.entries_after(Some("/a/kept.md"), 10).unwrap();
     assert_eq!(after, vec![(PathBuf::from("/c/added.md"), 2, 2)]);
-    assert_eq!(state.len().unwrap(), 2);
-    assert!(!state.is_empty());
+    assert_eq!(state.count().unwrap(), 2);
 }
 
 #[test]
 fn entries_after_pages_pending_rows() {
     let dir = crate::test_env::scratch_dir("bs-state-page-pending");
     let mut state =
-        State::empty(&dir.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
+        State::open(&dir.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
     for path in ["/a", "/b", "/c", "/d/x", "/e"] {
         state.set(Path::new(path), 1, 1);
     }
@@ -258,8 +264,8 @@ fn entries_after_pages_pending_rows() {
 fn stale_entries_stream_pending_work() {
     let dir = crate::test_env::scratch_dir("bs-state-stale");
     let mut names =
-        State::empty(&dir.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
-    let mut content = State::empty(
+        State::open(&dir.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
+    let mut content = State::open(
         &dir.join("state.sqlite"),
         crate::catalogue::CONTENT_NAMESPACE,
     )
@@ -298,11 +304,11 @@ fn stale_entries_stream_pending_work() {
 fn len_tracks_pending_overlaps_and_removals() {
     let dir = crate::test_env::scratch_dir("bs-state-len");
     let mut state =
-        State::empty(&dir.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
+        State::open(&dir.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
     state.set(Path::new("/p/a.md"), 1, 1);
     state.set(Path::new("/p/b.md"), 1, 1);
     state.persist().unwrap();
-    assert_eq!(state.len().unwrap(), 2);
+    assert_eq!(state.count().unwrap(), 2);
     assert_eq!(state.pending_len(), 0);
 
     state.set(Path::new("/p/a.md"), 2, 2); // update of a persisted row: no double count
@@ -312,11 +318,10 @@ fn len_tracks_pending_overlaps_and_removals() {
     state.remove(Path::new("/p/x.md")); // never persisted: no-op
     assert_eq!(state.pending_len(), 5);
     assert_eq!(
-        state.len().unwrap(),
+        state.count().unwrap(),
         3,
         "a updated, c+d added, b removed, x ignored"
     );
-    assert!(!state.is_empty());
     assert_eq!(
         state.entries_after(None, 10).unwrap(),
         vec![
@@ -329,7 +334,7 @@ fn len_tracks_pending_overlaps_and_removals() {
     state.clear();
     state.set(Path::new("/p/e.md"), 1, 1);
     assert_eq!(
-        state.len().unwrap(),
+        state.count().unwrap(),
         1,
         "clear hides persisted rows, keeps pending"
     );
@@ -345,7 +350,7 @@ fn len_tracks_pending_overlaps_and_removals() {
 fn clear_leaves_kept_folders() {
     let dir = crate::test_env::scratch_dir("bs-state-clear-kept");
     let file = dir.join("state.sqlite");
-    let mut state = State::empty(&file, NAME_NAMESPACE).unwrap();
+    let mut state = State::open(&file, NAME_NAMESPACE).unwrap();
     for path in [
         "/disk/a.txt",
         "/disk/sub/b.txt",
@@ -358,7 +363,8 @@ fn clear_leaves_kept_folders() {
     state.clear_except(&[PathBuf::from("/disk")]);
     state.persist().unwrap();
     assert_eq!(
-        State::load(&file, NAME_NAMESPACE)
+        State::open(&file, NAME_NAMESPACE)
+            .unwrap()
             .entries_after(None, 10)
             .unwrap(),
         [
@@ -373,7 +379,7 @@ fn on_disk_state_uses_wal_journal() {
     // tune_connection_for_low_memory switches to WAL; the default rollback
     // journal would double write amplification on every persist.
     let dir = crate::test_env::scratch_dir("bs-state-wal");
-    let state = State::empty(&dir.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
+    let state = State::open(&dir.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
     assert_eq!(state.journal_mode(), "wal");
 }
 
@@ -384,7 +390,7 @@ fn catalogue_of(
 ) -> (crate::test_env::ScratchDir, CatalogueReader) {
     let dir = crate::test_env::scratch_dir(&format!("bs-catalogue-{label}"));
     let db = dir.join("state.sqlite");
-    let mut names = State::empty(&db, NAME_NAMESPACE).unwrap();
+    let mut names = State::open(&db, NAME_NAMESPACE).unwrap();
     for (path, mtime, size) in rows {
         names.set(Path::new(path), *mtime, *size);
     }
@@ -411,7 +417,7 @@ fn newest_first_with_exact_total() {
         ],
     );
     // The content namespace shares the table and must not leak in.
-    let mut content = State::empty(&dir.join("state.sqlite"), CONTENT_NAMESPACE).unwrap();
+    let mut content = State::open(&dir.join("state.sqlite"), CONTENT_NAMESPACE).unwrap();
     content.set(Path::new("/p/content-only.jpg"), 999, 1);
     content.persist().unwrap();
 
@@ -612,7 +618,10 @@ fn failed_pass_leaves_no_rows() {
         });
         assert_eq!(passed.is_err(), fails);
         assert_eq!(
-            State::open(&db, NAME_NAMESPACE).unwrap().contains(path),
+            State::open(&db, NAME_NAMESPACE)
+                .unwrap()
+                .contains(path)
+                .unwrap(),
             kept
         );
     }
@@ -723,13 +732,13 @@ fn damaged_content_rows_are_replaced() {
         .unwrap();
 
     let state = State::open(&file, NAME_NAMESPACE).unwrap();
-    assert_eq!(state.len().unwrap(), 1);
+    assert_eq!(state.count().unwrap(), 1);
     assert!(is_damage(&state.check().unwrap_err()));
     drop(state);
     let aside = set_aside(&file).unwrap();
     assert!(aside.exists() && !file.exists());
     assert_eq!(
-        State::open(&file, NAME_NAMESPACE).unwrap().len().unwrap(),
+        State::open(&file, NAME_NAMESPACE).unwrap().count().unwrap(),
         0
     );
 }

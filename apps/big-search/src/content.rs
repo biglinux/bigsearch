@@ -58,10 +58,10 @@ pub fn record_skipped_candidates(entries: &[(PathBuf, i64, u64)]) -> Result<()> 
     if entries.is_empty() {
         return Ok(());
     }
-    let mut content_state = catalogue::State::load(
+    let mut content_state = catalogue::State::open(
         &crate::config::state_db_path(),
         crate::catalogue::CONTENT_NAMESPACE,
-    );
+    )?;
     for (path, mtime, size) in entries {
         content_state.set(path, *mtime, *size);
     }
@@ -93,22 +93,13 @@ pub fn prune_unreferenced_content_docs(index: &Index) -> Result<usize> {
     if crate::index::is_unreferenced_pruned(&index_dir) {
         return Ok(0); // swept, and nothing has cleared content state since
     }
-    let catalog = catalogue::State::load(
+    let catalog = catalogue::State::open(
         &crate::config::state_db_path(),
         crate::catalogue::NAME_NAMESPACE,
-    );
-    // Fail safe, not deadly. `State::load` degrades to an empty in-memory state
-    // when the database will not open (disk full, permissions), and an empty
-    // catalogue references nothing, which would make this delete every content
-    // document there is. Refusing costs a stale document; the alternative costs a
-    // full re-extraction of the corpus for a transient error.
-    if catalog.is_empty() {
-        log::warn!("skipping unreferenced-content prune: the catalogue reads as empty");
-        return Ok(0);
-    }
+    )?;
     let mut doomed: Vec<PathBuf> = Vec::new();
     crate::index::for_each_indexed_path(index, |path| {
-        if !catalog.contains(path) {
+        if !catalog.contains(path)? {
             doomed.push(path.to_path_buf());
         }
         Ok(())
@@ -162,10 +153,10 @@ pub const ORPHAN_PRUNE_STEADY_LIMIT: usize = 8192;
 pub fn prune_orphaned_content(index: &Index, limit: usize) -> Result<(usize, bool)> {
     const FLUSH_EVERY: usize = 16 * ORPHAN_PRUNE_BATCH;
 
-    let mut content_state = catalogue::State::load(
+    let mut content_state = catalogue::State::open(
         &crate::config::state_db_path(),
         crate::catalogue::CONTENT_NAMESPACE,
-    );
+    )?;
     let f = content_fields(index)?;
     let mut writer: Option<IndexWriter> = None;
     let mut cursor: Option<String> = None;
@@ -345,13 +336,17 @@ pub(crate) fn index_content_limited_with_writer(
     if !crate::settings::content_index_enabled() {
         return Ok(nothing_read);
     }
-    let mut content_state = catalogue::State::load(
+    let mut content_state = catalogue::State::open(
         &crate::config::state_db_path(),
         crate::catalogue::CONTENT_NAMESPACE,
-    );
-    let files =
-        pending_batch_with_byte_limit(files, &content_state, limit.unwrap_or(usize::MAX), u64::MAX)
-            .files;
+    )?;
+    let files = pending_batch_with_byte_limit(
+        files,
+        &content_state,
+        limit.unwrap_or(usize::MAX),
+        u64::MAX,
+    )?
+    .files;
     if files.is_empty() {
         return Ok(nothing_read);
     }
@@ -481,7 +476,7 @@ fn write_content_results(
             // What it held before must not answer for it. Without a row there
             // was most likely no document, and the delete waits for a commit.
             writer.delete_term(crate::scan::path_term(f.path, &result.path));
-            uncommitted |= content_state.contains(&result.path);
+            uncommitted |= content_state.contains(&result.path)?;
         }
         content_state.set(&result.path, result.mtime, result.size);
         since_checkpoint += 1;
@@ -529,10 +524,10 @@ pub(crate) fn pending_catalog_batch_after(
     if !crate::settings::content_index_enabled() {
         return Ok((PendingContentBatch::empty(), None));
     }
-    let catalog_state = catalogue::State::load(
+    let catalog_state = catalogue::State::open(
         &crate::config::state_db_path(),
         crate::catalogue::NAME_NAMESPACE,
-    );
+    )?;
     pending_catalog_batch_with_byte_limit(
         &catalog_state,
         cursor,
@@ -555,8 +550,6 @@ pub(crate) fn pending_listed_batch(
         return Ok((PendingContentBatch::empty(), None));
     }
     let db_path = crate::config::state_db_path();
-    // Opened, not loaded: an empty stand-in for a database that will not open
-    // would skip every listed file and end the pass as complete.
     let catalog_state = catalogue::State::open(&db_path, crate::catalogue::NAME_NAMESPACE)?;
     let content_state = catalogue::State::open(&db_path, crate::catalogue::CONTENT_NAMESPACE)?;
     let mut selection =
@@ -567,10 +560,10 @@ pub(crate) fn pending_listed_batch(
         .map_or(Bound::Unbounded, Bound::Excluded);
     for path_key in paths.range::<String, _>((start, Bound::Unbounded)) {
         let path = Path::new(path_key);
-        let Some((mtime, size)) = catalog_state.recorded(path) else {
+        let Some((mtime, size)) = catalog_state.recorded(path)? else {
             continue;
         };
-        if content_state.unchanged(path, mtime, size) {
+        if content_state.unchanged(path, mtime, size)? {
             continue;
         }
         if !selection.take(path.to_path_buf(), mtime, size) {
@@ -593,14 +586,12 @@ pub(crate) fn prune_gone_paths(
     paths: &BTreeSet<String>,
 ) -> Result<usize> {
     let db_path = crate::config::state_db_path();
-    // Opened, not loaded: an empty stand-in would hold none of the paths and
-    // drop the documents of files that are still there.
     let catalog_state = catalogue::State::open(&db_path, crate::catalogue::NAME_NAMESPACE)?;
     let mut content_state = catalogue::State::open(&db_path, crate::catalogue::CONTENT_NAMESPACE)?;
     let mut removed = 0;
     for path_key in paths {
         let path = Path::new(path_key);
-        if catalog_state.contains(path) {
+        if catalog_state.contains(path)? {
             continue;
         }
         writer.delete_term(crate::scan::path_term(fields.path, path));
@@ -642,11 +633,11 @@ const STALE_CONTENT: (i64, u64) = (i64::MIN, 0);
 /// finds the document by when the path leaves the catalogue before the pass
 /// reads it again.
 pub(crate) fn mark_content_stale(path: &Path) -> Result<()> {
-    let mut content_state = catalogue::State::load(
+    let mut content_state = catalogue::State::open(
         &crate::config::state_db_path(),
         crate::catalogue::CONTENT_NAMESPACE,
-    );
-    if !content_state.contains(path) {
+    )?;
+    if !content_state.contains(path)? {
         return Ok(());
     }
     let (mtime, size) = STALE_CONTENT;
@@ -709,10 +700,10 @@ pub fn clear_content_state(kept: &[PathBuf]) -> Result<()> {
     // These rows are the only thing referencing the content documents, so
     // dropping them is exactly what strands documents. Re-arm the sweep.
     crate::index::clear_unreferenced_pruned(&crate::config::content_index_dir());
-    let mut content_state = catalogue::State::load(
+    let mut content_state = catalogue::State::open(
         &crate::config::state_db_path(),
         crate::catalogue::CONTENT_NAMESPACE,
-    );
+    )?;
     content_state.clear_except(kept);
     content_state.persist()
 }
@@ -916,9 +907,9 @@ fn pending_batch_with_byte_limit(
     content_state: &catalogue::State,
     limit: usize,
     byte_limit: u64,
-) -> PendingContentBatch {
+) -> Result<PendingContentBatch> {
     if limit == 0 {
-        return PendingContentBatch::empty();
+        return Ok(PendingContentBatch::empty());
     }
 
     let mut candidates = Vec::new();
@@ -929,7 +920,7 @@ fn pending_batch_with_byte_limit(
         let Some((mtime, size)) = catalogue::meta(&path) else {
             continue;
         };
-        if content_state.unchanged(&path, mtime, size) {
+        if content_state.unchanged(&path, mtime, size)? {
             continue;
         }
         candidates.push((estimated_read_bytes(&path, size), path));
@@ -955,13 +946,13 @@ fn pending_batch_with_byte_limit(
         estimated_bytes = estimated_bytes.saturating_add(estimated);
         pending.push(path);
     }
-    PendingContentBatch {
+    Ok(PendingContentBatch {
         files: pending,
         has_more,
         deferred: Vec::new(),
         retry_in: None,
         non_candidates: Vec::new(),
-    }
+    })
 }
 
 fn estimated_read_bytes(path: &Path, size: u64) -> u64 {

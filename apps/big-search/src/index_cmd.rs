@@ -169,11 +169,11 @@ fn ensure_content_state_matches_index(content_index: &tantivy::Index) -> Result<
     if index::is_content_state_synced(&config::content_index_dir()) {
         return Ok(());
     }
-    let cached_content_paths = catalogue::State::load(
+    let cached_content_paths = catalogue::State::open(
         &crate::config::state_db_path(),
         crate::catalogue::CONTENT_NAMESPACE,
-    )
-    .len()?;
+    )?
+    .count()?;
     if cached_content_paths == 0 {
         return Ok(());
     }
@@ -617,7 +617,7 @@ fn startup_sync(
     let empty = index::document_count(&index.reader()?) == 0;
     let mut state = startup_name_state(empty, content_index)?;
     let mut watch_list =
-        catalogue::State::load(&config::state_db_path(), catalogue::WATCH_NAMESPACE);
+        catalogue::State::open(&config::state_db_path(), catalogue::WATCH_NAMESPACE)?;
     // The walk reads the metadata of every entry of the sources. An index
     // whose last run watched every folder, under the same available sources
     // and ignore rules, watches that list again instead; `big-search rescan`
@@ -790,7 +790,7 @@ fn open_sound_name_state(read_all: bool) -> Result<(u64, catalogue::State)> {
         if read_all || !watch::run_is_recorded(&state)? {
             state.check()?;
         }
-        Ok((state.len()? as u64, state))
+        Ok((state.count()? as u64, state))
     };
     open().or_else(|error| {
         if !catalogue::is_damage(&error) {
@@ -906,9 +906,10 @@ impl Drop for WatcherExitGuard {
             .store(watch::ACTIVITY_FAILED, std::sync::atomic::Ordering::Relaxed);
         // The batch it failed on may be lost: the next start walks.
         let forget_run = || {
-            let watch_list =
-                catalogue::State::load(&config::state_db_path(), catalogue::WATCH_NAMESPACE);
-            if let Err(e) = watch::forget_saved_run(&watch_list) {
+            let forgotten =
+                catalogue::State::open(&config::state_db_path(), catalogue::WATCH_NAMESPACE)
+                    .and_then(|watch_list| watch::forget_saved_run(&watch_list));
+            if let Err(e) = forgotten {
                 log::error!("forget the saved folders: {e:#}");
             }
         };

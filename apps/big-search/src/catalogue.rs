@@ -81,69 +81,54 @@ impl State {
         })
     }
 
-    /// [`State::open`], or an empty in-memory state that saves nothing when the
-    /// database cannot be opened, so readers and the service keep going.
-    pub fn load(db_path: &Path, namespace: &str) -> Self {
-        State::open(db_path, namespace).unwrap_or_else(|error| {
-            log::warn!(
-                "state database {} unavailable, nothing will be saved: {error:#}",
-                db_path.display()
-            );
-            State::in_memory(db_path.to_path_buf(), namespace)
-        })
-    }
-
-    /// Start empty (used for a forced full rebuild): the first persist replaces
-    /// every row of `namespace`.
+    /// Whether `path` is recorded with exactly this mtime and size.
     ///
     /// # Errors
     ///
-    /// As [`State::open`].
-    pub fn empty(db_path: &Path, namespace: &str) -> Result<Self> {
-        let mut state = State::open(db_path, namespace)?;
-        state.clear();
-        Ok(state)
-    }
-
-    /// Whether `path` is recorded with this exact mtime+size (→ unchanged).
-    pub fn unchanged(&self, path: &Path, mtime: i64, size: u64) -> bool {
-        self.recorded(path) == Some((mtime, size))
+    /// The database cannot be read.
+    pub fn unchanged(&self, path: &Path, mtime: i64, size: u64) -> Result<bool> {
+        Ok(self.recorded(path)? == Some((mtime, size)))
     }
 
     /// The mtime and size `path` is catalogued with, or `None` when it is not
     /// catalogued. One lookup answers both of the scanner's questions: is it
     /// unchanged, and is it known at all.
-    pub fn recorded(&self, path: &Path) -> Option<(i64, u64)> {
+    ///
+    /// # Errors
+    ///
+    /// The database cannot be read.
+    pub fn recorded(&self, path: &Path) -> Result<Option<(i64, u64)>> {
         let path_key = key(path);
         match self.pending.get(&path_key).copied() {
-            Some(PendingChange::Set(mtime, size)) => Some((mtime, size)),
-            Some(PendingChange::Remove) => None,
-            None if self.clear_before_persist || self.in_removed_tree(&path_key) => None,
-            None => self
-                .conn
-                .prepare_cached(
-                    "SELECT mtime, size FROM file_state WHERE namespace = ?1 AND path = ?2",
-                )
-                .and_then(|mut stmt| {
-                    stmt.query_row(params![self.namespace, path_key], |row| {
-                        Ok((row.get::<_, i64>(0)?, db_size_to_u64(row.get::<_, i64>(1)?)))
-                    })
-                })
-                .ok(),
+            Some(PendingChange::Set(mtime, size)) => Ok(Some((mtime, size))),
+            Some(PendingChange::Remove) => Ok(None),
+            None if self.clear_before_persist || self.in_removed_tree(&path_key) => Ok(None),
+            None => self.stored(&path_key),
         }
+    }
+
+    /// The persisted row of `path_key`, pending changes ignored.
+    fn stored(&self, path_key: &str) -> Result<Option<(i64, u64)>> {
+        self.conn
+            .prepare_cached("SELECT mtime, size FROM file_state WHERE namespace = ?1 AND path = ?2")
+            .and_then(|mut stmt| {
+                stmt.query_row(params![self.namespace, path_key], |row| {
+                    Ok((row.get::<_, i64>(0)?, db_size_to_u64(row.get::<_, i64>(1)?)))
+                })
+                .optional()
+            })
+            .with_context(|| format!("look up {path_key}"))
     }
 
     /// Whether `path` is catalogued at all (any mtime/size). A catalogued path
     /// already has its name document indexed, so a metadata-only change must
     /// not rewrite the name index.
-    pub fn contains(&self, path: &Path) -> bool {
-        let path_key = key(path);
-        match self.pending.get(&path_key) {
-            Some(PendingChange::Set(_, _)) => true,
-            Some(PendingChange::Remove) => false,
-            None if self.clear_before_persist || self.in_removed_tree(&path_key) => false,
-            None => self.contains_persisted_key(&path_key),
-        }
+    ///
+    /// # Errors
+    ///
+    /// The database cannot be read.
+    pub fn contains(&self, path: &Path) -> Result<bool> {
+        Ok(self.recorded(path)?.is_some())
     }
 
     pub fn set(&mut self, path: &Path, mtime: i64, size: u64) {
@@ -599,7 +584,7 @@ impl State {
     /// # Errors
     ///
     /// The database cannot be read.
-    pub fn len(&self) -> Result<usize> {
+    pub fn count(&self) -> Result<usize> {
         let mut count = if self.clear_before_persist {
             0usize
         } else {
@@ -614,23 +599,18 @@ impl State {
         for (path, change) in &self.pending {
             match change {
                 PendingChange::Set(_, _) => {
-                    if self.clear_before_persist || !self.contains_persisted_key(path) {
+                    if self.clear_before_persist || self.stored(path)?.is_none() {
                         count = count.saturating_add(1);
                     }
                 }
                 PendingChange::Remove => {
-                    if !self.clear_before_persist && self.contains_persisted_key(path) {
+                    if !self.clear_before_persist && self.stored(path)?.is_some() {
                         count = count.saturating_sub(1);
                     }
                 }
             }
         }
         Ok(count)
-    }
-
-    /// Whether nothing is catalogued, or the database cannot be read.
-    pub fn is_empty(&self) -> bool {
-        self.len().unwrap_or(0) == 0
     }
 
     /// The value stored under `key` in the database's `meta` table.
@@ -658,13 +638,6 @@ impl State {
         }
         .with_context(|| format!("write meta {key}"))?;
         Ok(())
-    }
-
-    fn contains_persisted_key(&self, path: &str) -> bool {
-        self.conn
-            .prepare_cached("SELECT 1 FROM file_state WHERE namespace = ?1 AND path = ?2")
-            .and_then(|mut stmt| stmt.query_row(params![self.namespace, path], |_| Ok(())))
-            .is_ok()
     }
 
     /// Read every page of the database, the other namespaces' included.
@@ -738,22 +711,6 @@ impl State {
         self.conn
             .query_row("PRAGMA journal_mode", [], |row| row.get(0))
             .unwrap_or_default()
-    }
-
-    fn in_memory(db_path: PathBuf, namespace: &str) -> Self {
-        let conn = Connection::open_in_memory().expect("in-memory sqlite state opens");
-        init_schema(&conn).expect("in-memory sqlite state schema initializes");
-        State {
-            db_path,
-            namespace: namespace.to_owned(),
-            conn,
-            pending: HashMap::new(),
-            removed_trees: Vec::new(),
-            clear_before_persist: false,
-            kept_on_clear: Vec::new(),
-            dirty: false,
-            changes: Changes::default(),
-        }
     }
 
     /// Whether `path_key` lies under a folder removed since the last persist,
@@ -1001,7 +958,7 @@ fn open_state_db(db_path: &Path) -> Result<Connection> {
     }
     let conn = Connection::open(db_path).with_context(|| format!("open {}", db_path.display()))?;
     // Opening writes (init_schema), so an open while a scan pass holds the
-    // write lock waits up to 5 s, then fails into the in-memory fallback.
+    // write lock waits up to 5 s, then fails.
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     tune_connection_for_low_memory(&conn);
     init_schema(&conn)?;

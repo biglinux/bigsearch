@@ -576,7 +576,8 @@ mod tests {
     }
 
     fn catalogue_files(files: &[PathBuf]) {
-        let mut catalog = catalogue::State::load(&crate::config::state_db_path(), NAME_NAMESPACE);
+        let mut catalog =
+            catalogue::State::open(&crate::config::state_db_path(), NAME_NAMESPACE).unwrap();
         for path in files {
             let (mtime, size) = catalogue::meta(path).unwrap();
             catalog.set(path, mtime, size);
@@ -819,7 +820,7 @@ mod tests {
     }
 
     fn name_state() -> catalogue::State {
-        catalogue::State::load(&crate::config::state_db_path(), NAME_NAMESPACE)
+        catalogue::State::open(&crate::config::state_db_path(), NAME_NAMESPACE).unwrap()
     }
 
     fn content_hits(index: &Index, word: &str) -> usize {

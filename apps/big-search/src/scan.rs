@@ -198,7 +198,7 @@ pub(crate) fn reconcile_subtree_inline(
     let mut outcome = ReconcileOutcome::default();
     // The walker exempts its own root from the ignore rules, so an excluded
     // directory would otherwise be indexed whole the moment it is created.
-    let skipped = if state.contains(root) {
+    let skipped = if state.contains(root)? {
         scope.excluded(root, true)
     } else {
         scope.walk_skips(root, true)
@@ -229,7 +229,7 @@ pub(crate) fn reconcile_subtree_inline(
         if entry.file_type().is_some_and(|t| t.is_dir()) {
             on_dir(path);
         }
-        let recorded = state.recorded(path);
+        let recorded = state.recorded(path)?;
         if recorded == Some((mtime, size)) {
             continue;
         }
@@ -546,7 +546,7 @@ mod tests {
         // The production walk, not a parallel one: `reconcile_subtree_inline` is
         // what the watcher calls when a directory appears.
         let mut state =
-            State::empty(&base.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
+            State::open(&base.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
         let mut dirs = Vec::new();
         let _ = reconcile_subtree_inline(
             &writer,
@@ -588,7 +588,7 @@ mod tests {
         let f = fields(&index).unwrap();
         let mut writer = index.writer(15_000_000).unwrap();
         let mut state =
-            State::empty(&base.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
+            State::open(&base.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
         upsert_path(&writer, &f, &elsewhere, None).unwrap();
         state.set(&elsewhere, 1, 1);
 
@@ -610,7 +610,7 @@ mod tests {
         for database in ["first.sqlite", "second.sqlite"] {
             let mut writer = index.writer(15_000_000).unwrap();
             let mut state =
-                State::empty(&base.join(database), crate::catalogue::NAME_NAMESPACE).unwrap();
+                State::open(&base.join(database), crate::catalogue::NAME_NAMESPACE).unwrap();
             sync(&mut writer, std::slice::from_ref(&tree), &mut state).unwrap();
             let names = crate::index::document_count(&index.reader().unwrap());
             assert_eq!(names, 1, "{database}");
@@ -645,7 +645,7 @@ mod tests {
         let index = open_or_create(&base.join("idx")).unwrap();
         let f = fields(&index).unwrap();
         let mut state =
-            State::empty(&base.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
+            State::open(&base.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
         let mut writer = index.writer(15_000_000).unwrap();
 
         let outcome = reconcile_subtree_inline(
@@ -842,7 +842,7 @@ mod tests {
         let index = open_or_create(&base.join("idx")).unwrap();
         let f = fields(&index).unwrap();
         let mut state =
-            State::empty(&base.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
+            State::open(&base.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
         let mut writer = index.writer(15_000_000).unwrap();
         let mut dirs = Vec::new();
         let outcome = reconcile_subtree_inline(
@@ -870,7 +870,7 @@ mod tests {
         let index = open_or_create(&base.join("idx")).unwrap();
         let f = fields(&index).unwrap();
         let mut state =
-            State::empty(&base.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
+            State::open(&base.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
         let writer = index.writer(15_000_000).unwrap();
         let first = reconcile_subtree_inline(
             &writer,
@@ -930,7 +930,7 @@ mod tests {
         let index = open_or_create(&base.join("idx")).unwrap();
         let f = fields(&index).unwrap();
         let mut state =
-            State::empty(&base.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
+            State::open(&base.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
         let writer = index.writer(15_000_000).unwrap();
 
         let mut dirs = Vec::new();
