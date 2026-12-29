@@ -56,7 +56,7 @@ impl TerminatingWrite for UnsyncedFile {
 }
 
 #[derive(Clone, Debug)]
-pub struct NoFsyncDirectory {
+pub(crate) struct NoFsyncDirectory {
     inner: MmapDirectory,
     root: PathBuf,
     /// Started by the first reader that asks to be told about commits; `None`

@@ -75,7 +75,7 @@ fn kind_from_mime(mime: &str) -> Kind {
 
 /// Whether the background pass should enrich `path` with metadata: a media or
 /// image extension, or none at all, which a PDF saved without its `.pdf` has.
-pub fn is_meta_candidate(path: &Path) -> bool {
+pub(crate) fn is_meta_candidate(path: &Path) -> bool {
     // A tagged file is a candidate whatever it is: the tag is the only thing
     // making it findable, and it lives on the file rather than in it.
     if !read_tags(path).is_empty() {
@@ -99,11 +99,11 @@ const MAX_XATTR_BYTES: usize = 4 * 1024;
 ///
 /// Reserved on purpose: indexing the bare word would make a document *about*
 /// holidays match a search for files *tagged* holidays, in both directions.
-pub const TAG_TOKEN_PREFIX: &str = "xdgtag";
+pub(crate) const TAG_TOKEN_PREFIX: &str = "xdgtag";
 
 /// The tags on `path`, as the person wrote them.
 #[must_use]
-pub fn read_tags(path: &Path) -> Vec<String> {
+pub(crate) fn read_tags(path: &Path) -> Vec<String> {
     let Some(raw) = read_xattr(path, TAGS_XATTR) else {
         return Vec::new();
     };
@@ -142,7 +142,7 @@ pub(crate) fn read_xattr(path: &Path, name: &str) -> Option<Vec<u8>> {
 /// The tags of `path` as the tokens the index stores, or `None` when it has
 /// none.
 #[must_use]
-pub fn tag_text(path: &Path) -> Option<String> {
+pub(crate) fn tag_text(path: &Path) -> Option<String> {
     let tags = read_tags(path);
     if tags.is_empty() {
         return None;
@@ -158,7 +158,7 @@ pub fn tag_text(path: &Path) -> Option<String> {
 /// A tag as it is searched: lowercased, and with the separators the tokenizer
 /// would split on removed, so "Imposto 2026" is one token either way.
 #[must_use]
-pub fn normalize_tag(tag: &str) -> String {
+pub(crate) fn normalize_tag(tag: &str) -> String {
     tag.to_lowercase()
         .chars()
         .filter(|character| character.is_alphanumeric())
@@ -172,7 +172,7 @@ pub fn normalize_tag(tag: &str) -> String {
 /// `with_text`: the source indexes content. It adds the text of a document
 /// found by sniffing; one with an extension [`crate::extract::content`] takes
 /// had its text read there.
-pub fn metadata_text(path: &Path, with_text: bool) -> Option<String> {
+pub(crate) fn metadata_text(path: &Path, with_text: bool) -> Option<String> {
     // The tags come first and are kept whatever the file turns out to be: a
     // tagged file with no readable metadata is still findable by its tag.
     let tags = tag_text(path);

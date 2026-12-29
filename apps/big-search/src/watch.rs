@@ -34,7 +34,8 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime};
 use tantivy::{Index, IndexWriter};
 use watches::Watches;
-pub use watches::{fingerprint, forget_saved_run, run_is_recorded, saved_run_started};
+pub(crate) use watches::run_is_recorded;
+pub use watches::{fingerprint, forget_saved_run, saved_run_started};
 
 const DEBOUNCE: Duration = Duration::from_millis(250);
 /// How often an idle watcher offers the versions worker another catalogue page.
@@ -231,10 +232,6 @@ pub struct Inotify {
 /// watcher loop takes a batch wakes it through `wake`. notify's reader thread
 /// takes its caller's policy, nice value and cgroup: the daemon calls this
 /// through [`crate::throttle::spawn_lowered`].
-///
-/// # Errors
-///
-/// Returns an error when inotify cannot be initialized.
 pub fn start_inotify(wake: Sender<WatchMessage>, roots: Vec<PathBuf>) -> Result<Inotify> {
     let heard = Arc::new(Heard::new(roots, wake));
     let hearing = Arc::clone(&heard);

@@ -60,7 +60,7 @@ pub(super) fn eligible_metadata(path: &Path) -> Result<std::fs::Metadata, &'stat
 /// The name alone, no disk: callers use it to drop most of what the watcher
 /// reports before it costs a channel send and a place in the worker's queue.
 #[must_use]
-pub fn may_be_a_document(path: &Path) -> bool {
+pub(crate) fn may_be_a_document(path: &Path) -> bool {
     name_refusal(path).is_none()
 }
 

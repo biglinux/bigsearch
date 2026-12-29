@@ -200,12 +200,6 @@ pub(super) fn parked_from(conn: &Connection, keys: &[&Path]) -> Result<Vec<i64>>
 /// rename overwrote. One found gone at `from` moves only when `settled` gives
 /// the `missing_since` it takes at `to`, not with another file that arrived
 /// there.
-///
-/// # Errors
-///
-/// Returns an error when a `to` with a row to receive is not UTF-8 (its key
-/// would name no file) or the database cannot be written; the caller's
-/// transaction, dropped, moves nothing.
 pub(super) fn follow_renames<'a>(
     conn: &rusqlite::Transaction<'_>,
     moves: impl IntoIterator<Item = (&'a Path, &'a Path)>,
@@ -411,11 +405,6 @@ pub(super) fn first_stored<'a>(
 ///
 /// Named after nothing in the document, because the document will be renamed and
 /// the object must not have to follow.
-///
-/// # Errors
-///
-/// Returns an error when the kernel gives no random bytes: a guessable name
-/// would be taken twice.
 pub(super) fn object_name() -> Result<String> {
     let mut bytes = [0u8; 16];
     // SAFETY: `getrandom` writes at most `len` bytes into the buffer given.

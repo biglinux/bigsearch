@@ -15,7 +15,7 @@ use std::time::Duration;
 use tantivy::indexer::UserOperation;
 use tantivy::{Index, IndexWriter, TantivyDocument};
 
-pub struct PendingContentBatch {
+pub(crate) struct PendingContentBatch {
     pub files: Vec<PathBuf>,
     pub has_more: bool,
     /// Files skipped this pass because they changed less than the cooldown ago
@@ -51,11 +51,7 @@ const NON_CANDIDATE_TOMBSTONE_BATCH: usize = 4096;
 /// ("tombstones"), removing them from the pending join. Changing the indexing
 /// policy later (e.g. enabling metadata) requires `big-search rebuild`, which
 /// clears this state.
-///
-/// # Errors
-///
-/// Returns an error when the content state cannot be written.
-pub fn record_skipped_candidates(entries: &[(PathBuf, i64, u64)]) -> Result<()> {
+pub(crate) fn record_skipped_candidates(entries: &[(PathBuf, i64, u64)]) -> Result<()> {
     if entries.is_empty() {
         return Ok(());
     }
@@ -71,7 +67,7 @@ pub fn record_skipped_candidates(entries: &[(PathBuf, i64, u64)]) -> Result<()> 
 
 /// Keyset cursor into the pending-content pass over the name catalogue: the last
 /// catalogue path already considered, `None` before a pass starts or after one ends.
-pub type CatalogCursor = Option<String>;
+pub(crate) type CatalogCursor = Option<String>;
 
 /// Delete documents whose path the name catalogue does not have, walking the
 /// index rather than the content state. Returns how many went.
@@ -84,11 +80,6 @@ pub type CatalogCursor = Option<String>;
 /// files that are gone.
 ///
 /// Walks every live document, so this is a startup repair, not a per-pass step.
-///
-/// # Errors
-///
-/// Returns an error when the content index or its state cannot be read, or the deletions
-/// cannot be committed.
 pub fn prune_unreferenced_content_docs(index: &Index) -> Result<usize> {
     let index_dir = crate::paths::content_index_dir();
     if crate::index::is_unreferenced_pruned(&index_dir) {
@@ -129,7 +120,7 @@ const ORPHAN_PRUNE_BATCH: usize = 2048;
 /// Cap for a steady-state prune inside a backfill pass. A daemon that just lost
 /// a large tree keeps working through it one pass at a time instead of blocking
 /// the watcher; the startup prune runs uncapped.
-pub const ORPHAN_PRUNE_STEADY_LIMIT: usize = 8192;
+pub(crate) const ORPHAN_PRUNE_STEADY_LIMIT: usize = 8192;
 
 /// Drop content documents and rows for paths missing from the catalogue,
 /// stopping after `limit` of them. Returns how many went and whether more remain.
@@ -146,11 +137,6 @@ pub const ORPHAN_PRUNE_STEADY_LIMIT: usize = 8192;
 /// it would answer searches until a full rebuild. Commits are batched because a
 /// commit is the expensive part, and a keyset cursor (not the deletions
 /// themselves) advances the scan, so nothing has to be flushed to make progress.
-///
-/// # Errors
-///
-/// Returns an error when the content state cannot be read or written, or the deletions
-/// cannot be committed.
 pub fn prune_orphaned_content(index: &Index, limit: usize) -> Result<(usize, bool)> {
     const FLUSH_EVERY: usize = 16 * ORPHAN_PRUNE_BATCH;
 
@@ -242,11 +228,6 @@ fn content_channel_capacity() -> usize {
 /// SQLite in bounded batches, for `reindex`. This avoids constructing
 /// `Vec<PathBuf>` for the full catalogue. Nothing merges until the pass ends in
 /// one segment ([`crate::index::merge_into_one_segment`]).
-///
-/// # Errors
-///
-/// Returns an error when the catalogue or the content state cannot be read, or the content
-/// index cannot be written.
 pub fn index_pending_catalog(index: &Index) -> Result<u64> {
     if !crate::settings::content_index_enabled() {
         return Ok(0);
@@ -533,10 +514,6 @@ pub(crate) fn pending_listed_batch(
 
 /// Drop the content documents and rows of listed paths the name catalogue no
 /// longer has. A path that came back stays: the catalogue decides.
-///
-/// # Errors
-///
-/// Returns an error when the content index or its state cannot be written.
 pub(crate) fn prune_gone_paths(
     writer: &mut IndexWriter,
     fields: &ContentFields,
@@ -614,10 +591,6 @@ const REREAD_EXTENSIONS: [&str; 13] = [
 /// Marks the documents an older version's readers may have read badly, for the
 /// content pass to read again. Each keeps answering searches with the text it
 /// has until then.
-///
-/// # Errors
-///
-/// Returns an error when the content state cannot be read or written.
 pub fn mark_older_readings_stale() -> Result<()> {
     const PAGE: usize = 2048;
     let mut content_state = catalogue::State::open(
@@ -649,10 +622,6 @@ pub fn mark_older_readings_stale() -> Result<()> {
 
 /// Forgets every content state row but those of the folders `kept` and below,
 /// so every other file is extracted again.
-///
-/// # Errors
-///
-/// Returns an error when the content state cannot be cleared.
 pub fn clear_content_state(kept: &[PathBuf]) -> Result<()> {
     // These rows are the only thing referencing the content documents, so
     // dropping them is exactly what strands documents. Re-arm the sweep.
@@ -665,14 +634,14 @@ pub fn clear_content_state(kept: &[PathBuf]) -> Result<()> {
     content_state.persist()
 }
 
-pub fn daemon_batch_limit() -> usize {
+pub(crate) fn daemon_batch_limit() -> usize {
     crate::settings::test_seam("BIG_SEARCH_DAEMON_CONTENT_BATCH")
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|limit| *limit > 0)
         .unwrap_or(250)
 }
 
-pub fn daemon_batch_byte_limit() -> u64 {
+pub(crate) fn daemon_batch_byte_limit() -> u64 {
     crate::settings::test_seam("BIG_SEARCH_DAEMON_CONTENT_BATCH_MB")
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|megabytes| *megabytes > 0)
@@ -686,7 +655,7 @@ pub fn daemon_batch_byte_limit() -> u64 {
         .saturating_mul(1 << 20)
 }
 
-pub fn daemon_idle_delay() -> Duration {
+pub(crate) fn daemon_idle_delay() -> Duration {
     crate::settings::test_seam("BIG_SEARCH_DAEMON_CONTENT_IDLE_MS")
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|milliseconds| *milliseconds > 0)

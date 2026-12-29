@@ -16,7 +16,7 @@ use crate::extract::max_extract_bytes;
 ///
 /// ASCII text is only lowercased.
 #[must_use]
-pub fn fold_lower(s: &str) -> String {
+pub(crate) fn fold_lower(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     fold_lower_into(s, &mut out);
     out
@@ -24,7 +24,7 @@ pub fn fold_lower(s: &str) -> String {
 
 /// The same, into a buffer the caller reuses: page after page, that is one
 /// allocation instead of one per page.
-pub fn fold_lower_into(s: &str, out: &mut String) {
+pub(crate) fn fold_lower_into(s: &str, out: &mut String) {
     if s.is_ascii() {
         out.extend(s.chars().map(|c| c.to_ascii_lowercase()));
         return;

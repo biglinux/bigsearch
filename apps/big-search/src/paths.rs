@@ -5,7 +5,7 @@ use std::path::PathBuf;
 /// `$XDG_DATA_HOME`, or `~/.local/share` when it is unset or not absolute: the
 /// XDG spec says a relative value must be ignored, or the index would land in
 /// whatever directory the command ran from.
-pub fn data_home() -> PathBuf {
+pub(crate) fn data_home() -> PathBuf {
     std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|dir| dir.is_absolute())
@@ -43,11 +43,6 @@ pub fn data_dir() -> PathBuf {
 ///
 /// Restricting the directory covers every file inside it, present and future,
 /// without having to remember a mode at each creation site.
-///
-/// # Errors
-///
-/// Returns the I/O error of creating the data directory, reading its mode or
-/// restricting it.
 pub fn ensure_private_data_dir() -> std::io::Result<()> {
     let dir = data_dir();
     std::fs::create_dir_all(&dir)?;
@@ -101,7 +96,7 @@ pub fn effective_ignore() -> PathBuf {
 }
 
 /// User-editable ignore file (`$XDG_CONFIG_HOME/big-search/ignore`, gitignore syntax).
-pub fn user_ignore() -> PathBuf {
+pub(crate) fn user_ignore() -> PathBuf {
     config_file().with_file_name("ignore")
 }
 

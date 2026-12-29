@@ -25,7 +25,7 @@ use std::path::Path;
 /// Adaptive cap on extracted text per file, sized by the machine's memory to
 /// bound index and memory cost. `BIG_SEARCH_EXTRACT_MAX_MB` or config
 /// `[defaults].extract_max_mb` can override the automatic value.
-pub fn max_extract_bytes() -> usize {
+pub(crate) fn max_extract_bytes() -> usize {
     crate::settings::extract_max_bytes()
 }
 
@@ -53,7 +53,7 @@ pub(crate) fn is_text_like_ext(ext: &str) -> bool {
 }
 
 /// Whether `path` is a file we attempt content extraction for.
-pub fn is_content_path(path: &Path) -> bool {
+pub(crate) fn is_content_path(path: &Path) -> bool {
     ext_of(path).is_some_and(|ext| Reader::of_ext(&ext).is_some())
 }
 
@@ -291,7 +291,7 @@ fn markdown_headings(text: &str) -> Vec<String> {
 /// PDF via `pdftotext`, HTML as its readable text, anything else `text/*` as
 /// plain text. Used by the metadata pass so an extension-less document is still
 /// full-text searchable.
-pub fn content_for_mime(path: &Path, mime: &str) -> Option<String> {
+pub(crate) fn content_for_mime(path: &Path, mime: &str) -> Option<String> {
     if mime == "application/pdf" {
         pdf::read(path)
     } else if mime == "text/html" {

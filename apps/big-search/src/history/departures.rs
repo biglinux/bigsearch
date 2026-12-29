@@ -65,10 +65,6 @@ impl History {
     /// Note that what was at `path`, a document or a folder of them, left it.
     /// `heard` is when: a row a restore kept its undo in since then belongs
     /// to a document that arrived meanwhile.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the versions database cannot be read.
     pub fn note_gone(&mut self, path: &Path, heard: Instant) -> Result<()> {
         let Some(conn) = &self.conn else {
             return Ok(());

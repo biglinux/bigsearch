@@ -76,10 +76,6 @@ impl Server {
     /// Serve requests on `sock` until killed. A client may send several
     /// newline-delimited requests on one connection. Only peers of this user
     /// are admitted, on top of the socket's 0600.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the socket cannot be prepared or bound.
     pub fn serve(self, sock: &Path) -> Result<()> {
         let listener = bind_private_socket(sock)?;
         // SAFETY: getuid(2) has no arguments and cannot fail.

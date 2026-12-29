@@ -91,10 +91,6 @@ const USER_IGNORE_TEMPLATE: &str = "\
 
 /// Seed `USER_IGNORE_TEMPLATE` at the user ignore path if nothing is there yet.
 /// Called from the CLI only: the service never writes under `$XDG_CONFIG_HOME`.
-///
-/// # Errors
-///
-/// When the file cannot be written.
 pub fn seed_user_ignore() -> std::io::Result<()> {
     big_search_config::seed(&crate::paths::user_ignore(), USER_IGNORE_TEMPLATE)
 }
@@ -193,7 +189,7 @@ impl Scope {
     /// [`Self::excluded`] says, or an ignore file in a folder above it. Reads
     /// those files, so the watcher asks it only about paths new to the
     /// catalogue.
-    pub fn walk_skips(&self, path: &Path, is_dir: bool) -> bool {
+    pub(crate) fn walk_skips(&self, path: &Path, is_dir: bool) -> bool {
         walk_down(
             path,
             is_dir,
@@ -295,7 +291,7 @@ impl WalkFilter {
 /// up to the root of the work tree, then its `info/exclude`, then the global
 /// excludes file. Nothing re-includes what lies in an ignored folder, which
 /// the walk never enters.
-pub fn repo_ignored(path: &Path, is_dir: bool) -> bool {
+pub(crate) fn repo_ignored(path: &Path, is_dir: bool) -> bool {
     walk_down(path, is_dir, true, |files, _, entry, entry_is_dir| {
         files.git_opinion(entry, entry_is_dir) == Some(true)
     })

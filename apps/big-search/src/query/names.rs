@@ -21,10 +21,6 @@ const POOL_GROWTH: usize = 16;
 /// Substring filename search. Returns up to `limit` paths whose file name contains
 /// `q` (case-insensitive). A word of one or two letters matches only a whole word
 /// of the name.
-///
-/// # Errors
-///
-/// Returns an error when the index cannot be read.
 pub fn search(reader: &IndexReader, q: &str, filter: &Filter, limit: usize) -> Result<Vec<Hit>> {
     Ok(ranked_names(reader, q, filter, limit)?
         .into_iter()

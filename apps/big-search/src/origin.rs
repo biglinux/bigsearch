@@ -29,7 +29,7 @@ use downloads::{read_xdg_origin_domain, should_probe_xdg_origin};
 const SCHEMA_VERSION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum OriginKind {
+pub(crate) enum OriginKind {
     WebDownload,
     RemovableCopy,
     NetworkCopy,
@@ -56,7 +56,7 @@ impl OriginKind {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum OriginConfidence {
+pub(crate) enum OriginConfidence {
     Low = 1,
     Medium = 2,
     High = 3,
@@ -197,18 +197,13 @@ fn env_bool(name: &str, default: bool) -> bool {
     crate::settings::env_bool(name).unwrap_or(default)
 }
 
-pub struct OriginWriter {
+pub(crate) struct OriginWriter {
     conn: Option<Connection>,
 }
 
 impl OriginWriter {
     /// The writer for the origin database at `path`; one that records nothing
     /// when file origin is turned off.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the origin database cannot be opened or its schema
-    /// created, or a newer version of this program wrote it.
     pub fn open(path: PathBuf) -> Result<Self> {
         if !settings().enabled {
             return Ok(Self { conn: None });
@@ -223,11 +218,6 @@ impl OriginWriter {
     }
 
     /// Records that the program `app_id` created `path`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when `path` is relative, holds `..` or leads outside the configured
-    /// sources, or the database cannot be written.
     pub fn register_created(&self, path: &Path, app_id: Option<&str>) -> Result<()> {
         let Some(conn) = &self.conn else {
             return Ok(());
@@ -246,11 +236,6 @@ impl OriginWriter {
     }
 
     /// Records that `dst` is a copy of `src`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when `dst` is relative, holds `..` or leads outside the configured
-    /// sources, `src` is relative or holds `..`, or the database cannot be written.
     pub fn register_copy(&self, src: &Path, dst: &Path, app_id: Option<&str>) -> Result<()> {
         let Some(conn) = &self.conn else {
             return Ok(());
@@ -282,11 +267,6 @@ impl OriginWriter {
     }
 
     /// Records that `src` was moved or renamed to `dst`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when `dst` is relative, holds `..` or leads outside the configured
-    /// sources, `src` is relative or holds `..`, or the database cannot be written.
     pub fn register_move(&self, src: &Path, dst: &Path, app_id: Option<&str>) -> Result<()> {
         let Some(conn) = &self.conn else {
             return Ok(());
@@ -341,11 +321,6 @@ impl OriginWriter {
     }
 
     /// Records that `dst` was made from `src`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when `dst` is relative, holds `..` or leads outside the configured
-    /// sources, `src` is relative or holds `..`, or the database cannot be written.
     pub fn register_derived(&self, src: &Path, dst: &Path, app_id: Option<&str>) -> Result<()> {
         let Some(conn) = &self.conn else {
             return Ok(());
@@ -419,7 +394,7 @@ impl OriginWriter {
         Ok(recorded)
     }
 
-    pub fn observe_recent_path(&self, path: &Path) {
+    pub(crate) fn observe_recent_path(&self, path: &Path) {
         if !settings().watch_enabled {
             return;
         }
@@ -453,10 +428,6 @@ impl OriginReader {
 
     /// Where the file at `path` came from; `None` when nothing is recorded of
     /// it or file origin is turned off.
-    ///
-    /// # Errors
-    ///
-    /// The store cannot be read, or holds another version's format.
     pub fn origin(&self, path: &Path) -> Result<Option<OriginProvenance>> {
         if !settings().enabled {
             return Ok(None);
@@ -465,7 +436,7 @@ impl OriginReader {
         Ok(record.flatten().map(OriginRecord::into_provenance))
     }
 
-    pub fn attach_summaries(&self, hits: &mut [Hit]) {
+    pub(crate) fn attach_summaries(&self, hits: &mut [Hit]) {
         if hits.is_empty() || !settings().enabled {
             return;
         }

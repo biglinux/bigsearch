@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The seconds of `time`; 0 for one before 1970.
 #[must_use]
-pub fn epoch_secs(time: SystemTime) -> i64 {
+pub(crate) fn epoch_secs(time: SystemTime) -> i64 {
     time.duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs().cast_signed())
 }

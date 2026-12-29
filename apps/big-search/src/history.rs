@@ -47,9 +47,9 @@ mod tests;
 mod worker;
 
 pub(crate) use disk::{Refusal, identity};
-pub use eligibility::may_be_a_document;
+pub(crate) use eligibility::may_be_a_document;
 pub use shared_history::SharedHistory;
-pub use worker::{HistoryEvent, Pending, check_kept_paths, run_worker};
+pub use worker::{HistoryEvent, check_kept_paths, run_worker};
 
 use crate::epoch::{epoch_nanos, now_secs};
 use crate::sqlite;
@@ -293,7 +293,7 @@ impl History {
         self.support
     }
 
-    pub const fn is_paused_for_space(&self) -> bool {
+    pub(crate) const fn is_paused_for_space(&self) -> bool {
         self.paused_for_space
     }
 

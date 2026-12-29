@@ -17,6 +17,10 @@
 //!   earlier versions.
 //! - `daemon_status`: what the running service says it is doing.
 //! - `throttle`: staying out of the person's way.
+#![expect(
+    clippy::missing_errors_doc,
+    reason = "the binary's own library: a section names only an error its caller tells apart"
+)]
 mod analysis;
 pub mod browser_downloads;
 pub mod catalogue;

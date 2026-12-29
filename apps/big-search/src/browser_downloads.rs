@@ -59,7 +59,7 @@ const CHROMIUM_BROWSERS: [&str; 6] = [
 /// Read every browser's download list into the origin store.
 ///
 /// Returns how many files were recorded. An unreadable history is skipped.
-pub fn import(writer: &OriginWriter) -> usize {
+pub(crate) fn import(writer: &OriginWriter) -> usize {
     if !crate::origin::settings().enabled || !crate::origin::settings().browser_history {
         return 0;
     }

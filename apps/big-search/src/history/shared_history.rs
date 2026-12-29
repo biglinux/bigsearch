@@ -46,10 +46,6 @@ impl SharedHistory {
     /// is normally a clone of it, and "go back" to it would do nothing. The
     /// document is the first of `spellings` that has versions; one counted
     /// missing answers only when the others have none, one behind a link last.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the versions database cannot be read.
     pub fn versions(&self, spellings: &[impl AsRef<Path>]) -> Result<Vec<Version>> {
         let Some((path, kept)) = self.lock().kept_versions(spellings)? else {
             return Ok(Vec::new());
@@ -173,10 +169,6 @@ impl SharedHistory {
     /// every row kept under one of `spellings` or parked from one of them or
     /// from `file_at`, and every row recorded for the file at `file_at`. A
     /// forget errs toward erasing: what is listed through any of them goes.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the versions database or the stored copies cannot be changed.
     pub fn forget(&self, spellings: &[impl AsRef<Path>], file_at: Option<&Path>) -> Result<()> {
         let file = file_at.map(identity_at).transpose()?.flatten();
         self.lock().forget(spellings, file_at, file)
@@ -190,10 +182,6 @@ impl SharedHistory {
     /// that is renamed and then saved: the save replaces the inode, so by the
     /// time anything looks, neither the source name nor its identity is there
     /// to match on.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the versions database cannot be written.
     pub fn note_rename(&self, from: &Path, to: &Path) -> Result<()> {
         let (moved, at_destination) = self.lock().rows_met_by_rename(from, to)?;
         let arrival = std::fs::symlink_metadata(to);
@@ -226,10 +214,6 @@ impl SharedHistory {
     /// its version is due: the file there now is the row's document saved
     /// again, unless that document was found gone, so another file arrived
     /// and the row is parked.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the versions database cannot be written.
     pub fn note_change(&self, path: &Path) -> Result<()> {
         loop {
             let Some(kept) = self.lock().row_at(path)? else {

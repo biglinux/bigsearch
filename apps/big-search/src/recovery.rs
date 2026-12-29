@@ -12,10 +12,6 @@ use tantivy::Index;
 ///
 /// Every page is read when `read_all` asks, and after a run that left no
 /// record: damage may be what it failed on.
-///
-/// # Errors
-///
-/// Returns an error when the database cannot be opened for another reason than damage.
 pub fn open_sound_name_state(read_all: bool) -> Result<(u64, State)> {
     let db_path = paths::state_db_path();
     let open = || {
@@ -43,10 +39,6 @@ pub fn open_sound_name_state(read_all: bool) -> Result<(u64, State)> {
 /// Have the name index hold what its catalogue does: a few missing documents are
 /// added back, and an index further apart is emptied together with the
 /// catalogue, for the walk that follows to fill both.
-///
-/// # Errors
-///
-/// Returns an error when the index or the catalogue cannot be read or written.
 pub fn match_name_index(index: &mut Index, catalogued: u64, state: &mut State) -> Result<()> {
     let indexed = index::document_count(&index::fixed_reader(index)?);
     let missing = catalogued.saturating_sub(indexed);
@@ -106,10 +98,6 @@ fn add_missing_names(index: &Index, state: &mut State) -> Result<()> {
 }
 
 /// Forget what was read of every file when the content index turns out empty.
-///
-/// # Errors
-///
-/// Returns an error when the index or its rows cannot be read or cleared.
 pub fn match_content_state(content_index: &Index) -> Result<()> {
     if index::is_content_state_synced(&paths::content_index_dir()) {
         return Ok(());
@@ -126,10 +114,6 @@ pub fn match_content_state(content_index: &Index) -> Result<()> {
 }
 
 /// Empty the content index and forget what was read, with content turned off.
-///
-/// # Errors
-///
-/// Returns an error when the index or its rows cannot be cleared.
 pub fn clear_content(content_index: &Index) -> Result<()> {
     content::clear_content_state(&[])?;
     let mut writer = index::background_writer(content_index).context("content writer")?;

@@ -48,19 +48,11 @@ pub fn saved_run_started(watch_list: &State, fingerprint: i64) -> Option<SystemT
 
 /// Whether the state database holds a run's record: it does not after a run
 /// that failed or whose walk was cut short.
-///
-/// # Errors
-///
-/// The database cannot be read.
-pub fn run_is_recorded(state: &State) -> Result<bool> {
+pub(crate) fn run_is_recorded(state: &State) -> Result<bool> {
     Ok(state.meta(RUN_FINGERPRINT)?.is_some())
 }
 
 /// Drop the last run's record, so the next start walks.
-///
-/// # Errors
-///
-/// Returns an error when the saved record cannot be deleted.
 pub fn forget_saved_run(watch_list: &State) -> Result<()> {
     watch_list.set_meta(RUN_FINGERPRINT, None)
 }

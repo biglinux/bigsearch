@@ -11,7 +11,7 @@ use tantivy::tokenizer::{
 /// Registered analyzer for the `name` field: `NameGrams` of [`name_text`].
 /// Its name changes with what it emits, so the on-disk schema differs and
 /// the name index rebuilds. A retired name, never to be used again: `name_grams`.
-pub const NGRAM: &str = "name_nfkc";
+pub(crate) const NGRAM: &str = "name_nfkc";
 /// Registered analyzer for the `body` field: CJK-bigram aware with every CJK
 /// character alone too, word-splitting otherwise, folded like names
 /// ([`ScriptFold`] then ASCII folding). Renamed the same way, and when
@@ -19,10 +19,10 @@ pub const NGRAM: &str = "name_nfkc";
 /// and every file is read again. Names already used, never to
 /// be used again since an index left by an older build would match them:
 /// `body_folded`, `body_nfkc`, `body_text`, `body_words`.
-pub const BODY: &str = "body_readable";
+pub(crate) const BODY: &str = "body_readable";
 /// The analyzer content queries go through: [`BODY`] without the single
 /// characters of a CJK run (see [`CjkFriendlyTokenizer`]).
-pub const BODY_QUERY: &str = "body_query";
+pub(crate) const BODY_QUERY: &str = "body_query";
 
 /// Register the name analyzer: plain grams, because [`name_text`] already
 /// folded the text. Folding after cutting the grams changed their length
@@ -105,7 +105,7 @@ impl TokenStream for NameGramStream<'_> {
 /// exists only where a word starts with "go", "go " only where one ends with
 /// it), so one or two letters find the names that are those letters
 /// ("GO.pdf", "Contrato GO.pdf") instead of every name containing them.
-pub fn name_text(name: &str) -> String {
+pub(crate) fn name_text(name: &str) -> String {
     let mut text = String::with_capacity(name.len() + 2);
     text.push(' ');
     for word in name_words(name) {
@@ -117,7 +117,7 @@ pub fn name_text(name: &str) -> String {
 
 /// The `stem` term of a file name: its words without the extension, folded and
 /// joined by single spaces, what a query for exactly that name joins to.
-pub fn stem_key(name: &str) -> String {
+pub(crate) fn stem_key(name: &str) -> String {
     let stem = Path::new(name)
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
@@ -126,7 +126,7 @@ pub fn stem_key(name: &str) -> String {
 }
 
 /// The folded words of a name or of a name query, split at separators.
-pub fn name_words(text: &str) -> Vec<String> {
+pub(crate) fn name_words(text: &str) -> Vec<String> {
     crate::fold::fold_lower(text)
         .split(is_name_separator)
         .filter(|word| !word.is_empty())

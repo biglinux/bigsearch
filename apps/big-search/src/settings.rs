@@ -24,7 +24,7 @@ impl ResolvedContentIndexMode {
 
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
-pub const LOW_MEMORY_THRESHOLD_BYTES: u64 = 6 * GIB;
+pub(crate) const LOW_MEMORY_THRESHOLD_BYTES: u64 = 6 * GIB;
 
 pub(crate) fn content_or(configured: bool) -> bool {
     env_bool("BIG_SEARCH_CONTENT").unwrap_or(configured)
@@ -88,7 +88,7 @@ pub fn resolved_content_index_mode() -> ResolvedContentIndexMode {
     }
 }
 
-pub fn low_memory_machine() -> bool {
+pub(crate) fn low_memory_machine() -> bool {
     low_memory_capacity(effective_memory_bytes())
 }
 
@@ -192,7 +192,7 @@ fn adaptive_extract_max_mb_for(capacity: Option<u64>) -> u64 {
     }
 }
 
-pub fn text_max_input_bytes() -> u64 {
+pub(crate) fn text_max_input_bytes() -> u64 {
     env_u64("BIG_SEARCH_TEXT_MAX_MB")
         .unwrap_or_else(|| read_config().defaults.text_max_mb)
         .saturating_mul(MIB)
@@ -215,7 +215,7 @@ fn configured_office_max_mb() -> u64 {
     env_u64("BIG_SEARCH_OFFICE_MAX_MB").unwrap_or_else(|| read_config().defaults.office_max_mb)
 }
 
-pub fn pdf_max_input_bytes() -> u64 {
+pub(crate) fn pdf_max_input_bytes() -> u64 {
     env_u64("BIG_SEARCH_PDF_MAX_MB")
         .unwrap_or_else(|| read_config().defaults.pdf_max_mb)
         .saturating_mul(MIB)
@@ -231,14 +231,14 @@ pub fn pdf_timeout_secs() -> u64 {
 /// (huge OCR scans) can balloon to hundreds of MB; under the daemon's cgroup
 /// that becomes swap pressure. Past the cap the subprocess fails and the file
 /// is indexed by name only.
-pub fn pdf_memory_limit_bytes() -> u64 {
+pub(crate) fn pdf_memory_limit_bytes() -> u64 {
     let cap_mib: u64 = if low_memory_machine() { 384 } else { 768 };
     cap_mib.saturating_mul(MIB)
 }
 
 /// Quiet period before a changed file's content is (re-)extracted. Bounds the
 /// re-read cost of actively-edited documents; a content search bypasses it.
-pub fn content_cooldown() -> std::time::Duration {
+pub(crate) fn content_cooldown() -> std::time::Duration {
     let secs = env_u64("BIG_SEARCH_CONTENT_COOLDOWN_SECS")
         .unwrap_or_else(|| read_config().defaults.content_cooldown_secs);
     std::time::Duration::from_secs(secs)
@@ -389,10 +389,6 @@ symlink_policy = \"personal-local\" # personal-local follows a link only to what
 ";
 
 /// Write [`CONFIG_TEMPLATE`] where the configuration goes, unless a file is there.
-///
-/// # Errors
-///
-/// When the file cannot be written.
 pub fn seed_config_template() -> std::io::Result<()> {
     big_search_config::seed(&crate::paths::config_file(), CONFIG_TEMPLATE)
 }

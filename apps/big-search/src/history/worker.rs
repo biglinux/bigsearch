@@ -55,10 +55,6 @@ enum AtKey {
 /// priority, and a file manager's request for a version waits on the same
 /// lock. A row renamed or saved in between stops matching what was checked
 /// and is left for the next sweep.
-///
-/// # Errors
-///
-/// Returns an error when the versions database cannot be read or written.
 pub fn check_kept_paths(history: &SharedHistory) -> Result<()> {
     let (rows, started_at) = {
         let store = history.lock();
@@ -220,7 +216,7 @@ fn note_presence(
 }
 
 /// A document whose version is due.
-pub struct Due {
+pub(crate) struct Due {
     path: PathBuf,
     /// How many more times it is tried if found busy, or gone unheard.
     retries: u32,
@@ -264,7 +260,7 @@ fn file_at(path: &Path) -> Option<FileIdentity> {
 }
 
 /// What the worker is waiting to save, and until when.
-pub struct Pending {
+pub(crate) struct Pending {
     /// In path order, so that a folder's documents are found together.
     deadlines: BTreeMap<PathBuf, Wait>,
     /// A file found no place and is not waiting.
@@ -417,10 +413,6 @@ impl Pending {
                 file: None,
                 ..document
             })
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.deadlines.is_empty()
     }
 }
 
@@ -1267,7 +1259,7 @@ mod tests {
         }
         let document = pending.due().next().unwrap();
         pending.retry(document);
-        assert!(pending.is_empty());
+        assert!(pending.deadlines.is_empty());
     }
 
     /// Guards: concurrency: a request gets the store while the worker waits for
@@ -1306,7 +1298,7 @@ mod tests {
         let rest = due_paths(&mut pending);
         assert_eq!(rest.len(), 2);
         assert!(!rest.contains(&first));
-        assert!(pending.is_empty());
+        assert!(pending.deadlines.is_empty());
     }
 
     #[test]
@@ -1356,6 +1348,6 @@ mod tests {
             due_paths(&mut pending),
             [PathBuf::from("a"), PathBuf::from("b")]
         );
-        assert!(pending.is_empty());
+        assert!(pending.deadlines.is_empty());
     }
 }

@@ -13,7 +13,7 @@ use std::time::Duration;
 
 /// The order of a catalogue listing.
 #[derive(Clone, Copy)]
-pub enum ListOrder {
+pub(crate) enum ListOrder {
     /// Newest recorded modification first.
     Newest,
     /// Largest recorded size first.
@@ -49,11 +49,7 @@ impl CatalogueReader {
     /// everything. `ext` matches the end of the path, ASCII case-insensitively.
     /// `mtime` and `size` compare the recorded values. `mime` is not recorded
     /// here and is ignored. A missing database is an empty catalogue.
-    ///
-    /// # Errors
-    ///
-    /// The database exists but cannot be opened or read.
-    pub fn list(
+    pub(crate) fn list(
         &self,
         filter: &Filter,
         order: ListOrder,

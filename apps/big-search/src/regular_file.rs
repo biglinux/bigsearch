@@ -27,7 +27,7 @@ thread_local! {
 
 /// What `read` gives, or the fault that kept it from the bytes of a file, which
 /// the readers themselves answer like a file without text.
-pub fn unless_faulted<T>(read: impl FnOnce() -> T) -> Result<T, Unopened> {
+pub(crate) fn unless_faulted<T>(read: impl FnOnce() -> T) -> Result<T, Unopened> {
     FAULT.set(None);
     let answer = read();
     FAULT.take().map_or(Ok(answer), Err)
@@ -35,14 +35,14 @@ pub fn unless_faulted<T>(read: impl FnOnce() -> T) -> Result<T, Unopened> {
 
 /// Notes for [`unless_faulted`] an `error` that is a shortage of descriptors,
 /// memory or processes. A program that is not installed is none.
-pub fn note_shortage(error: &io::Error) {
+pub(crate) fn note_shortage(error: &io::Error) {
     if let fault @ Unopened::Busy = error.into() {
         FAULT.set(Some(fault));
     }
 }
 
 /// A regular file whose failed reads [`unless_faulted`] reports.
-pub struct OpenedFile(File);
+pub(crate) struct OpenedFile(File);
 
 impl Read for OpenedFile {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -79,7 +79,7 @@ impl OpenedFile {
 }
 
 /// What kept a file from being opened or read to its end.
-pub enum Unopened {
+pub(crate) enum Unopened {
     /// Not a regular file: it has no text.
     NotAFile,
     /// The disk, the network or its permissions refused it.
@@ -112,7 +112,7 @@ static PROC_FD_MISSING_REPORTED: std::sync::atomic::AtomicBool =
 
 /// What to do about another process's write lease on the file.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum OnLease {
+pub(crate) enum OnLease {
     /// Give [`Unopened::Busy`] at once.
     Fail,
     /// Wait for the holder to give it up, which the kernel enforces within
@@ -121,7 +121,11 @@ pub enum OnLease {
 }
 
 /// [`open`] with `flags` added to the first open, such as `O_NOFOLLOW`.
-pub fn open_with(path: &Path, flags: libc::c_int, on_lease: OnLease) -> Result<File, Unopened> {
+pub(crate) fn open_with(
+    path: &Path,
+    flags: libc::c_int,
+    on_lease: OnLease,
+) -> Result<File, Unopened> {
     use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     // `O_PATH` runs no FIFO or device open.

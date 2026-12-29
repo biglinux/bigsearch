@@ -19,7 +19,7 @@ use std::sync::OnceLock;
 const HEAD_BYTES: u64 = 40 * 1024;
 
 /// The type of a directory, and of a link to one.
-pub const DIRECTORY: &str = "inode/directory";
+pub(crate) const DIRECTORY: &str = "inode/directory";
 
 struct Glob {
     weight: u32,

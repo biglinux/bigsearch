@@ -18,7 +18,7 @@ const LOW_MEMORY_BULK_WRITER_BYTES: usize = 16 << 20;
 /// Posting detail for a new content index. An explicit mode that differs from
 /// the stored one recreates the content index at the next writer open; `auto`
 /// keeps what is stored (see `reusable_content_schema`).
-pub fn content_record_option() -> IndexRecordOption {
+pub(crate) fn content_record_option() -> IndexRecordOption {
     match crate::settings::resolved_content_index_mode() {
         ResolvedContentIndexMode::Basic => IndexRecordOption::Basic,
         ResolvedContentIndexMode::Freqs => IndexRecordOption::WithFreqs,
@@ -103,16 +103,12 @@ pub struct Fields {
 }
 
 /// Resolved field handles for the content index schema.
-pub struct ContentFields {
+pub(crate) struct ContentFields {
     pub path: Field,
     pub body: Field,
 }
 
 /// The name index's field handles, looked up by name in `index`'s schema.
-///
-/// # Errors
-///
-/// Returns an error when the schema lacks a field this build expects.
 pub fn fields(index: &Index) -> Result<Fields> {
     let schema = index.schema();
     Ok(Fields {
@@ -143,11 +139,6 @@ pub(crate) fn content_fields(index: &Index) -> Result<ContentFields> {
 /// wipe the catalogue, and a query racing a daemon that holds the writer lock
 /// but has not yet bound its socket would do it underneath the daemon. A read
 /// command must fail instead.
-///
-/// # Errors
-///
-/// Returns an error when the index is missing or unreadable. An index of
-/// another schema opens without its analyzers.
 pub fn open_read_only(dir: &Path) -> Result<Index> {
     open_read_only_with(dir, crate::nosync_dir::NoFsyncDirectory::open)
 }
@@ -155,11 +146,6 @@ pub fn open_read_only(dir: &Path) -> Result<Index> {
 /// [`open_read_only`] for searching: mapped for small random reads (see
 /// `NoFsyncDirectory::open_for_queries`). Commands that walk every document
 /// (`count`, `list`) keep [`open_read_only`] and the kernel's read-ahead.
-///
-/// # Errors
-///
-/// Returns an error when the index is missing or unreadable. An index of
-/// another schema opens without its analyzers.
 pub fn open_for_queries(dir: &Path) -> Result<Index> {
     open_read_only_with(dir, crate::nosync_dir::NoFsyncDirectory::open_for_queries)
 }
@@ -167,10 +153,6 @@ pub fn open_for_queries(dir: &Path) -> Result<Index> {
 /// A reader for answering queries on an index from [`open_for_queries`]: its
 /// cache of decompressed store blocks holds 8 per segment instead of tantivy's
 /// 100. A query reads only the documents of its page, a few blocks.
-///
-/// # Errors
-///
-/// Returns an error when the index cannot be read.
 pub fn query_reader(index: &Index) -> Result<tantivy::IndexReader> {
     Ok(index
         .reader_builder()
@@ -181,10 +163,6 @@ pub fn query_reader(index: &Index) -> Result<tantivy::IndexReader> {
 /// A reader of what `index` holds when called, which later commits do not
 /// change. One that follows them keeps a thread and an inotify watch until the
 /// index is closed.
-///
-/// # Errors
-///
-/// Returns an error when the index cannot be read.
 pub fn fixed_reader(index: &Index) -> Result<tantivy::IndexReader> {
     Ok(index
         .reader_builder()
@@ -228,11 +206,6 @@ pub fn open_or_create(dir: &Path) -> Result<Index> {
 }
 
 /// Open the on-disk content index, creating it on first use.
-///
-/// # Errors
-///
-/// Returns an error when the directory cannot be created or the system fails the open,
-/// which leaves the index as it is, or when a damaged index cannot be recreated.
 pub fn open_content_or_create(dir: &Path) -> Result<Index> {
     let index = open_or_create_with_schema(dir, build_content_schema, reusable_content_schema)?;
     register_body_tokenizer(&index);
@@ -366,21 +339,13 @@ fn is_non_empty_dir(dir: &Path) -> bool {
 }
 
 /// Deletes the name index in `dir` and creates an empty one.
-///
-/// # Errors
-///
-/// Returns an error when the old index cannot be removed or the new one created.
-pub fn recreate_on_disk(dir: &Path) -> Result<Index> {
+pub(crate) fn recreate_on_disk(dir: &Path) -> Result<Index> {
     let index = recreate(dir, build_name_schema)?;
     register_name_tokenizer(&index);
     Ok(index)
 }
 
 /// Deletes the content index in `dir` and creates an empty one.
-///
-/// # Errors
-///
-/// Returns an error when the old index cannot be removed or the new one created.
 pub fn recreate_content_on_disk(dir: &Path) -> Result<Index> {
     let index = recreate(dir, build_content_schema)?;
     register_body_tokenizer(&index);
@@ -392,10 +357,6 @@ pub fn is_content_state_synced(dir: &Path) -> bool {
 }
 
 /// Records that the content state matches the content index in `dir`.
-///
-/// # Errors
-///
-/// Returns an error when the marker file cannot be written.
 pub fn mark_content_state_synced(dir: &Path) -> Result<()> {
     let marker = content_state_sync_marker(dir);
     if marker.exists() {
@@ -417,7 +378,7 @@ fn content_state_sync_marker(dir: &Path) -> std::path::PathBuf {
 /// outside the folders it keeps and leaves the documents behind) and that
 /// function clears this marker. A "done once" flag without that coupling would
 /// suppress the repair precisely when it became necessary again.
-pub fn is_unreferenced_pruned(dir: &Path) -> bool {
+pub(crate) fn is_unreferenced_pruned(dir: &Path) -> bool {
     unreferenced_prune_marker(dir).exists()
 }
 
@@ -432,7 +393,7 @@ pub(crate) fn mark_unreferenced_pruned(dir: &Path) -> Result<()> {
 
 /// Called when content state is cleared: the documents it abandons must be
 /// swept again.
-pub fn clear_unreferenced_pruned(dir: &Path) {
+pub(crate) fn clear_unreferenced_pruned(dir: &Path) {
     let _ = std::fs::remove_file(unreferenced_prune_marker(dir));
 }
 
@@ -453,21 +414,11 @@ fn recreate(dir: &Path, build_schema: fn() -> Schema) -> Result<Index> {
 }
 
 /// A writer for the changes the watcher hears, and for the content index.
-///
-/// # Errors
-///
-/// Returns an error when the writer cannot be created, as when another process holds the
-/// index lock.
-pub fn background_writer(index: &Index) -> Result<IndexWriter<TantivyDocument>> {
+pub(crate) fn background_writer(index: &Index) -> Result<IndexWriter<TantivyDocument>> {
     low_impact_writer(index, BACKGROUND_WRITER_BYTES)
 }
 
 /// A writer with the memory budget of a full walk.
-///
-/// # Errors
-///
-/// Returns an error when the writer cannot be created, as when another process holds the
-/// index lock.
 pub fn bulk_writer(index: &Index) -> Result<IndexWriter<TantivyDocument>> {
     let budget = if crate::settings::low_memory_machine() {
         LOW_MEMORY_BULK_WRITER_BYTES
@@ -480,10 +431,6 @@ pub fn bulk_writer(index: &Index) -> Result<IndexWriter<TantivyDocument>> {
 /// Deletes every document of either index but those of the folders `kept` and
 /// below, including those `writer` has not committed, which its own
 /// `delete_all_documents` leaves.
-///
-/// # Errors
-///
-/// Returns an error when the writer refuses the deletion.
 pub(crate) fn delete_all_except(
     writer: &IndexWriter<TantivyDocument>,
     path: Field,
@@ -511,10 +458,6 @@ pub(crate) fn delete_all_except(
 /// appear and rewrites the same documents again in each larger merge, and one
 /// merge at the end writes them once and leaves the single segment a cold
 /// query reads fastest.
-///
-/// # Errors
-///
-/// Returns an error when the segments cannot be listed or a merge fails.
 pub fn merge_into_one_segment(mut writer: IndexWriter<TantivyDocument>) -> Result<()> {
     let segments = writer.index().searchable_segment_ids()?;
     if segments.len() > 1 {
@@ -546,7 +489,7 @@ fn low_impact_writer(index: &Index, memory_budget: usize) -> Result<IndexWriter<
 /// deletes: the daemon's largest segments carry many dead documents. Each merge
 /// rewrites the whole index, so it waits until a tenth has changed, which keeps
 /// merge writes a small share of what the edits themselves write.
-pub fn worth_compacting(segments: &[(u32, u32)]) -> bool {
+pub(crate) fn worth_compacting(segments: &[(u32, u32)]) -> bool {
     let total: u64 = segments.iter().map(|&(docs, _)| u64::from(docs)).sum();
     let Some(&(largest, _)) = segments.iter().max_by_key(|&&(docs, _)| docs) else {
         return false;

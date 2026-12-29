@@ -11,8 +11,9 @@ use tantivy::{IndexWriter, TantivyDocument, Term};
 
 mod scope;
 pub(crate) use scope::is_hidden;
+pub(crate) use scope::repo_ignored;
 pub(crate) use scope::work_tree_root;
-pub use scope::{Scope, repo_ignored, seed_user_ignore, write_effective_ignore};
+pub use scope::{Scope, seed_user_ignore, write_effective_ignore};
 
 const STATE_FLUSH_ROWS: usize = 2048;
 /// Paths read from each side per page when a pass compares the disk with the
@@ -86,7 +87,7 @@ pub(crate) fn add_name_only(
 }
 
 /// The day (since the epoch, UTC) a modification time falls on.
-pub fn mtime_day(mtime_secs: i64) -> u64 {
+pub(crate) fn mtime_day(mtime_secs: i64) -> u64 {
     u64::try_from(mtime_secs.div_euclid(86_400)).unwrap_or(0)
 }
 
@@ -94,19 +95,19 @@ pub fn mtime_day(mtime_secs: i64) -> u64 {
 /// changed on another day than the one its document records. A name document
 /// holds the name, the folders, the type and the day of the last change, so a
 /// file saved again the same day keeps it and costs the name index nothing.
-pub fn name_doc_stale(recorded: Option<(i64, u64)>, mtime: i64) -> bool {
+pub(crate) fn name_doc_stale(recorded: Option<(i64, u64)>, mtime: i64) -> bool {
     recorded.is_none_or(|(old, _)| mtime_day(old) != mtime_day(mtime))
 }
 
 /// Drop any document for `path` (the `path` field is a single raw token).
-pub fn delete_path(writer: &IndexWriter, f: &Fields, path: &Path) {
+pub(crate) fn delete_path(writer: &IndexWriter, f: &Fields, path: &Path) {
     writer.delete_term(path_term(f.path, path));
 }
 
 /// Drop the document for `path` and, when it was a folder, every document
 /// under it: each carries a `dir` term for every folder above it, so one term
 /// delete covers the tree without reading it.
-pub fn delete_tree(writer: &IndexWriter, f: &Fields, path: &Path) {
+pub(crate) fn delete_tree(writer: &IndexWriter, f: &Fields, path: &Path) {
     delete_path(writer, f, path);
     writer.delete_term(Term::from_field_text(f.dir, &path.to_string_lossy()));
 }
@@ -126,7 +127,7 @@ pub(crate) fn upsert_path(
 
 /// The term a document is keyed by in either index: its path as text.
 #[must_use]
-pub fn path_term(field: tantivy::schema::Field, path: &Path) -> Term {
+pub(crate) fn path_term(field: tantivy::schema::Field, path: &Path) -> Term {
     Term::from_field_text(field, &path.to_string_lossy())
 }
 
@@ -145,7 +146,7 @@ pub(crate) enum Unrecorded {
 /// demands a Tantivy commit, `state_changed` a state persist + content
 /// backfill.
 #[derive(Clone, Copy, Default)]
-pub struct ReconcileOutcome {
+pub(crate) struct ReconcileOutcome {
     pub index_changed: bool,
     pub state_changed: bool,
     /// A folder the walk could not read for a reason other than permission:
@@ -164,7 +165,7 @@ impl ReconcileOutcome {
         self.index_changed || self.state_changed
     }
 
-    pub fn absorb(&mut self, other: ReconcileOutcome) {
+    pub(crate) fn absorb(&mut self, other: ReconcileOutcome) {
         self.index_changed |= other.index_changed;
         self.state_changed |= other.state_changed;
         self.unread |= other.unread;
@@ -254,11 +255,6 @@ pub fn visible_dirs(root: &Path) -> Vec<PathBuf> {
 /// Reconcile the index with the filesystem against the `state` cache: index names
 /// for new/changed entries, drop vanished ones, and skip unchanged ones entirely.
 /// The content pass reads what changed from the catalogue, in bounded batches.
-///
-/// # Errors
-///
-/// Returns an error when the catalogue cannot be read or written, or the index cannot be
-/// committed.
 pub fn sync(writer: &mut IndexWriter, roots: &[PathBuf], state: &mut State) -> Result<SyncOutcome> {
     let f = crate::index::fields(writer.index())?;
     let unrecorded = if writer.index().searchable_segment_metas()?.is_empty() {

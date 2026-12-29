@@ -23,14 +23,14 @@ pub struct Source {
 }
 
 impl Source {
-    pub fn retained_when_unavailable(&self) -> bool {
+    pub(crate) fn retained_when_unavailable(&self) -> bool {
         self.removable || self.network
     }
 
     /// Whether its directory exists and is non-empty. An unplugged disk or an
     /// unmounted share reads as empty or gone: its catalogue is kept, not
     /// scanned again.
-    pub fn is_available(&self) -> bool {
+    pub(crate) fn is_available(&self) -> bool {
         std::fs::read_dir(&self.path).is_ok_and(|mut entries| entries.next().is_some())
     }
 
@@ -81,7 +81,7 @@ impl Sources {
     /// The source owning `path` (longest matching prefix). A path with a `..`
     /// component has none: `starts_with` compares components without resolving
     /// them, so `<source>/..` would pass for the folder above the source.
-    pub fn owner(&self, path: &Path) -> Option<&Source> {
+    pub(crate) fn owner(&self, path: &Path) -> Option<&Source> {
         if path.components().any(|part| part == Component::ParentDir) {
             return None;
         }
@@ -132,7 +132,7 @@ impl Sources {
     /// of one file finds the same rows; otherwise as spelled, for a file
     /// anywhere or one whose source is gone. `None` when relative or holding
     /// `..`.
-    pub fn client_row_key(&self, path: &Path) -> Option<PathBuf> {
+    pub(crate) fn client_row_key(&self, path: &Path) -> Option<PathBuf> {
         self.resolved_client_path(path)
             .or_else(|| normalized_client_path(path))
     }
@@ -155,7 +155,7 @@ pub fn available() -> Vec<&'static Source> {
 
 /// Extraction policy `(content, metadata)` for the source owning `path`; both
 /// default to on for a path under no configured source.
-pub fn policy_for(path: &Path) -> (bool, bool) {
+pub(crate) fn policy_for(path: &Path) -> (bool, bool) {
     if settings::names_only() {
         return (false, false);
     }
@@ -171,7 +171,7 @@ pub fn policy_for(path: &Path) -> (bool, bool) {
 
 /// Display name of the source owning `path` (empty if none). Stored on the doc
 /// so a hit can report which device it lives on, even while offline.
-pub fn name_of(path: &Path) -> String {
+pub(crate) fn name_of(path: &Path) -> String {
     configured()
         .owner(path)
         .map(|s| s.name.clone())

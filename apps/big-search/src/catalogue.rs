@@ -13,12 +13,13 @@ use std::time::Duration;
 mod changes;
 mod listing;
 mod rows;
-pub use changes::{Changes, MAX_LISTED};
-pub use listing::{CatalogueReader, ListOrder};
+pub(crate) use changes::{Changes, MAX_LISTED};
+pub use listing::CatalogueReader;
+pub(crate) use listing::ListOrder;
 use rows::{merge_scan_rows, write_pending};
 
 /// Namespace of the content-extraction state inside the shared state database.
-pub const CONTENT_NAMESPACE: &str = "content";
+pub(crate) const CONTENT_NAMESPACE: &str = "content";
 /// Namespace of the name-catalogue state inside the shared state database.
 pub const NAME_NAMESPACE: &str = "name";
 /// Namespace of the folders the watcher holds a watch on, so a start can watch
@@ -43,7 +44,7 @@ pub struct State {
 
 /// A difference a reconciliation pass found (see `State::scan_changes_after`).
 #[derive(Debug, PartialEq, Eq)]
-pub enum ScanChange {
+pub(crate) enum ScanChange {
     /// On disk with this `(mtime, size)`, which the catalogue records otherwise
     /// (`recorded`) or not at all.
     Seen {
@@ -64,10 +65,6 @@ enum PendingChange {
 
 impl State {
     /// The `namespace` rows of the state database at `db_path`.
-    ///
-    /// # Errors
-    ///
-    /// The database cannot be created, opened or given its schema.
     pub fn open(db_path: &Path, namespace: &str) -> Result<Self> {
         Ok(State {
             db_path: db_path.to_path_buf(),
@@ -83,10 +80,6 @@ impl State {
     }
 
     /// Whether `path` is recorded with exactly this mtime and size.
-    ///
-    /// # Errors
-    ///
-    /// The database cannot be read.
     pub fn unchanged(&self, path: &Path, mtime: i64, size: u64) -> Result<bool> {
         Ok(self.recorded(path)? == Some((mtime, size)))
     }
@@ -94,10 +87,6 @@ impl State {
     /// The mtime and size `path` is catalogued with, or `None` when it is not
     /// catalogued. One lookup answers both of the scanner's questions: is it
     /// unchanged, and is it known at all.
-    ///
-    /// # Errors
-    ///
-    /// The database cannot be read.
     pub fn recorded(&self, path: &Path) -> Result<Option<(i64, u64)>> {
         let path_key = key(path);
         match self.pending.get(&path_key).copied() {
@@ -124,10 +113,6 @@ impl State {
     /// Whether `path` is catalogued at all (any mtime/size). A catalogued path
     /// already has its name document indexed, so a metadata-only change must
     /// not rewrite the name index.
-    ///
-    /// # Errors
-    ///
-    /// The database cannot be read.
     pub fn contains(&self, path: &Path) -> Result<bool> {
         Ok(self.recorded(path)?.is_some())
     }
@@ -191,7 +176,7 @@ impl State {
 
     /// Forget `path` and every path under it. A folder moved away, to the trash
     /// included, is one event naming the folder and none for what it held.
-    pub fn remove_tree(&mut self, path: &Path) {
+    pub(crate) fn remove_tree(&mut self, path: &Path) {
         let path_key = key(path);
         let (low, high) = subtree_range(&path_key);
         self.pending
@@ -225,7 +210,7 @@ impl State {
 
     /// Number of not-yet-flushed row changes. The scanner uses this to keep the
     /// pending map bounded on machines with little memory.
-    pub fn pending_len(&self) -> usize {
+    pub(crate) fn pending_len(&self) -> usize {
         self.pending.len()
     }
 
@@ -506,10 +491,6 @@ impl State {
     /// Recorded `(path, mtime, size)` after `after`, sorted, pending changes
     /// included. Used by bounded catalogue passes instead of materializing the
     /// full catalogue: a page shorter than `limit` is the last one.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the catalogue database cannot be queried.
     pub fn entries_after(
         &self,
         after: Option<&str>,
@@ -581,10 +562,6 @@ impl State {
     }
 
     /// How many paths are catalogued, changes not yet persisted included.
-    ///
-    /// # Errors
-    ///
-    /// The database cannot be read.
     pub fn count(&self) -> Result<usize> {
         let mut count = if self.clear_before_persist {
             0usize
@@ -731,11 +708,7 @@ pub fn is_damage(error: &anyhow::Error) -> bool {
 
 /// Rename the state database at `db_path` to `*.damaged`, over an earlier one,
 /// and return its new path. No connection to it may be open.
-///
-/// # Errors
-///
-/// A file cannot be renamed.
-pub fn set_aside(db_path: &Path) -> Result<PathBuf> {
+pub(crate) fn set_aside(db_path: &Path) -> Result<PathBuf> {
     let aside = db_path.with_added_extension("damaged");
     let done_or_missing = |result: std::io::Result<()>| match result {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
@@ -812,7 +785,7 @@ fn db_size_to_u64(size: i64) -> u64 {
 }
 
 /// `(mtime_secs, size)` from already-fetched metadata; 0 for a time before 1970.
-pub fn meta_pair(m: &std::fs::Metadata) -> (i64, u64) {
+pub(crate) fn meta_pair(m: &std::fs::Metadata) -> (i64, u64) {
     (m.mtime().max(0), m.len())
 }
 

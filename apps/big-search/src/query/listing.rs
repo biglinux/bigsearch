@@ -68,10 +68,6 @@ pub fn count(reader: &IndexReader) -> u64 {
 
 /// Every cataloged path, sorted and deduped. `under` keeps only paths
 /// inside that directory (or equal to it); `limit` caps the output.
-///
-/// # Errors
-///
-/// Returns an error when the index cannot be read.
 pub fn list_paths(reader: &IndexReader, limit: usize, under: Option<&str>) -> Result<Vec<String>> {
     let searcher = reader.searcher();
     let f = fields(searcher.index())?;

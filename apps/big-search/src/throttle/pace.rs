@@ -182,7 +182,7 @@ fn pause_after(work: Duration, load: Load) -> Duration {
 /// time is spent waiting for a CPU, which harms nobody, and resting four times
 /// as long as that waiting would turn a half-minute batch into a two-minute
 /// pause.
-pub fn backfill_pace(work: Duration) -> (Load, Duration) {
+pub(crate) fn backfill_pace(work: Duration) -> (Load, Duration) {
     let cgroup = own_cgroup_dir();
     let own = |name: &str| {
         cgroup
@@ -215,7 +215,7 @@ static CPU_SAMPLE: Mutex<Option<(Instant, f64, f64)>> = Mutex::new(None);
 /// Start the window [`backfill_pace`] judges: what the others use while a batch
 /// runs. Measured from the previous batch, the first batch after a quiet spell
 /// would average minutes of idle machine and run flat out under load.
-pub fn begin_cpu_window() {
+pub(crate) fn begin_cpu_window() {
     let own = own_cgroup_dir();
     if let (Some(busy), Some(own)) = (
         machine_busy_seconds(),
@@ -310,7 +310,7 @@ pub(crate) fn on_battery() -> bool {
 /// Yield briefly before expensive background extraction when PSI reports
 /// contention. The finite wait preserves forward progress and never changes
 /// the user's preferences or the priority of the query/UI thread.
-pub fn yield_for_pressure() {
+pub(crate) fn yield_for_pressure() {
     let delay = {
         let mut sample = PRESSURE.lock().unwrap_or_else(|poison| poison.into_inner());
         if sample

@@ -6,10 +6,10 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 /// Most paths listed at once; past it the caller compares the whole catalogue.
-pub const MAX_LISTED: usize = 4096;
+pub(crate) const MAX_LISTED: usize = 4096;
 
 #[derive(Default)]
-pub struct Changes {
+pub(crate) struct Changes {
     /// Paths recorded or updated.
     pub set: Vec<PathBuf>,
     /// Paths dropped one by one.
@@ -50,7 +50,7 @@ impl Changes {
 
 impl State {
     /// What persists of the name catalogue changed since the last call.
-    pub fn take_changes(&mut self) -> Changes {
+    pub(crate) fn take_changes(&mut self) -> Changes {
         std::mem::take(&mut self.changes)
     }
 

@@ -10,14 +10,14 @@ use std::path::{Path, PathBuf};
 
 /// The mount a path lives on.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Mount {
+pub(crate) struct Mount {
     pub fstype: String,
     /// The mount source: a device node for a disk, `server:/share` for NFS.
     pub source: String,
 }
 
 /// The mount holding `path`, or `None` when the table cannot be read.
-pub fn mount_for(path: &Path) -> Option<Mount> {
+pub(crate) fn mount_for(path: &Path) -> Option<Mount> {
     let path = std::fs::canonicalize(path).ok()?;
     let table = std::fs::read("/proc/self/mountinfo").ok()?;
     innermost(&table, &path)
@@ -95,9 +95,6 @@ pub struct MountTable {
 }
 
 impl MountTable {
-    /// # Errors
-    ///
-    /// `/proc/self/mountinfo` cannot be opened.
     pub fn open() -> std::io::Result<Self> {
         Ok(Self {
             file: std::fs::File::open("/proc/self/mountinfo")?,
@@ -105,10 +102,6 @@ impl MountTable {
     }
 
     /// The mounts now, as mount point and mount id, sorted.
-    ///
-    /// # Errors
-    ///
-    /// The table cannot be read.
     pub fn points(&mut self) -> std::io::Result<Vec<(PathBuf, u64)>> {
         use std::io::{Read, Seek};
         let mut table = Vec::new();
@@ -130,10 +123,6 @@ impl MountTable {
 
     /// Block until something is mounted or unmounted: the kernel raises
     /// `POLLPRI` on the table, so the wait costs nothing.
-    ///
-    /// # Errors
-    ///
-    /// `poll` fails for a reason other than a signal.
     pub fn wait(&self) -> std::io::Result<()> {
         use std::os::fd::AsRawFd;
         let mut table = libc::pollfd {
@@ -225,7 +214,7 @@ fn unescape_octal(field: &[u8]) -> Vec<u8> {
 /// Filesystem UUID and label of a block device, from the names udev gives it
 /// under `/dev/disk/by-uuid` and `/dev/disk/by-label`. `None` for either when
 /// the source is not a device node or udev has no such name for it.
-pub fn uuid_label(source: &str) -> (Option<String>, Option<String>) {
+pub(crate) fn uuid_label(source: &str) -> (Option<String>, Option<String>) {
     let Ok(device) = std::fs::canonicalize(source) else {
         return (None, None);
     };

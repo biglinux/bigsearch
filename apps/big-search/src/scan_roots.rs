@@ -55,7 +55,7 @@ pub(crate) fn resolved(path: &Path) -> PathBuf {
 /// follows symlinks, so deep links and loops are left alone. Only top-level links
 /// under a configured root are evaluated, and the target policy decides which
 /// local personal directories are added as real scan roots.
-pub fn resolve_roots_with_policy(
+pub(crate) fn resolve_roots_with_policy(
     base: &[PathBuf],
     follow: bool,
     policy: SymlinkPolicy,

@@ -5,8 +5,9 @@
 
 mod pace;
 
+pub use pace::Load;
 pub(crate) use pace::on_battery;
-pub use pace::{Load, backfill_pace, begin_cpu_window, yield_for_pressure};
+pub(crate) use pace::{backfill_pace, begin_cpu_window, yield_for_pressure};
 use std::io::Write as _;
 
 /// `struct sched_attr` as of Linux 5.3 (`SCHED_ATTR_SIZE_VER1`): libc's lacks
@@ -141,10 +142,6 @@ fn lower_policy_unclamped(refused: &std::io::Error, report: bool) {
 /// return what it returns, so the threads `start` spawns take the indexer's
 /// class while the caller keeps its own: an unprivileged thread cannot raise
 /// its nice value back once lowered.
-///
-/// # Errors
-///
-/// Returns an error when the thread cannot be spawned.
 pub fn spawn_lowered<T: Send>(start: impl FnOnce() -> T + Send) -> std::io::Result<T> {
     std::thread::scope(|scope| {
         let starter = std::thread::Builder::new().spawn_scoped(scope, || {

@@ -118,7 +118,7 @@ fn tokenize(text: &str) -> Vec<Token> {
 /// The cursor is a byte offset because most bodies are mostly ASCII: an ASCII
 /// separator or letter is decided from its byte, and a word is copied into the
 /// token as one slice.
-pub struct CjkTokenStream<'a> {
+pub(crate) struct CjkTokenStream<'a> {
     /// The text composed as [`crate::fold::compose`] says: a decomposed
     /// Hangul syllable or halfwidth kana must be one character before it can
     /// be part of a bigram. Offsets point into this text.
@@ -269,7 +269,7 @@ impl TokenStream for CjkTokenStream<'_> {
 /// A query of two characters or more asks for bigrams only: a unigram clause
 /// would add nothing the bigrams do not already require.
 #[derive(Clone)]
-pub struct CjkFriendlyTokenizer {
+pub(crate) struct CjkFriendlyTokenizer {
     pub unigrams: bool,
 }
 
