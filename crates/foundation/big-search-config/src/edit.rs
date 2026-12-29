@@ -4,7 +4,9 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::{Preset, SourceEntry, home_dir, parse, path, text_at};
+use crate::{
+    Defaults, Preset, SourceEntry, apply_preset_in_memory, home_dir, parse, path, text_at,
+};
 
 /// Write one preset's whole set of values.
 ///
@@ -12,12 +14,35 @@ use crate::{Preset, SourceEntry, home_dir, parse, path, text_at};
 ///
 /// When the file cannot be written.
 pub fn apply_preset(preset: Preset) -> io::Result<()> {
-    let values = preset.values();
+    let values = preset_values(preset);
     let pairs: Vec<(&str, &str)> = values
         .iter()
         .map(|(key, literal)| (*key, literal.as_str()))
         .collect();
     set_defaults(&pairs)
+}
+
+/// The keys [`apply_preset_in_memory`] sets for `preset`, as the file writes them.
+pub(crate) fn preset_values(preset: Preset) -> Vec<(&'static str, String)> {
+    let mut defaults = Defaults::default();
+    apply_preset_in_memory(&mut defaults, preset);
+    let mode = string_literal(defaults.content_index_mode.as_str());
+    let mut values = vec![
+        ("names_only", defaults.names_only.to_string()),
+        ("content", defaults.content.to_string()),
+        ("metadata", defaults.metadata.to_string()),
+        ("content_index_mode", mode),
+        ("extract_max_mb", defaults.extract_max_mb.to_string()),
+    ];
+    if preset != Preset::NamesOnly {
+        values.extend([
+            ("text_max_mb", defaults.text_max_mb.to_string()),
+            ("office_max_mb", defaults.office_max_mb.to_string()),
+            ("pdf_max_mb", defaults.pdf_max_mb.to_string()),
+            ("pdf_timeout_secs", defaults.pdf_timeout_secs.to_string()),
+        ]);
+    }
+    values
 }
 
 /// Set keys in `[defaults]`, leaving the rest of the file as it was.

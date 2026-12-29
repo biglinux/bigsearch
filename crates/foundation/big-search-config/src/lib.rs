@@ -545,54 +545,6 @@ impl Preset {
     pub const fn all() -> [Self; 4] {
         [Self::NamesOnly, Self::Light, Self::Balanced, Self::Complete]
     }
-
-    /// The values this preset writes.
-    #[must_use]
-    fn values(self) -> Vec<(&'static str, String)> {
-        let text = |value: &str| string_literal(value);
-        match self {
-            Self::NamesOnly => vec![
-                ("names_only", "true".to_owned()),
-                ("content", "false".to_owned()),
-                ("metadata", "false".to_owned()),
-                ("content_index_mode", text("basic")),
-                ("extract_max_mb", "0".to_owned()),
-            ],
-            Self::Light => vec![
-                ("names_only", "false".to_owned()),
-                ("content", "true".to_owned()),
-                ("metadata", "true".to_owned()),
-                ("content_index_mode", text("basic")),
-                ("extract_max_mb", "4".to_owned()),
-                ("text_max_mb", "0".to_owned()),
-                ("office_max_mb", "64".to_owned()),
-                ("pdf_max_mb", "0".to_owned()),
-                ("pdf_timeout_secs", "5".to_owned()),
-            ],
-            Self::Balanced => vec![
-                ("names_only", "false".to_owned()),
-                ("content", "true".to_owned()),
-                ("metadata", "true".to_owned()),
-                ("content_index_mode", text("auto")),
-                ("extract_max_mb", "0".to_owned()),
-                ("text_max_mb", "0".to_owned()),
-                ("office_max_mb", "0".to_owned()),
-                ("pdf_max_mb", "0".to_owned()),
-                ("pdf_timeout_secs", "5".to_owned()),
-            ],
-            Self::Complete => vec![
-                ("names_only", "false".to_owned()),
-                ("content", "true".to_owned()),
-                ("metadata", "true".to_owned()),
-                ("content_index_mode", text("freqs")),
-                ("extract_max_mb", "32".to_owned()),
-                ("text_max_mb", "0".to_owned()),
-                ("office_max_mb", "512".to_owned()),
-                ("pdf_max_mb", "0".to_owned()),
-                ("pdf_timeout_secs", "10".to_owned()),
-            ],
-        }
-    }
 }
 
 /// Which preset these settings are, or `None` when they are somebody's own
@@ -623,26 +575,30 @@ fn distinguishing(defaults: &Defaults) -> (bool, ContentIndexMode, u64, u64, u64
     )
 }
 
-/// Apply a preset to a settings value in memory, the same way writing it to the
-/// file would, so a settings window needs no second copy of the values.
+/// Apply a preset to settings in memory, as [`apply_preset`] does to the file.
 pub fn apply_preset_in_memory(defaults: &mut Defaults, preset: Preset) {
-    for (key, literal) in preset.values() {
-        match key {
-            "names_only" => defaults.names_only = literal == "true",
-            "content" => defaults.content = literal == "true",
-            "metadata" => defaults.metadata = literal == "true",
-            "content_index_mode" => {
-                defaults.content_index_mode =
-                    ContentIndexMode::parse(literal.trim_matches('"')).unwrap_or_default();
-            }
-            "extract_max_mb" => defaults.extract_max_mb = literal.parse().unwrap_or_default(),
-            "text_max_mb" => defaults.text_max_mb = literal.parse().unwrap_or_default(),
-            "office_max_mb" => defaults.office_max_mb = literal.parse().unwrap_or_default(),
-            "pdf_max_mb" => defaults.pdf_max_mb = literal.parse().unwrap_or_default(),
-            "pdf_timeout_secs" => defaults.pdf_timeout_secs = literal.parse().unwrap_or_default(),
-            _ => {}
-        }
-    }
+    let (names_only, content_index_mode, extract_max_mb) = match preset {
+        Preset::NamesOnly => (true, ContentIndexMode::Basic, 0),
+        Preset::Light => (false, ContentIndexMode::Basic, 4),
+        Preset::Balanced => (false, ContentIndexMode::Auto, 0),
+        Preset::Complete => (false, ContentIndexMode::Freqs, 32),
+    };
+    defaults.names_only = names_only;
+    defaults.content = !names_only;
+    defaults.metadata = !names_only;
+    defaults.content_index_mode = content_index_mode;
+    defaults.extract_max_mb = extract_max_mb;
+    let (office_max_mb, pdf_timeout_secs) = match preset {
+        // The limits on contents stay for the day contents are read again.
+        Preset::NamesOnly => return,
+        Preset::Light => (64, 5),
+        Preset::Balanced => (0, 5),
+        Preset::Complete => (512, 10),
+    };
+    defaults.text_max_mb = 0;
+    defaults.office_max_mb = office_max_mb;
+    defaults.pdf_max_mb = 0;
+    defaults.pdf_timeout_secs = pdf_timeout_secs;
 }
 
 #[cfg(test)]

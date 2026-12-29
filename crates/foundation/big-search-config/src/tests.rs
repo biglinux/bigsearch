@@ -25,6 +25,30 @@ fn every_preset_recognizes_its_own_values() {
     }
 }
 
+/// The file and a settings window say the same of a preset, over any values.
+#[test]
+fn preset_written_as_applied() {
+    let custom = Defaults {
+        extract_max_mb: 7,
+        text_max_mb: 7,
+        office_max_mb: 7,
+        pdf_max_mb: 7,
+        pdf_timeout_secs: 7,
+        ..Defaults::default()
+    };
+    let written = "[defaults]\nextract_max_mb = 7\ntext_max_mb = 7\noffice_max_mb = 7\n\
+                   pdf_max_mb = 7\npdf_timeout_secs = 7\n";
+    for preset in Preset::all() {
+        let mut lines: Vec<String> = written.lines().map(String::from).collect();
+        let values = preset_values(preset);
+        let pairs: Vec<(&str, &str)> = values.iter().map(|(key, v)| (*key, v.as_str())).collect();
+        set_table_values(&mut lines, "[defaults]", &pairs).unwrap();
+        let mut applied = custom.clone();
+        apply_preset_in_memory(&mut applied, preset);
+        assert_eq!(read_text(&lines.join("\n")).defaults, applied, "{preset:?}");
+    }
+}
+
 #[test]
 fn custom_values_read_as_mixture() {
     let defaults = Defaults {
