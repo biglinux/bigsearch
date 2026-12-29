@@ -94,8 +94,8 @@ included, 1 on an error and 2 on a command line it does not understand.
 Without the service, searches read the index directly.
 
 Plain text is read as UTF-8, UTF-16 or, for the languages of Western Europe,
-Windows-1252 and Latin-1. A text file in another old encoding, such as KOI8-R or
-Shift JIS, is found by its name only.
+Windows-1252 and Latin-1. In a file of any other old encoding, such as
+Windows-1250 or KOI8-R, only words written in plain A to Z are found.
 
 The service hears files as they change, and at its start finds those created,
 renamed or deleted while it was stopped. A file edited in place while it was

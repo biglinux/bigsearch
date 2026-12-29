@@ -1,6 +1,6 @@
 //! The text of an RTF document and the title its `{\info{\title …}}` declares. `\'e9`
-//! is a byte of the document's ANSI code page, read as Windows-1252, the common one;
-//! `\u233` is a Unicode character, followed by `\ucN` fallback characters to drop.
+//! is a byte of the document's code page, of which only Windows-1252 is read; `\u233` is
+//! a Unicode character, followed by `\ucN` fallback characters to drop.
 //!
 //! Groups that are not text (fonts, styles, pictures, embedded objects, every `{\* …}`
 //! destination) are skipped whole.
@@ -130,6 +130,8 @@ struct RtfReader {
     past_cap: Group,
     /// Fallback characters still to drop after a `\u`.
     pending_skip: usize,
+    /// `\ansicpg` named a code page other than Windows-1252.
+    unread_code_page: bool,
 }
 
 impl Default for RtfReader {
@@ -142,6 +144,7 @@ impl Default for RtfReader {
             uncounted: 0,
             past_cap: GROUP_START,
             pending_skip: 0,
+            unread_code_page: false,
         }
     }
 }
@@ -168,13 +171,17 @@ impl RtfReader {
     fn control(&mut self, rest: &[u8]) -> usize {
         match rest.first() {
             Some(b'\'') => {
-                // `\'hh`: one byte in Windows-1252.
+                // `\'hh`: one byte in the document's code page.
                 let byte = rest
                     .get(1..3)
                     .and_then(|hex| std::str::from_utf8(hex).ok())
                     .and_then(|hex| u8::from_str_radix(hex, 16).ok());
                 if let Some(byte) = byte {
-                    self.push_unless_fallback(windows_1252(byte));
+                    self.push_unless_fallback(if self.unread_code_page && !byte.is_ascii() {
+                        char::REPLACEMENT_CHARACTER
+                    } else {
+                        windows_1252(byte)
+                    });
                 }
                 3
             }
@@ -243,6 +250,7 @@ impl RtfReader {
                     self.pending_skip = self.group.fallback;
                 }
             }
+            "ansicpg" => self.unread_code_page = number.is_some_and(|page| page != 1252),
             "title" => self.group.title = true,
             "info" => self.group.skip = true,
             w if SKIPPED.contains(&w) => self.group.skip = true,
@@ -320,6 +328,12 @@ Aos onze dias, \u8220?reuni\u227?o\u8221? \endash  pauta\tab item\par
         rtf.extend_from_slice(br"after}");
         let (text, _) = rtf_text(&rtf).expect("text");
         assert_eq!(text, "after");
+    }
+
+    #[test]
+    fn rtf_of_another_code_page() {
+        let (text, _) = rtf_text(br"{\rtf1\ansi\ansicpg1251 \'cf\'f0 abc \u1055?}").expect("text");
+        assert_eq!(text, "\u{fffd}\u{fffd} abc П");
     }
 
     #[test]

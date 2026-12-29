@@ -169,7 +169,7 @@ fn text_file_and_binary_reject() {
     assert!(content(&unknown).is_none());
 }
 
-/// The bytes as Python's codecs write each text.
+/// The bytes are those Python's codecs write for each text.
 #[test]
 fn old_encodings_of_plain_text() {
     let dir = temporary_extract_dir("encodings");
@@ -183,15 +183,27 @@ fn old_encodings_of_plain_text() {
         (b"Le chef-d'\x9cuvre \x96 10 \x80", "Le chef-d'œuvre – 10 €"),
         (b"\xff\xfeA\0\xe7\0\xe3\0o\0", "Ação"),
         (b"\xfe\xff\0A\0\xe7\0\xe3\0o", "Ação"),
+        // An accented capital and the quote after it are also one UTF-8 character.
+        (b"\x93JOS\xc9\x94 e \xabCAF\xc9\xbb", "“JOSÉ” e «CAFÉ»"),
+        (b"\x97\x97\x97\x97\x97\x97 n\xe3o", "—————— não"),
         // One byte cut off leaves the rest of a UTF-8 text as it is.
-        (b"A\xc3\xa7\xc3\xa3o e gest\xc3", "Ação e gestÃ"),
+        (
+            b"Jos\xc3\xa9 Ant\xc3\xb4nio gest\xc3",
+            "José Antônio gest\u{fffd}",
+        ),
     ] {
         assert_eq!(read(bytes), text);
     }
-    // KOI8-R for a Russian greeting: as Windows-1252 it would index the word "ðÒÉ×ÅÔ".
-    let russian = read(b"\xf0\xd2\xc9\xd7\xc5\xd4 abc");
-    assert!(russian.contains("abc"), "{russian}");
-    assert!(!russian.contains(|c: char| c.is_alphabetic() && !c.is_ascii()));
+    // "Привет, мир" in Windows-1251 and KOI8-R, under more markup than text.
+    for greeting in [
+        &b"\xcf\xf0\xe8\xe2\xe5\xf2, \xec\xe8\xf0"[..],
+        b"\xf0\xd2\xc9\xd7\xc5\xd4, \xcd\xc9\xd2",
+    ] {
+        let page = [b"<p class=\"greeting\">".as_slice(), greeting, b"</p>"].concat();
+        let text = read(&page);
+        assert!(text.contains("greeting"), "{text}");
+        assert!(!text.contains(|c: char| c.is_alphabetic() && !c.is_ascii()));
+    }
 }
 
 /// A document of each kind that says "zebra" and takes a little over 1 MiB, with the

@@ -2,6 +2,7 @@
 //! Subject, From, To and Date headers as lines, then the plain-text part of the body,
 //! or the HTML part read as text. Attachments are left out.
 use super::decode::{undeclared, windows_1252};
+use super::lossy_utf8;
 
 /// Nested `multipart/*` levels read, against a message built to recurse.
 const MAX_DEPTH: usize = 6;
@@ -21,7 +22,8 @@ pub fn mail_text(bytes: &[u8]) -> Option<(String, Option<String>)> {
     let message: String = bytes.iter().map(|&b| char::from(b)).collect();
     let message = message.replace("\r\n", "\n");
     let (headers, body) = split_message(&message);
-    let header = |name: &str| header_value(headers, name).map(|v| decode_words(&raw_text(&v)));
+    let header =
+        |name: &str| header_value(headers, name).map(|v| decode_words(&undeclared(bytes_of(&v))));
     let subject = header("subject").filter(|s| !s.trim().is_empty());
     let mut text = String::new();
     for (label, name) in INDEXED_HEADERS {
@@ -162,13 +164,7 @@ fn bytes_of(latin1: &str) -> Vec<u8> {
         .collect()
 }
 
-/// Many clients write a header in raw UTF-8.
-fn raw_text(latin1: &str) -> String {
-    String::from_utf8(bytes_of(latin1)).unwrap_or_else(|_| latin1.to_owned())
-}
-
-/// The charsets of Western Europe are read as Windows-1252, any other as text that names
-/// none.
+/// Text of a charset this does not read keeps its ASCII words.
 fn decode_charset(bytes: Vec<u8>, charset: &str) -> String {
     let charset = charset.to_ascii_lowercase();
     if ["8859-1", "8859-15", "1252", "latin1"]
@@ -176,8 +172,10 @@ fn decode_charset(bytes: Vec<u8>, charset: &str) -> String {
         .any(|western| charset.ends_with(western))
     {
         bytes.into_iter().map(windows_1252).collect()
-    } else {
+    } else if ["", "us-ascii", "utf-8"].contains(&charset.as_str()) {
         undeclared(bytes)
+    } else {
+        lossy_utf8(bytes)
     }
 }
 
@@ -319,6 +317,8 @@ Content-Transfer-Encoding: base64\r\n\r\nJVBERi0=\r\n--b1--\r\n";
             let (text, _) = mail_text(&eml).expect("text");
             assert!(text.contains("Le chef-d'œuvre"), "{charset}: {text}");
         }
+        let polish = b"Content-Type: text/plain; charset=iso-8859-2\n\nStrona gb\xf3wna\n";
+        assert!(!mail_text(polish).expect("text").0.contains('ó'));
     }
 
     /// RFC 2046, section 5.1: a part may have no headers, and is then plain text.

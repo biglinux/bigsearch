@@ -165,9 +165,10 @@ Every indexed file may have been written by someone else.
   can be replaced by a FIFO, which would block a worker forever, so it checks the
   descriptor. It also leaves alone a file another program holds a lease on.
 - The first bytes choose the reader, then the extension.
-- Text that is not UTF-8 is UTF-16 by its first bytes, or Windows-1252 while ASCII
-  letters outnumber the other bytes (`extract/decode.rs`). Any other encoding is
-  not guessed: a wrong guess indexes words nobody wrote.
+- Text that is not UTF-8 is UTF-16 by its first bytes, or Windows-1252 while its
+  other bytes come one or two at a time (`extract/decode.rs`). Longer runs are the
+  words of another script, which is not guessed: a wrong guess indexes words nobody
+  wrote.
 - Text kept per file is capped (`extract_max_mb`), and so are an archive's
   size, entries, decompressed parts and total markup, a mail's nesting, an RTF's
   groups and an EPUB's chapters.

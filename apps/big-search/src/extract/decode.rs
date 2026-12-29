@@ -30,24 +30,35 @@ pub(super) fn utf16(bytes: &[u8]) -> Option<String> {
     )
 }
 
-/// UTF-8 text. Bytes that are none read as Windows-1252 while ASCII letters outnumber
-/// them, as they do in Western Europe's languages; in another script's old encoding
-/// they would index words nobody wrote, so there each becomes U+FFFD.
+/// UTF-8 text, or Windows-1252 where [`reads_as_western`]. In anything else each stray
+/// byte becomes U+FFFD, since a wrong guess would index words nobody wrote.
 pub(super) fn undeclared(bytes: Vec<u8>) -> String {
-    let error = match String::from_utf8(bytes) {
-        Ok(text) => return text,
-        Err(error) => error,
-    };
-    let bytes = error.as_bytes();
-    let letters = bytes.iter().filter(|b| b.is_ascii_alphabetic()).count();
-    let beyond_ascii = bytes.iter().filter(|b| !b.is_ascii()).count();
-    if beyond_ascii >= letters {
-        return error.into_utf8_lossy();
+    match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) if reads_as_western(error.as_bytes()) => {
+            error.as_bytes().iter().copied().map(windows_1252).collect()
+        }
+        Err(error) => error.into_utf8_lossy(),
     }
-    let mut text = String::with_capacity(bytes.len());
+}
+
+/// Whether text that is not UTF-8 looks like a language of Western Europe, whose accented
+/// letters come one or two at a time. Another script's letters come in longer runs, and a
+/// damaged UTF-8 text has more whole characters than stray bytes.
+fn reads_as_western(bytes: &[u8]) -> bool {
+    let (mut whole, mut stray) = (0, 0);
     for chunk in bytes.utf8_chunks() {
-        text.push_str(chunk.valid());
-        text.extend(chunk.invalid().iter().copied().map(windows_1252));
+        whole += chunk.valid().chars().filter(|c| !c.is_ascii()).count();
+        stray += chunk.invalid().len();
     }
-    text
+    let (mut in_long, mut in_short) = (0, 0);
+    for run in bytes.split(u8::is_ascii) {
+        if run.len() <= 2 {
+            in_short += run.len();
+        } else if run.iter().any(|byte| *byte != run[0]) {
+            // One byte repeated is a drawn line, of any encoding.
+            in_long += run.len();
+        }
+    }
+    whole <= stray && in_long <= in_short
 }
