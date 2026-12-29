@@ -421,7 +421,7 @@ fn unknown_options_named() {
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&data).unwrap();
     for (args, option) in [
-        (&["invoice", "--limt", "5"][..], "--limt"),
+        (&["invoice", "--limits", "5"][..], "--limits"),
         (&["content", "invoice", "-x"], "-x"),
         (&["list", "--ext", "pdf"], "--ext"),
         (&["count", "-n", "3"], "-n"),

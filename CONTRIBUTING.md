@@ -14,29 +14,30 @@ file names and contents you would not want public.
 ## Building and testing
 
 You need Rust 1.100.0 (rustup picks it up from `rust-toolchain.toml`), SQLite 3,
-poppler and shared-mime-info.
+pkgconf, gettext, poppler, antiword and shared-mime-info.
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-features
+scripts/check.py
 ```
 
 The integration tests start real daemons in temporary directories; they need
-no running session and touch nothing under your home.
+no running session and touch nothing under your home. The tests of earlier
+versions need a disk with reflinks (Btrfs, XFS) and pass without running on any
+other, unless `HISTORY_TESTS_REQUIRED` is set.
 
-CI runs the three commands above, and the tests of earlier versions once more on
-a Btrfs disk: on a disk without reflinks they pass without running, unless
-`HISTORY_TESTS_REQUIRED` is set. The checks below run by hand before a pull request.
+CI runs the same four commands. `scripts/check.py` covers what the compiler does
+not and names the tool that is missing. It reads three files that hold limits a
+change may not pass without saying why:
 
-Three files at the root hold limits a change may not pass without saying why:
-
-- `deny.toml`: `cargo deny check` (advisories, licenses, sources).
+- `deny.toml`: advisories, licenses and sources of the dependencies.
 - `approved-crates.txt`: every crate name `Cargo.lock` may hold. A new name is
   checked on crates.io (owner, repository, a typo of a known crate) before it
   joins the list.
-- `systemd-exposure.json`: the highest `systemd-analyze security --offline=yes`
-  score each unit may reach.
+- `systemd-exposure.json`: the highest `systemd-analyze --user security
+  --offline=yes` score each unit may reach.
 
 `sgconfig.yml` and `rules/` are [ast-grep](https://ast-grep.github.io) rules
 for this tree: `ast-grep scan` refuses a call that bypasses the function owning
