@@ -131,8 +131,8 @@ fn statvfs(path: &Path) -> io::Result<libc::statvfs> {
     }
 }
 
-/// Clone `source` into `destination`, sharing its blocks, if it is still the
-/// file `judged` describes, before and after the copy.
+/// Clone `source` into `destination`, sharing its blocks, if the file opened
+/// is the one `judged` describes, and still the one at `source` after the copy.
 ///
 /// The destination is created exclusively and read-only: a version somebody can
 /// save over is not a version. Nothing here ever copies bytes: a refusal is a
@@ -146,6 +146,13 @@ pub(crate) fn clone_file(
     judged: &std::fs::Metadata,
     destination: &Path,
 ) -> std::result::Result<(), Refusal> {
+    let is_judged = |found: std::fs::Metadata| {
+        found.dev() == judged.dev()
+            && found.ino() == judged.ino()
+            && found.len() == judged.len()
+            && found.mtime_nsec() == judged.mtime_nsec()
+            && found.mtime() == judged.mtime()
+    };
     // `O_NOFOLLOW`: a link is not a document, and following one would keep a
     // version of whatever it points at, filters and all.
     let file =
@@ -156,6 +163,9 @@ pub(crate) fn clone_file(
                     Refusal::File
                 }
             })?;
+    if !file.metadata().is_ok_and(is_judged) {
+        return Err(Refusal::File);
+    }
     if let Some(parent) = destination.parent() {
         std::fs::create_dir_all(parent).map_err(|error| classify(&error))?;
     }
@@ -180,14 +190,7 @@ pub(crate) fn clone_file(
     // The file may have been saved again while this ran. `FICLONE` itself is
     // atomic against concurrent writes, but a version captured in the middle of
     // a sequence of saves is a version of a moment nobody meant to keep.
-    let unchanged = std::fs::symlink_metadata(source).is_ok_and(|after| {
-        after.dev() == judged.dev()
-            && after.ino() == judged.ino()
-            && after.len() == judged.len()
-            && after.mtime_nsec() == judged.mtime_nsec()
-            && after.mtime() == judged.mtime()
-    });
-    if !unchanged {
+    if !std::fs::symlink_metadata(source).is_ok_and(is_judged) {
         // No row leads to the copy, so no forget would reach it.
         let _ = std::fs::remove_file(destination);
         return Err(Refusal::File);
@@ -227,6 +230,8 @@ fn classify(error: &io::Error) -> Refusal {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     /// A refusal is filed against the right thing: the disk, the file, or the
@@ -272,29 +277,40 @@ mod tests {
         assert!(!destination.exists());
     }
 
-    /// Guards: persisted data: a file that took the path after its document was
-    /// judged is not cloned as that document's version.
-    #[test]
-    fn clone_refuses_replaced_source() {
+    /// A folder on a disk that clones files, none where the build's disk cannot.
+    fn cloning_dir(name: &str) -> Option<PathBuf> {
         // In the checkout: a temporary directory is often on tmpfs, which
         // cannot share blocks.
         let dir = std::env::current_dir()
             .unwrap()
             .join("target")
-            .join(format!("history-clone-replaced-{}", std::process::id()));
+            .join(format!("{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let source = dir.join("a.odt");
-        std::fs::write(&source, "judged").unwrap();
-        let judged = std::fs::symlink_metadata(&source).unwrap();
-        if let Err(Refusal::Device(_)) = clone_file(&source, &judged, &dir.join("probe")) {
+        let probe = dir.join("probe.odt");
+        std::fs::write(&probe, "probe").unwrap();
+        let judged = std::fs::symlink_metadata(&probe).unwrap();
+        if let Err(Refusal::Device(_)) = clone_file(&probe, &judged, &dir.join("probe")) {
             let _ = std::fs::remove_dir_all(&dir);
             assert!(
                 std::env::var_os("HISTORY_TESTS_REQUIRED").is_none(),
                 "HISTORY_TESTS_REQUIRED is set and this disk cannot clone files"
             );
             eprintln!("skipped: this filesystem cannot clone files");
-            return;
+            return None;
         }
+        Some(dir)
+    }
+
+    /// Guards: persisted data: a file that took the path after its document was
+    /// judged is not cloned as that document's version.
+    #[test]
+    fn clone_refuses_replaced_source() {
+        let Some(dir) = cloning_dir("history-clone-replaced") else {
+            return;
+        };
+        let source = dir.join("a.odt");
+        std::fs::write(&source, "judged").unwrap();
+        let judged = std::fs::symlink_metadata(&source).unwrap();
         std::fs::write(dir.join("b.odt"), "another").unwrap();
         std::fs::rename(dir.join("b.odt"), &source).unwrap();
         let destination = dir.join("version");
@@ -305,6 +321,47 @@ mod tests {
         let left = destination.exists();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(refused && !left);
+    }
+
+    /// A file at the path only while it is opened is not cloned as the version
+    /// of the document there before and after. The race is run for real, so a
+    /// build that loses it may pass.
+    #[test]
+    fn clone_refuses_passing_file() {
+        let Some(dir) = cloning_dir("history-clone-passing") else {
+            return;
+        };
+        for name in ["judged", "other"] {
+            std::fs::create_dir(dir.join(name)).unwrap();
+            std::fs::write(dir.join(name).join("a.odt"), name).unwrap();
+        }
+        let judged = std::fs::symlink_metadata(dir.join("judged/a.odt")).unwrap();
+        // One rename of a link changes what is at the source.
+        let point_at = |name: &str| {
+            std::os::unix::fs::symlink(name, dir.join("next")).unwrap();
+            std::fs::rename(dir.join("next"), dir.join("current")).unwrap();
+        };
+        point_at("judged");
+        let source = dir.join("current/a.odt");
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let mut kept_sizes = std::collections::BTreeSet::new();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    point_at("other");
+                    point_at("judged");
+                }
+            });
+            for version in 0..2000 {
+                let destination = dir.join(format!("version-{version}"));
+                if clone_file(&source, &judged, &destination).is_ok() {
+                    kept_sizes.insert(std::fs::metadata(&destination).unwrap().len());
+                }
+            }
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(kept_sizes, [judged.len()].into());
     }
 
     /// What is given back reaches the target of the store it leaves, and not
