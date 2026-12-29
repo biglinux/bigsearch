@@ -96,7 +96,6 @@ package_big-search() {
         apps/big-search/packaging/big-search-config.service
 
     install -Dm644 README.md "${pkgdir}/usr/share/doc/big-search/README.md"
-    install -Dm644 apps/big-search/DESIGN.md "${pkgdir}/usr/share/doc/big-search/DESIGN.md"
     install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/big-search/LICENSE"
     install -Dm644 LICENSES/Unicode-3.0.txt "${pkgdir}/usr/share/licenses/big-search/Unicode-3.0.txt"
     CARGO_NET_OFFLINE=true python scripts/third-party-notices.py \

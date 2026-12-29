@@ -555,43 +555,44 @@ fn device_uuid_label(path: &Path) -> (Option<String>, Option<String>) {
 
 /// The documented `config.toml`: every key with its default.
 const CONFIG_TEMPLATE: &str = "\
-# big-search configuration. Re-read on the next reindex / daemon start.
-# The service never writes this file. `big-search config` and the settings
-# window change settings in place and keep your comments.
+# big-search settings. The service applies a change two seconds after the file
+# is saved. `big-search config` and the settings window change one setting at a
+# time and keep your comments; `big-search config show` prints what is in force.
 
 [defaults]
-# Quick profiles:
-#   big-search config preset names-only   # filenames only, smallest index
-#   big-search config preset low-memory   # content on, doc-id-only postings
-#   big-search config preset balanced     # automatic defaults
-#   big-search config preset complete     # larger content cap + frequency ranking
-# auto and adaptive (0) values follow the memory the indexer may use: for the
-# service, its own limit (MemoryHigh in big-search.service), not the RAM.
-content = true          # extract file content (text/PDF/office) by default
-metadata = false        # extract metadata (type, audio/video duration, image size)
-                        # of files up to 64 MiB, and the tags of any file
-names_only = false      # true = only filenames; disables content/metadata sidecar
-content_index_mode = \"auto\" # auto | basic | freqs. auto: basic below 6 GiB, chosen
-                        # when the content index is created
-extract_max_mb = 0      # extracted text per file. 0 = adaptive (4/8/16/32 MiB)
-text_max_mb = 0         # plain text input cap. 0 = no input-size skip; output is capped
-office_max_mb = 0       # Office input cap. 0 = adaptive (64 MiB below 6 GiB, else 256 MiB)
-pdf_max_mb = 0          # PDF input cap. 0 = no input-size skip; timeout/output cap apply
-pdf_timeout_secs = 5    # seconds of work per PDF extraction (CPU time at full clock)
-content_cooldown_secs = 900 # wait this long after a change before re-reading a file's
-                        # content (files being edited are not re-read per save; a
-                        # content search skips the wait). 0 = extract immediately
-follow_symlinks = false # also index top-level symlinked dirs of the home root
-symlink_policy = \"personal-local\" # personal-local | local-exact
-
-# Sources = the directories to index. With NONE listed, big-search indexes your
-# home (plus, when follow_symlinks is on, safe personal-local targets of its
-# top-level symlinked dirs). A removable or network source follows links only
-# with a follow_symlinks = true of its own.
+# Ready-made sets, applied with `big-search config preset NAME`:
+#   names-only   names of files and folders only; the smallest index
+#   low-memory   contents too, kept small
+#   balanced     contents, sized for this machine
+#   complete     contents, with more text per file and better ranking
 #
-# Each [[source]] can override content/metadata, and be marked removable or
-# network: those keep their catalogue when unplugged/unmounted, and a hit on an
-# offline source is reported as living on that device.
+# Sizes are in MiB. An automatic one follows the memory the service may use
+# (MemoryHigh in big-search.service), not the RAM.
+content = true          # read the text inside files
+metadata = false        # read the kind, length and picture size of files up to
+                        # 64 MiB, and the tags of any file
+names_only = false      # true opens no file, whatever else is set
+content_index_mode = \"auto\" # basic knows which files hold a word; freqs also how
+                        # often, and ranks better. auto takes basic below 6 GiB,
+                        # once, when the index of contents is made
+extract_max_mb = 0      # text kept of each file. 0 = automatic, from 4 to 32
+text_max_mb = 0         # largest plain text file read. 0 = any size
+office_max_mb = 0       # largest office document read. 0 = automatic, 64 or 256
+pdf_max_mb = 0          # largest PDF read. 0 = any size
+pdf_timeout_secs = 5    # seconds of work for one PDF; the text read by then is kept
+content_cooldown_secs = 900 # seconds a changed file rests before its text is read
+                        # again, so one being edited is not read at each save. A
+                        # search of contents does not wait
+follow_symlinks = false # also index the folders that links in the home folder lead to
+symlink_policy = \"personal-local\" # personal-local follows a link only to what looks
+                        # like personal data; local-exact, to any local folder
+
+# The folders to index: with none listed, the home folder. Once one is listed,
+# home has to be listed too.
+#
+# A [[source]] may set content, metadata, follow_symlinks and symlink_policy for
+# itself. One marked removable or network stays in the search while it is away,
+# shown with the name of its disk, and follows links only when it says so itself.
 #
 # Examples to uncomment and adapt:
 #
@@ -602,38 +603,36 @@ symlink_policy = \"personal-local\" # personal-local | local-exact
 # [[source]]
 # path = \"/mnt/OldHome\"
 # name = \"Old Home\"
-# content = false        # index by name only (still findable), skip content
+# content = false        # names only
 #
 # [[source]]
 # path = \"/home/me/WindowsDiskLink\"
 # name = \"Windows personal files\"
-# follow_symlinks = true
-# symlink_policy = \"personal-local\" # indexes Users/* personal dirs, not Windows/Program Files
+# follow_symlinks = true # the personal folders under Users, not Windows itself
 #
 # [[source]]
 # path = \"/run/media/me/BACKUP\"
 # name = \"Backup USB\"
-# removable = true       # kept in the catalogue when unplugged
-# content = false
+# removable = true
 #
 # [[source]]
 # path = \"/mnt/nas/photos\"
 # name = \"NAS Photos\"
 # network = true
 
-# Where files came from (download URL, the program that saved them).
+# Where files came from: the site of a download, the disk of a copy.
 # [origin]
 # enabled = true          # remember where files came from
 # browser_history = false # also read the download lists of Chromium-based browsers
 
-# Earlier versions of your documents.
+# Earlier versions of your documents, on a disk that can share blocks (Btrfs, XFS).
 # [history]
-# enabled = true          # keep earlier versions where the disk can
-# keep_versions = 10      # most versions kept per document, half for the last day
+# enabled = true          # keep earlier versions
+# keep_versions = 10      # most versions of a document, half of them for the last day
 # keep_days = 30          # days a version is kept after a newer one replaced it
-# max_total_gib = 0       # disk the history may use. 0 = 1/20 of the disk, at most 10 GiB
-# skip_git_repositories = true # keep nothing inside a git or jj work tree
-# respect_gitignore = true     # when not skipped, still skip what .gitignore excludes
+# max_total_gib = 0       # disk they may use, in GiB. 0 = a twentieth of it, at most 10
+# skip_git_repositories = true # keep none inside a git or jj work tree
+# respect_gitignore = true     # otherwise skip there what .gitignore excludes
 ";
 
 /// Write [`CONFIG_TEMPLATE`] where the configuration goes, unless a file is there.

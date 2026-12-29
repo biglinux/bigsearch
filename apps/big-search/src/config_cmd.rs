@@ -26,11 +26,11 @@ Usage:
   config set history|origin|origin-browser-history true|false   (earlier versions, where files came from, the download lists of Chromium-based browsers)
   config preset names-only|low-memory|balanced|complete
 
-Profiles:
-  names-only     smallest index: names and paths only
-  low-memory     content on, Basic postings, conservative caps
-  balanced       automatic: Basic when the service may use below 6 GiB, Freqs above
-  complete       Freqs and a larger extraction cap";
+Presets:
+  names-only     names of files and folders only; the smallest index
+  low-memory     contents too, kept small
+  balanced       contents, sized for this machine
+  complete       contents, with more text per file and better ranking";
 
 /// `config`: inspect and change config.toml without a text editor. Only what
 /// writes a setting or names the file seeds the template: a new file restarts
