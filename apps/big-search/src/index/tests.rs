@@ -6,12 +6,12 @@ fn compacts_after_a_tenth_changes() {
     assert!(!worth_compacting(&[]));
     assert!(!worth_compacting(&[(1000, 0)]));
     assert!(!worth_compacting(&[(1000, 50), (40, 0)]));
-    // 60 files edited: 60 deleted and 60 new versions, 6 % of 1060.
+    // 60 files edited: 60 deletions and 60 new documents, 6 % of 1060.
     assert!(!worth_compacting(&[(1000, 60), (60, 0)]));
     assert!(worth_compacting(&[(1000, 120), (120, 0)]));
     assert!(worth_compacting(&[(1000, 100)]));
     assert!(worth_compacting(&[(1000, 0), (70, 0), (50, 0)]));
-    // A name index measured on a desktop: 1 of 3 documents dead.
+    // A name index in use: 1 of 3 documents of its largest segment dead.
     assert!(worth_compacting(&[
         (102_746, 34_296),
         (18_215, 851),
@@ -41,7 +41,7 @@ fn schema_avoids_position_indexing() {
     let source_entry = schema.get_field_entry(source);
 
     assert_eq!(name_record, IndexRecordOption::Basic);
-    // Norms rank a shorter name first among names with the same grams.
+    // Norms rank the shorter of two names with the same grams first.
     assert!(name_entry.has_fieldnorms());
     assert!(!source_entry.is_indexed());
     assert!(source_entry.is_stored());
@@ -49,7 +49,7 @@ fn schema_avoids_position_indexing() {
 
 #[test]
 fn body_stays_out_of_name_index() {
-    // Both schema reads below resolve the mode another test may be setting.
+    // Both schemas resolve the mode another test may be setting.
     let _lock = crate::test_env::env_lock();
     let name_schema = build_name_schema();
     assert!(name_schema.get_field("body").is_err());
@@ -92,8 +92,8 @@ fn read_only_content_keeps_stored_profile() {
     }
 }
 
-/// Guards: persisted data: under `auto` the service (sized by its memory
-/// limit) and a shell command (by the machine's RAM) open the same index.
+/// The service resolves `auto` by its memory limit and a shell command by the machine's
+/// RAM, and both open the same index.
 #[test]
 fn auto_keeps_stored_content_detail() {
     use crate::test_env::{EnvVarGuard, env_lock};
@@ -196,7 +196,6 @@ const HARMS: [(&str, Harm); 8] = [
     }),
 ];
 
-/// The files of an index that hold something.
 fn filled_files(dir: &Path) -> Vec<std::path::PathBuf> {
     std::fs::read_dir(dir)
         .unwrap()
@@ -205,8 +204,6 @@ fn filled_files(dir: &Path) -> Vec<std::path::PathBuf> {
         .collect()
 }
 
-/// Whatever happened to its files, the service starts, with the documents or
-/// with an empty index.
 #[test]
 fn damaged_index_files_let_service_start() {
     let kinds: std::collections::BTreeSet<_> = filled_files(&stored_index("bs-index-kinds"))
@@ -278,8 +275,8 @@ fn system_codes_tell_faults_from_damage() {
     }
 }
 
-/// `/proc/self/mem` opens as a regular file and refuses its first byte with EIO,
-/// as a file with a damaged block does.
+/// `/proc/self/mem` opens as a regular file and refuses its first byte with EIO, as a
+/// file with a damaged block does.
 #[test]
 fn unreadable_index_is_recreated() {
     let dir = stored_index("bs-index-eio");

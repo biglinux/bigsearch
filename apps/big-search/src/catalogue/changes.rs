@@ -1,26 +1,26 @@
-//! The paths the name catalogue gained, updated or lost since the watcher last
-//! asked, so the content pass reads those files instead of comparing the whole
-//! catalogue with the content state.
+//! The paths the name catalogue gained, updated or lost since the watcher last asked,
+//! so the content pass reads those files instead of comparing the whole catalogue with
+//! the content rows.
 use super::{NAME_NAMESPACE, PendingChange, State};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// Most paths listed at once; past it the caller compares the whole catalogue.
+/// Past it the caller compares the whole catalogue.
 pub(crate) const MAX_LISTED: usize = 4096;
 
 #[derive(Default)]
 pub(crate) struct Changes {
-    /// Paths recorded or updated.
+    /// Recorded or updated.
     pub set: Vec<PathBuf>,
-    /// Paths dropped one by one.
+    /// Dropped one by one.
     pub gone: Vec<PathBuf>,
-    /// More changes than [`MAX_LISTED`], or the catalogue was cleared: any path
-    /// may have changed.
+    /// Over [`MAX_LISTED`] changes, or the catalogue was cleared: any path may have
+    /// changed.
     pub overflow: bool,
     /// Files that may hold text among the paths an overflow left out. One saved again
     /// counts again.
     pub unlisted_texts: usize,
-    /// A folder left with everything under it, its paths unlisted.
+    /// A folder left with everything under it, and its paths are not listed.
     pub tree_removed: bool,
 }
 
@@ -59,12 +59,11 @@ impl Changes {
 }
 
 impl State {
-    /// What persists of the name catalogue changed since the last call.
     pub(crate) fn take_changes(&mut self) -> Changes {
         std::mem::take(&mut self.changes)
     }
 
-    /// Called by `persist` once its transaction committed.
+    /// Call it only once the transaction of `persist` has committed.
     pub(super) fn note_changes(&mut self) {
         if self.namespace == NAME_NAMESPACE {
             self.changes.record(

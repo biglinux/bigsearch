@@ -1,11 +1,8 @@
-//! Text plumbing shared by the finders: accent folding, normalized words, lines.
-//!
-//! Positions in the rules are counted in characters, not bytes, because that is
-//! how the reference implementation counts them; the helpers here do the
-//! conversion so the finders can stay readable.
+//! What the finders share: accent folding, normalized words, lines. The rules count
+//! positions in characters, and the helpers here convert them.
 
-/// Lowercase and fold the accents, ordinal marks, superscripts and typographic
-/// ligatures of Portuguese, Spanish and English text (PDF text is full of `ﬁ`).
+/// Lowercases, and folds the accents, ordinal marks, superscripts and ligatures of
+/// Portuguese, Spanish and English text (PDF text is full of `ﬁ`).
 pub fn fold_lower(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars().flat_map(char::to_lowercase) {
@@ -33,7 +30,6 @@ pub fn fold_lower(s: &str) -> String {
     out
 }
 
-/// A word character as the reference's regular expressions see it.
 pub fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
@@ -54,8 +50,8 @@ pub fn norm(s: &str) -> String {
     out
 }
 
-/// Lines split on every line boundary Python's `str.splitlines` knows: PDF text
-/// separates pages with a form feed, which `str::lines` would keep.
+/// Splits at every Unicode line boundary: PDF text parts its pages with a form feed,
+/// which `str::lines` would keep inside a line.
 pub fn lines(s: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut start = 0;
@@ -87,8 +83,8 @@ pub fn lines(s: &str) -> Vec<&str> {
     out
 }
 
-/// Non-empty lines, trimmed. Zero-width characters count as blank: editors pad
-/// with them, and a line of nothing but U+200B is not a title.
+/// Non-empty lines, trimmed. Zero-width characters count as blank: a line of nothing
+/// but U+200B is not a title.
 pub fn content_lines(s: &str) -> Vec<&str> {
     lines(s)
         .into_iter()
@@ -101,12 +97,10 @@ pub fn content_lines(s: &str) -> Vec<&str> {
         .collect()
 }
 
-/// The first `n` characters of `s`.
 pub fn first_chars(s: &str, n: usize) -> &str {
     s.char_indices().nth(n).map_or(s, |(i, _)| &s[..i])
 }
 
-/// The last `n` characters of `s`.
 pub fn last_chars(s: &str, n: usize) -> &str {
     if n == 0 {
         return "";
@@ -117,7 +111,6 @@ pub fn last_chars(s: &str, n: usize) -> &str {
         .map_or(s, |(i, _)| &s[i..])
 }
 
-/// Number of whitespace-separated words.
 pub fn word_count(s: &str) -> usize {
     s.split_whitespace().count()
 }

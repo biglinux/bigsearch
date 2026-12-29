@@ -1,10 +1,9 @@
-//! A few sentences of the document itself, as a preview ("trechos principais").
+//! A few sentences of the document itself, as a preview.
 //!
-//! Nothing is rewritten, so nothing can be invented: sentences are scored by how
-//! close they are to the document as a whole (TF-IDF, cosine to the centroid),
-//! picked greedily against redundancy (MMR) up to about 90 words, and shown in
-//! reading order. Documents made of short lines (bills, forms, lists) get no
-//! preview: their fields say more than any sentence.
+//! Sentences are scored by how close they are to the document as a whole (TF-IDF,
+//! cosine to the centroid), picked greedily against redundancy (MMR) up to about 90
+//! words, and shown in reading order, never rewritten. Documents made of short lines
+//! (bills, forms, lists) get no preview: their fields say more than any sentence.
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -14,7 +13,7 @@ use regex::Regex;
 use crate::text::{first_chars, lines, norm, word_count};
 
 const MAX_WORDS: usize = 90;
-/// The preview reads the first characters and sentences only.
+/// The opening is enough for a preview, and bounds its cost on a whole book.
 const HEAD_CHARS: usize = 100_000;
 const MAX_SENTENCES: usize = 400;
 const DIVERSITY: f64 = 0.4;
@@ -32,8 +31,6 @@ fn is_label(line: &str) -> bool {
 }
 
 pub fn extract(text: &str) -> Option<String> {
-    // A preview comes from the opening; reading a whole book for it would cost
-    // time and memory that grow with the file.
     let text = first_chars(text, HEAD_CHARS);
     let mut sents = sentences(text);
     sents.truncate(MAX_SENTENCES);
@@ -191,7 +188,8 @@ fn tfidf(sents: &[String]) -> (Vec<Sparse>, usize) {
                     *x /= length;
                 }
             }
-            // The reference divided once more by (length + 1e-9); kept for stable output.
+            // A second division by the length plus 1e-9, which the recorded answers of
+            // `tests/parity.rs` include.
             let length = v.iter().map(|(_, x)| x * x).sum::<f64>().sqrt() + 1e-9;
             for (_, x) in &mut v {
                 *x /= length;
@@ -240,7 +238,6 @@ fn pick(vecs: &[Sparse], centroid: &[f64], sents: &[String]) -> Option<String> {
     (!shown.is_empty()).then(|| shown.join(" "))
 }
 
-/// Dot product of two term-sorted sparse rows.
 fn dot(a: &Sparse, b: &Sparse) -> f64 {
     let (mut i, mut j, mut sum) = (0, 0, 0.0);
     while i < a.len() && j < b.len() {

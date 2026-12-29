@@ -1,7 +1,6 @@
-//! Keeps indexing out of the way of queries and of other programs: the
-//! indexer's threads take a lower class and a cgroup of their own, and `pace`
-//! says how long they wait. Policy, nice and I/O priority belong to a thread,
-//! so the query threads keep theirs.
+//! Keeps indexing out of the way of queries and of other programs: the indexer's
+//! threads take a lower class and a cgroup of their own, and `pace` says how long they
+//! rest. Query threads keep the service's priority.
 
 mod pace;
 
@@ -10,8 +9,8 @@ pub(crate) use pace::on_battery;
 pub(crate) use pace::{backfill_pace, begin_cpu_window, yield_for_pressure};
 use std::io::Write as _;
 
-/// `struct sched_attr` as of Linux 5.3 (`SCHED_ATTR_SIZE_VER1`): libc's lacks
-/// the utilization clamps.
+/// `struct sched_attr` as of Linux 5.3 (`SCHED_ATTR_SIZE_VER1`): libc's lacks the
+/// utilization clamps.
 #[repr(C)]
 struct SchedAttr {
     size: u32,
@@ -26,32 +25,25 @@ struct SchedAttr {
     sched_util_max: u32,
 }
 
-/// Highest utilization the indexer may ask the CPU frequency for, out of 1024:
-/// half the CPU's own capacity, which under `schedutil` keeps a core just below
-/// its base clock: no turbo for background work.
+/// The highest utilization the indexer may show the frequency driver, out of 1024:
+/// under `schedutil`, half of a CPU's capacity keeps a core below its base clock,
+/// without turbo.
 pub(crate) const INDEXER_UTIL_MAX: u32 = 512;
 
-/// Lower the calling thread, and the programs it starts, to background
-/// priority. Best-effort: each step stands alone, so a kernel that refuses one
-/// still gets the others.
+/// Lowers the calling thread, and the programs it starts, to background priority. Each
+/// step stands alone: a kernel that refuses one still takes the others.
 ///
-/// - The indexer's cgroup ([`prepare_idle_cgroup`]), when the daemon has one:
-///   it runs only on CPU time the query threads leave. Against other programs
-///   the unit as a whole, indexing included, competes at its own CPU weight.
-/// - `SCHED_IDLE`: a normal task of the same cgroup that wakes preempts the
-///   thread at once. A thread's policy only counts inside its cgroup, so
-///   without the indexer's cgroup it still puts the indexer behind the query
-///   threads, and a program sharing a core with the indexer loses a large
-///   share of it either way.
-/// - The utilization clamp (`INDEXER_UTIL_MAX`), on the thread and on the
-///   indexer's cgroup, holds the clock down where the frequency driver follows
-///   the scheduler (`schedutil`); drivers that pick frequencies in hardware
-///   (`intel_pstate`/`amd-pstate` active) ignore it.
-/// - nice 19 for kernels that refuse `SCHED_IDLE`, and idle I/O priority, which
-///   the BFQ disk scheduler honors.
+/// - The indexer's cgroup, when [`prepare_idle_cgroup`] made one: it runs on CPU time
+///   the query threads leave.
+/// - `SCHED_IDLE`: a normal task of the same cgroup that wakes preempts the thread at
+///   once. A policy counts only inside its cgroup.
+/// - The utilization clamp (`INDEXER_UTIL_MAX`), on the thread and on its cgroup:
+///   only `schedutil` honors it, and drivers that pick frequencies in hardware do not.
+/// - nice 19, for kernels that refuse `SCHED_IDLE`, and idle I/O priority, which the
+///   BFQ disk scheduler honors.
 pub fn lower_priority() {
-    // A test daemon at idle priority gets no CPU on a loaded machine and
-    // misses every wait its test sets.
+    // On a loaded machine a test service at idle priority gets no CPU and misses every
+    // wait its test sets.
     if crate::settings::test_seam("BIG_SEARCH_KEEP_PRIORITY").is_some() {
         return;
     }
@@ -67,8 +59,8 @@ pub fn lower_priority() {
         sched_util_min: 0,
         sched_util_max: INDEXER_UTIL_MAX,
     };
-    // Every thread meets the same kernel and sandbox: only the first one
-    // lowered reports what they refuse.
+    // Every thread meets the same kernel and sandbox: only the first one lowered
+    // reports what they refuse.
     let report = !PRIORITY_REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed);
     // SAFETY: setpriority on the calling thread (who = 0).
     if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) } != 0 && report {
@@ -138,10 +130,9 @@ fn lower_policy_unclamped(refused: &std::io::Error, report: bool) {
     }
 }
 
-/// Run `start` on a short-lived thread lowered by [`lower_priority`] and
-/// return what it returns, so the threads `start` spawns take the indexer's
-/// class while the caller keeps its own: an unprivileged thread cannot raise
-/// its nice value back once lowered.
+/// Runs `start` on a short-lived lowered thread, so the threads it spawns take the
+/// indexer's class and the caller keeps its own: an unprivileged thread cannot raise
+/// its nice value back.
 pub fn spawn_lowered<T: Send>(start: impl FnOnce() -> T + Send) -> std::io::Result<T> {
     std::thread::scope(|scope| {
         let starter = std::thread::Builder::new().spawn_scoped(scope, || {
@@ -163,23 +154,13 @@ struct IdleCgroup {
 
 static IDLE_CGROUP: std::sync::OnceLock<IdleCgroup> = std::sync::OnceLock::new();
 
-/// Make the indexer a cgroup of its own that runs only on CPU time the query
-/// threads leave. `cpu.idle` ranks a group only against its siblings: against
-/// other programs the unit, indexing included, competes at its own CPU weight.
-/// Returns how, for the log; `None` leaves every thread where it is.
+/// Makes the indexer a cgroup of its own, `main/index`, that runs on CPU time the query
+/// threads in `main` leave: by `cpu.idle` (Linux 5.15), or the lowest weight on older
+/// kernels. Returns how, for the log; `None` leaves every thread where it is.
 ///
-/// Only under systemd delegation: the unit's `Delegate=cpu` and
-/// `DelegateSubgroup=main` put the daemon in `<unit>.service/main`, a group
-/// systemd creates for nothing else, and hand it that subtree; with
-/// `ProtectControlGroups=private` the unit's group is the root of the daemon's
-/// own cgroup namespace and the path reads `/main`. Started any other way
-/// (from a terminal, a session scope) the daemon's cgroup belongs to someone
-/// else and is left alone.
-///
-/// The layout is cgroup v2's threaded mode, which lets the threads of one
-/// process sit in different groups: `main` keeps the process and the query
-/// thread at normal weight; `main/index`, threaded, gets `cpu.idle` (Linux
-/// 5.15), or the lowest weight on older kernels.
+/// Only under systemd delegation (`Delegate=cpu`, `DelegateSubgroup=main`), which makes
+/// a group for the service alone: started any other way, its cgroup belongs to another
+/// program.
 pub fn prepare_idle_cgroup() -> Option<&'static str> {
     let own = delegated_cgroup()?;
     let unit = own.parent()?;
@@ -230,10 +211,9 @@ pub fn prepare_idle_cgroup() -> Option<&'static str> {
     Some(how)
 }
 
-/// Give the indexer's cgroup `index` the clamp of every indexer thread, which
-/// the service's sandbox refuses a thread of its own (`lower_priority`).
-/// Whether it holds; absent on a kernel built without cgroup utilization
-/// clamping.
+/// Gives the indexer's cgroup the clamp that the service's sandbox refuses its threads.
+/// Returns whether it holds; a kernel without cgroup utilization clamping has no such
+/// file.
 fn clamp_cgroup(index: &std::path::Path) -> bool {
     let percent = f64::from(INDEXER_UTIL_MAX) * 100.0 / 1024.0;
     let written = std::fs::OpenOptions::new()
@@ -262,10 +242,8 @@ fn is_delegated(own: &std::path::Path) -> bool {
         })
 }
 
-/// Return freed heap pages to the kernel. glibc retains them by default, so a
-/// resident daemon would keep the indexing-burst peak as RSS forever. Called on
-/// the transition to idle after an indexing burst; the idle footprint then
-/// reflects the idle working set. Best-effort, glibc-only.
+/// Returns freed heap pages to the kernel after a burst of indexing: glibc retains
+/// them, and a resident service would hold its peak for good.
 pub fn release_idle_memory() {
     #[cfg(target_env = "gnu")]
     // SAFETY: malloc_trim only releases free arena pages; thread-safe.
@@ -274,10 +252,8 @@ pub fn release_idle_memory() {
     }
 }
 
-/// Where systemd mounts the cgroup v2 hierarchy.
 pub const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 
-/// This process's cgroup v2 directory, from the `0::` line of `/proc/self/cgroup`.
 pub(crate) fn own_cgroup_dir() -> Option<std::path::PathBuf> {
     let text = std::fs::read_to_string("/proc/self/cgroup").ok()?;
     let relative = text.lines().find_map(|line| line.strip_prefix("0::"))?;
@@ -286,11 +262,9 @@ pub(crate) fn own_cgroup_dir() -> Option<std::path::PathBuf> {
         .then(|| std::path::Path::new(CGROUP_ROOT).join(relative))
 }
 
-/// Ask the kernel to drop the clean pages it holds of `path`. A pass that reads
-/// a whole database leaves it resident, and reclaim under the service's memory
-/// limit then scans millions of those pages a second without freeing one,
-/// which this call frees at once. A file that cannot be opened, or advice the
-/// kernel refuses, leaves the cache as it was.
+/// Asks the kernel to drop the clean pages it holds of `path`. After a pass over a
+/// whole database, reclaim under the service's memory limit would scan those pages
+/// again and again without freeing one.
 pub(crate) fn release_page_cache(path: &std::path::Path) {
     use std::os::fd::AsRawFd;
     let Ok(file) = std::fs::File::open(path) else {
@@ -307,8 +281,7 @@ pub(crate) fn release_page_cache(path: &std::path::Path) {
 mod tests {
     use super::*;
 
-    /// The daemon writes in this folder: one systemd did not hand it is another
-    /// program's.
+    /// A cgroup that systemd did not hand over is another program's.
     #[test]
     fn only_delegated_cgroup_taken() {
         let below = |path: &str| std::path::Path::new(CGROUP_ROOT).join(path);

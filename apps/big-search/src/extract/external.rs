@@ -1,6 +1,5 @@
-//! Runs the programs that read PDF and Word 97-2003 documents: no shell, a
-//! limit on memory and CPU time, a deadline without progress, and a cap on what
-//! is read back.
+//! Runs the programs that read PDF and Word 97-2003 documents: no shell, a limit on
+//! memory and on CPU time, a deadline without progress, and a cap on what is read back.
 #![expect(
     clippy::disallowed_methods,
     clippy::disallowed_types,
@@ -14,8 +13,8 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-/// Runs `program` (`pdftotext` to stdout, `pdfinfo` or `antiword`) on
-/// `path` with a deadline, an address-space limit and capped output.
+/// The output of `program` on `path`, up to `max_bytes`. `None` when it could not run,
+/// or failed without writing anything.
 pub(super) fn run_capped(
     program: &'static str,
     path: &Path,
@@ -41,8 +40,9 @@ pub(super) fn run_capped(
     deadline.reap();
     let (bytes, was_cut) = read.ok()?;
     let status = status.ok()?;
-    // It fails alike on a damaged document and on a failing disk, which reading
-    // the file here tells apart. A limit ends it by a signal, without a code.
+    // A failure may be a damaged document or a failing disk: reading the file here
+    // tells them apart, since `regular_file` notes the disk's error. A limit ends the
+    // program by a signal, without a code.
     if !was_cut
         && status.code().is_some_and(|code| code != 0)
         && let Some(mut document) = regular_file::open(path)
@@ -66,8 +66,7 @@ fn read_capped(child: &mut Child, max_bytes: usize) -> io::Result<(Vec<u8>, bool
     Ok((bytes, was_cut))
 }
 
-/// `program` and `options` are fixed strings from this file, never caller input;
-/// `path` follows `--`, so a file named "-f" stays a file.
+/// `path` follows `--`, so a file named `-f` stays a file.
 fn spawn_capped(program: &'static str, path: &Path, options: &[&str]) -> Option<Child> {
     let mut command = Command::new(program);
     let to_stdout = program == "pdftotext";
@@ -85,9 +84,9 @@ fn spawn_capped(program: &'static str, path: &Path, options: &[&str]) -> Option<
         .process_group(0);
     let address_space_cap = crate::settings::pdf_memory_limit_bytes();
     let cpu_seconds = cpu_limit_secs();
-    // SAFETY: pre_exec runs post-fork/pre-exec in the child. setrlimit is
-    // async-signal-safe, and a failed limit setup is propagated so an
-    // arbitrary file is never parsed without the promised caps.
+    // SAFETY: the closure runs between fork and exec and calls only `setrlimit`, which
+    // is async-signal-safe. A failure is returned, so no file is parsed without the
+    // limits.
     unsafe {
         command.pre_exec(move || {
             let memory = libc::rlimit {
@@ -113,11 +112,9 @@ fn spawn_capped(program: &'static str, path: &Path, options: &[&str]) -> Option<
         .ok()
 }
 
-/// Stops an extractor that hangs: a thread waits for its end and kills it, with
-/// the processes it started, when a whole wait passes without progress.
-///
-/// One that a busy machine keeps waiting for a CPU, or a slow disk for its
-/// file, is making progress and is left to `RLIMIT_CPU`.
+/// Kills an extractor, and the processes it started, when a whole wait passes without
+/// progress. Waiting for a CPU on a busy machine or for a slow disk is progress, which
+/// `RLIMIT_CPU` bounds.
 struct Deadline {
     watcher: std::thread::JoinHandle<()>,
 }
@@ -125,8 +122,8 @@ struct Deadline {
 impl Deadline {
     fn arm(child: &Child, wait: Duration) -> io::Result<Self> {
         let pid = child.id().cast_signed();
-        // SAFETY: plain integers; the child is not waited for yet, so `pid` is
-        // still its own.
+        // SAFETY: plain integers; the child is not waited for yet, so `pid` is still
+        // its own.
         let opened = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
         if opened < 0 {
             return Err(io::Error::last_os_error());
@@ -139,22 +136,19 @@ impl Deadline {
         Ok(Self { watcher })
     }
 
-    /// To call once the child has ended, which ends the thread too.
+    /// Call it once the child has ended, which ends the thread too.
     fn reap(self) {
         let _ = self.watcher.join();
     }
 }
 
-/// How far a process has come, as the kernel counts it. Its first thread alone,
-/// all an extractor has.
+/// What the kernel counts for a process's first thread, the only one an extractor has.
 #[derive(Default)]
 struct Progress {
-    /// The time it has run plus the time it has waited for a CPU.
+    /// Time run plus time waited for a CPU.
     scheduled: Duration,
-    /// Bytes asked of files and pipes, and those a disk gave, mapped files
-    /// included: they grow while a slow disk keeps it waiting.
+    /// Bytes asked of files and pipes plus those a disk gave, mapped files included.
     bytes_read: u64,
-    /// Whether it wants a CPU at this moment.
     wants_cpu: bool,
 }
 
@@ -169,7 +163,8 @@ fn progress(pid: libc::pid_t) -> Option<Progress> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // The state follows the name, which may itself hold a parenthesis.
     let (_, after_name) = stat.rsplit_once(") ")?;
-    // Unreadable for a process that gave up its credentials: it counts as none.
+    // Unreadable for a process that gave up its credentials, which then counts as no
+    // bytes.
     let io = std::fs::read_to_string(format!("/proc/{pid}/io")).unwrap_or_default();
     let bytes_read = io
         .lines()
@@ -187,8 +182,8 @@ fn progress(pid: libc::pid_t) -> Option<Progress> {
 }
 
 impl Progress {
-    /// Whether it did anything in a `wait` since `before`: ran or waited for a
-    /// CPU for a hundredth of it, or read.
+    /// Whether the process read anything, or ran or waited for a CPU for a hundredth of
+    /// `wait`.
     fn moved_since(&self, before: &Self, wait: Duration) -> bool {
         self.wants_cpu
             || self.scheduled.saturating_sub(before.scheduled) >= wait / 100
@@ -196,7 +191,6 @@ impl Progress {
     }
 }
 
-/// Whether the process of `pidfd` ended within `wait`.
 fn ends_within(pidfd: &OwnedFd, wait: Duration) -> io::Result<bool> {
     let mut fds = libc::pollfd {
         fd: pidfd.as_raw_fd(),
@@ -219,8 +213,8 @@ fn ends_within(pidfd: &OwnedFd, wait: Duration) -> io::Result<bool> {
     }
 }
 
-/// Starting reads the program, so one that hangs from then on is killed after
-/// the second `wait`.
+/// Loading the program counts as progress, so one that hangs from the start is killed
+/// after the second `wait`.
 fn watch_progress(pidfd: &OwnedFd, pid: libc::pid_t, wait: Duration) {
     let mut before = Progress::default();
     loop {
@@ -246,8 +240,8 @@ fn kill_group(child: &Child) {
     kill_process_group(child.id().cast_signed());
 }
 
-/// `pid` leads a group of its own (`process_group(0)`). Ended an instant ago,
-/// its number is given out again only after every other one.
+/// `pid` leads its own group (`process_group(0)`). A process that has just ended is no
+/// hazard: the kernel reuses a pid only after going through all the others.
 fn kill_process_group(pid: libc::pid_t) {
     // SAFETY: plain integers.
     unsafe {
@@ -255,20 +249,15 @@ fn kill_process_group(pid: libc::pid_t) {
     }
 }
 
-/// CPU time an extractor may use: the configured seconds of work, scaled by
-/// the clock the indexer is held to ([`crate::throttle::INDEXER_UTIL_MAX`]),
-/// so the setting buys the same work as when it was a wall-clock limit.
-///
-/// The work is bounded by CPU time rather than wall-clock time because the
-/// indexer runs at idle priority: on a busy machine a PDF waits its turn, and a
-/// wall-clock limit would kill it there and record the file as having no text.
+/// `pdf_timeout_secs` scaled by the clock the indexer is held to
+/// ([`crate::throttle::INDEXER_UTIL_MAX`]). A wall-clock limit would kill a PDF waiting
+/// for its turn at idle priority and record it as having no text.
 fn cpu_limit_secs() -> u64 {
     crate::settings::pdf_timeout_secs().saturating_mul(1024)
         / u64::from(crate::throttle::INDEXER_UTIL_MAX)
 }
 
-/// Wall-clock time after which an extractor that hangs without using CPU (a
-/// stalled network mount) is stopped.
+/// Catches what hangs without using CPU, such as a stalled network mount.
 fn wall_deadline() -> Duration {
     Duration::from_secs(cpu_limit_secs().saturating_mul(3))
 }

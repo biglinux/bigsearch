@@ -1,12 +1,10 @@
-//! The text of an RTF document, and the title its `{\info{\title …}}` declares.
+//! The text of an RTF document and the title its `{\info{\title …}}` declares. `\'e9`
+//! is a byte of the document's ANSI code page, read as Windows-1252, the common one;
+//! `\u233` is a Unicode character, followed by `\ucN` fallback characters to drop.
 //!
-//! RTF is text with control words: `\par` ends a paragraph, `\'e9` is a byte in
-//! the document's ANSI code page (read as Windows-1252, the common one), `\u233`
-//! a Unicode character followed by `\ucN` fallback characters to skip. Groups
-//! that are not text (fonts, colors, styles, pictures, embedded objects and
-//! every `{\* …}` destination) are skipped whole.
+//! Groups that are not text (fonts, styles, pictures, embedded objects, every `{\* …}`
+//! destination) are skipped whole.
 
-/// Destinations whose contents are not the document's text.
 const SKIPPED: &[&str] = &[
     "fonttbl",
     "colortbl",
@@ -44,17 +42,16 @@ const SKIPPED: &[&str] = &[
     "buptim",
 ];
 
-/// Deepest group nesting kept apart from its parent.
+/// Each level kept apart costs memory; deeper groups are read as part of their parent.
 const MAX_GROUP_DEPTH: usize = 1024;
 
-/// Windows-1252 bytes 0x80–0x9F, the ones Latin-1 leaves as controls.
+/// Windows-1252 bytes 0x80 to 0x9F, which Latin-1 leaves as controls.
 const CP1252: [char; 32] = [
     '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}',
     '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
 ];
 
-/// A group being read: whether its text is skipped, is the title, and how many
-/// fallback characters follow a `\u`.
+/// `fallback` is how many characters follow each `\u`.
 #[derive(Clone, Copy)]
 struct Group {
     skip: bool,
@@ -62,15 +59,15 @@ struct Group {
     fallback: usize,
 }
 
-/// The document's own group: text kept, one fallback character after a `\u`.
+/// RTF's default is one fallback character after a `\u`.
 const GROUP_START: Group = Group {
     skip: false,
     title: false,
     fallback: 1,
 };
 
-/// The text of an RTF document and its declared title, or `None` when the bytes
-/// are not RTF.
+/// The document's text and declared title; `None` when the bytes are not RTF or hold no
+/// text.
 pub fn rtf_text(bytes: &[u8]) -> Option<(String, Option<String>)> {
     let bytes = bytes
         .trim_prefix(b"\xEF\xBB\xBF".as_slice())
@@ -83,8 +80,6 @@ pub fn rtf_text(bytes: &[u8]) -> Option<(String, Option<String>)> {
     while i < bytes.len() {
         match bytes[i] {
             b'{' => {
-                // Past the cap a group is read as part of its parent: nesting
-                // that deep is no document's, and each level costs memory.
                 if reader.stack.len() < MAX_GROUP_DEPTH {
                     reader.stack.push(reader.group);
                 } else {
@@ -93,7 +88,7 @@ pub fn rtf_text(bytes: &[u8]) -> Option<(String, Option<String>)> {
                     }
                     reader.uncounted += 1;
                 }
-                // "{\*\dest …}": a destination a reader may ignore.
+                // `{\*\dest …}`: a destination a reader may ignore.
                 if bytes[i + 1..].starts_with(b"\\*") {
                     reader.group.skip = true;
                 }
@@ -113,7 +108,6 @@ pub fn rtf_text(bytes: &[u8]) -> Option<(String, Option<String>)> {
             b'\\' => i += 1 + reader.control(&bytes[i + 1..]),
             b'\r' | b'\n' => i += 1,
             _ => {
-                // Plain text up to the next control character, as UTF-8 if it is.
                 let end = bytes[i..]
                     .iter()
                     .position(|b| matches!(b, b'{' | b'}' | b'\\' | b'\r' | b'\n'))
@@ -130,7 +124,6 @@ pub fn rtf_text(bytes: &[u8]) -> Option<(String, Option<String>)> {
     (!text.trim().is_empty()).then(|| (text, (!title.is_empty()).then_some(title)))
 }
 
-/// What has been read so far, and the state of the group being read.
 struct RtfReader {
     text: String,
     title: String,
@@ -167,7 +160,7 @@ impl RtfReader {
         }
     }
 
-    /// A character that may be one of the fallbacks a `\u` asked to drop.
+    /// `c` may be one of the fallbacks a `\u` asked to drop.
     fn push_unless_fallback(&mut self, c: char) {
         if self.pending_skip > 0 {
             self.pending_skip -= 1;
@@ -176,7 +169,7 @@ impl RtfReader {
         }
     }
 
-    /// What follows a backslash; returns how many of `rest`'s bytes it took.
+    /// Reads what follows a backslash; returns how many bytes of `rest` it took.
     fn control(&mut self, rest: &[u8]) -> usize {
         match rest.first() {
             Some(b'\'') => {
@@ -196,7 +189,7 @@ impl RtfReader {
             }
             Some(c) if c.is_ascii_alphabetic() => self.control_word(rest),
             Some(&c) => {
-                // A control symbol: "\{", "\}", "\\" are text; "\~" a space.
+                // A control symbol: `\{`, `\}` and `\\` are text, `\~` a space.
                 match c {
                     b'{' | b'}' | b'\\' => self.push(char::from(c)),
                     b'~' => self.push(' '),
@@ -209,8 +202,8 @@ impl RtfReader {
         }
     }
 
-    /// A control word, its optional number and the space that ends it; returns
-    /// how many of `rest`'s bytes it took.
+    /// Reads a control word with its number and the space that ends it; returns how
+    /// many bytes of `rest` it took.
     fn control_word(&mut self, rest: &[u8]) -> usize {
         let word_len = rest.iter().take_while(|c| c.is_ascii_alphabetic()).count();
         let word = std::str::from_utf8(&rest[..word_len]).unwrap_or("");
@@ -233,7 +226,7 @@ impl RtfReader {
             j += 1; // the space that ends a control word is not text
         }
         match word {
-            // Raw bytes, a picture's as a rule, where a brace is no group's.
+            // Raw bytes, usually a picture's, where a brace opens no group.
             "bin" => {
                 let length = number.and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
                 j = j.saturating_add(length).min(rest.len());
@@ -250,7 +243,8 @@ impl RtfReader {
             "uc" => self.group.fallback = number.and_then(|n| usize::try_from(n).ok()).unwrap_or(1),
             "u" => {
                 if let Some(n) = number {
-                    // Negative values are the high half of a 16-bit code.
+                    // A negative value is a code above 0x7FFF written as a signed
+                    // 16-bit number.
                     let code = if n < 0 { n + 65_536 } else { n };
                     if let Some(c) = u32::try_from(code).ok().and_then(char::from_u32) {
                         self.push(c);
@@ -294,8 +288,7 @@ Aos onze dias, \u8220?reuni\u227?o\u8221? \endash  pauta\tab item\par
         assert!(rtf_text(b"not rtf").is_none());
     }
 
-    /// Bytes counted by `\\bin` are no markup, and a count past the end takes the
-    /// rest.
+    /// Bytes counted by `\bin` are not markup, and a count past the end takes the rest.
     #[test]
     fn rtf_binary_skipped() {
         for (rtf, text) in [
@@ -312,8 +305,6 @@ Aos onze dias, \u8220?reuni\u227?o\u8221? \endash  pauta\tab item\par
         }
     }
 
-    /// Nesting past the cap is read as its parent's text, and the groups
-    /// around it close where they should.
     #[test]
     fn rtf_deep_nesting_read() {
         let depth = MAX_GROUP_DEPTH * 4;
@@ -327,8 +318,7 @@ Aos onze dias, \u8220?reuni\u227?o\u8221? \endash  pauta\tab item\par
         assert_eq!(text, "deep\nafter");
     }
 
-    /// Guards: bound: each level kept apart costs memory, so a hundred thousand
-    /// are not: that deep, a skipped destination skips the rest of its parent.
+    /// A skipped destination past the cap hides the rest of its parent.
     #[test]
     fn rtf_nesting_is_capped() {
         const DEPTH: usize = 100_000;
@@ -341,7 +331,6 @@ Aos onze dias, \u8220?reuni\u227?o\u8221? \endash  pauta\tab item\par
         assert_eq!(text, "after");
     }
 
-    /// A skipped destination opened past the cap hides only its own text.
     #[test]
     fn rtf_skip_past_cap_ends() {
         let mut rtf = br"{\rtf1".to_vec();

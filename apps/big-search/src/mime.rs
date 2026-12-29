@@ -1,24 +1,19 @@
-//! A file's media type, as the desktop's own database has it.
+//! A file's media type, from the desktop's shared-mime-info database.
 //!
-//! The name decides whenever one type holds the heaviest matching glob: that
-//! costs a map lookup and no read, which is the case for nearly every file.
-//! Only a name with no type, or with several tied at the top (`.ts` is a video
-//! or a Qt translation), has its first bytes read (`file-format`, pure Rust
-//! like every parser here), and among the name's candidates the one the
-//! content is, or descends from most closely, wins: text makes a `.ts`
-//! TypeScript, a transport stream makes it a video. Directories, empty files
-//! and anything not a regular file are never opened (a FIFO would block the
-//! scan).
+//! The name decides when one type holds its heaviest matching glob, which costs no
+//! read. A name with no type, or with several tied at the top (`.ts` is a video or a Qt
+//! translation), has its first bytes read, and the candidate the content is, or
+//! descends from most closely, wins. Directories, empty files and anything not a
+//! regular file are never opened.
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-/// Bytes read to tell a file's type: past the deepest signature `file-format`
-/// looks for (an ISO 9660 volume's, at 32 769).
+/// Past the deepest signature `file-format` looks for, an ISO 9660 volume's at 32,769.
 const HEAD_BYTES: u64 = 40 * 1024;
 
-/// The type of a directory, and of a link to one.
+/// Also the type of a link to a directory.
 pub(crate) const DIRECTORY: &str = "inode/directory";
 
 struct Glob {
@@ -28,10 +23,10 @@ struct Glob {
 
 #[derive(Default)]
 struct Database {
-    /// `*.suffix` patterns, lowercase suffix → the types it names.
+    /// `*.suffix` patterns, by lowercase suffix.
     suffixes: HashMap<String, Vec<Glob>>,
-    /// The case-sensitive ones (`cs` flag), matched first: `*.c` is C,
-    /// `*.C` C++, where case-folded they are one ambiguous suffix.
+    /// Patterns with the `cs` flag, matched first: `*.c` is C and `*.C` is C++, one
+    /// ambiguous suffix when case-folded.
     cased_suffixes: HashMap<String, Vec<Glob>>,
     /// Whole names (`Makefile`), matched exactly.
     literals: HashMap<String, Vec<Glob>>,
@@ -64,9 +59,9 @@ impl Database {
         db
     }
 
-    /// `weight:type:pattern[:flags]` lines. Only plain suffixes and whole names
-    /// are kept: the other shapes are a handful of rare types, and matching
-    /// them would cost every file a pattern walk.
+    /// `weight:type:pattern[:flags]` lines. Only plain suffixes and whole names are
+    /// kept: the other shapes name a handful of rare types, and matching them would
+    /// cost every file a pattern walk.
     fn add_globs(&mut self, text: &str) {
         for line in text.lines().filter(|line| !line.starts_with('#')) {
             let mut fields = line.splitn(4, ':');
@@ -109,8 +104,8 @@ impl Database {
         }
     }
 
-    /// The types `name` may be: a whole-name match, else its longest suffix's,
-    /// the case-sensitive patterns first.
+    /// A whole-name match, else the longest suffix's types, case-sensitive patterns
+    /// first.
     fn candidates(&self, name: &str) -> &[Glob] {
         if let Some(globs) = self.literals.get(name) {
             return globs;
@@ -132,7 +127,7 @@ impl Database {
         self.aliases.get(mime).map_or(mime, String::as_str)
     }
 
-    /// How many subclass steps lead from `mime` up to `ancestor`, if any do.
+    /// How many subclass steps lead from `mime` up to `ancestor`.
     fn distance(&self, mime: &str, ancestor: &str) -> Option<usize> {
         let mut level = vec![self.canonical(mime).to_string()];
         for steps in 0..8 {
@@ -150,8 +145,8 @@ impl Database {
     }
 
     fn of(&self, path: &Path, known: Option<&std::fs::Metadata>) -> Option<String> {
-        // A link is typed as what it points to. Without metadata the path is
-        // read, or a directory named `conf.d` would be typed by its name.
+        // A link has its target's type. Without metadata the path is still looked at,
+        // or a directory named `conf.d` would be typed by its name.
         let followed;
         let known = match known {
             Some(metadata) if metadata.is_symlink() => {
@@ -174,9 +169,9 @@ impl Database {
         self.settle_by_content(path, self.candidates(name))
     }
 
-    /// The type the name and `known` settle, if they do, without a read.
+    /// The type the name and `known` settle without a read.
     fn settle_by_name(&self, path: &Path, known: Option<&std::fs::Metadata>) -> Option<&str> {
-        // `conf.d` is a directory, not D source, and an empty `.mp4` no video.
+        // `conf.d` is a directory, not D source, and an empty `.mp4` is no video.
         if known.is_some_and(std::fs::Metadata::is_dir) {
             return Some(DIRECTORY);
         }
@@ -184,9 +179,8 @@ impl Database {
             return Some("application/x-zerosize");
         }
         let candidates = self.candidates(path.file_name()?.to_str()?);
-        // shared-mime-info's checking order: the heaviest glob decides when
-        // one type holds it. `*.html` is also XHTML and `*.png` also APNG, at
-        // lower weights; only a tie at the top is worth reading the file for.
+        // shared-mime-info's checking order: the heaviest glob decides when one type
+        // holds it. `*.html` is also XHTML and `*.png` also APNG, at lower weights.
         let top = candidates.iter().map(|glob| glob.weight).max();
         let mut leaders = candidates.iter().filter(|glob| Some(glob.weight) == top);
         let first = leaders.next()?;
@@ -195,10 +189,9 @@ impl Database {
             .then_some(first.mime.as_str())
     }
 
-    /// Choose among several name candidates by what the file's first bytes say.
     fn settle_by_content(&self, path: &Path, candidates: &[Glob]) -> Option<String> {
-        // Between equal weights, the database's own order (`max_by_key`
-        // alone keeps the last).
+        // The database's order decides between equal weights; `max_by_key` alone keeps
+        // the last.
         let heaviest = || {
             candidates
                 .iter()
@@ -210,9 +203,9 @@ impl Database {
             return heaviest().or_else(|| Some("application/octet-stream".to_string()));
         };
         let content = self.canonical(&content).to_string();
-        // The candidate the content is, or descends from most closely; the
-        // name's weight breaks a tie. Content that confirms none is what the
-        // file is: a `.png` that holds a JPEG, or HTML from a failed download.
+        // The candidate the content is, or descends from most closely; the glob's
+        // weight breaks a tie. Content that confirms none is what the file is: a `.png`
+        // holding a JPEG, or HTML from a failed download.
         candidates
             .iter()
             .filter_map(|glob| {
@@ -225,11 +218,9 @@ impl Database {
     }
 }
 
-/// What the first bytes say, or `None` when they say nothing (unknown binary,
-/// or unreadable).
+/// `None` when the first bytes are unreadable or match nothing known.
 fn sniff(path: &Path) -> Option<String> {
-    // Room for the whole head up front: an empty Vec makes `read_to_end` probe
-    // with a tiny read and then grow, several syscalls for every file sniffed.
+    // Sized up front: an empty `Vec` costs several more reads for each file.
     let mut head = Vec::with_capacity(HEAD_BYTES as usize);
     crate::regular_file::open(path)?
         .take(HEAD_BYTES)
@@ -237,13 +228,13 @@ fn sniff(path: &Path) -> Option<String> {
         .ok()?;
     let format = file_format::FileFormat::from_bytes(&head);
     let mime = format.media_type();
-    // Text is UTF-8 without a NUL; the head may end inside a character.
+    // The head may end inside a character.
     let text = !head.contains(&0)
         && std::str::from_utf8(&head).map_or_else(|e| e.error_len().is_none(), |_| true);
-    // A media signature inside text is a coincidence ("### freedreno" holds
-    // QuickTime's `free` atom at byte 4), for 40 KiB of real audio, video or a
-    // raster image always hold a NUL. Other signatures found in text (PGP
-    // armor, HTML, SVG) are what the text is.
+    // A media signature inside text is a coincidence ("### freedreno" holds QuickTime's
+    // `free` atom at byte 4), since 40 KiB of real audio, video or a raster image
+    // always hold a NUL. Other signatures found in text (PGP armor, HTML, SVG) are what
+    // the text is.
     let media = ["video/", "audio/", "image/"]
         .iter()
         .any(|major| mime.starts_with(major))
@@ -254,7 +245,7 @@ fn sniff(path: &Path) -> Option<String> {
     (mime != "application/octet-stream").then(|| mime.to_string())
 }
 
-/// Where shared-mime-info lives: the user's data dir, then the system's.
+/// Where shared-mime-info lives: the user's data folder, then the system's.
 fn data_dirs() -> Vec<PathBuf> {
     let system = std::env::var("XDG_DATA_DIRS")
         .ok()
@@ -275,16 +266,14 @@ fn database() -> &'static Database {
     DATABASE.get_or_init(Database::load)
 }
 
-/// The media type of `path`, or `None` when it has none to tell (a FIFO, a
-/// device, a path that is gone). `metadata`, when the caller has it (the
-/// scan's walk does), saves a `stat`.
+/// The media type of `path`; `None` when its name settles none and it is gone or not a
+/// regular file. `metadata`, when the caller has it, saves a `stat`.
 #[must_use]
 pub fn of(path: &Path, metadata: Option<&std::fs::Metadata>) -> Option<String> {
     database().of(path, metadata)
 }
 
-/// [`of`] for a regular file whose name settles its type; `None` when its
-/// content would have to be read.
+/// `None` when `path` is no regular file or its content would have to be read.
 pub(crate) fn of_name(path: &Path, metadata: &std::fs::Metadata) -> Option<String> {
     metadata
         .is_file()
@@ -292,7 +281,7 @@ pub(crate) fn of_name(path: &Path, metadata: &std::fs::Metadata) -> Option<Strin
         .map(str::to_string)
 }
 
-/// Whether `mime` is what `wanted` asks for: the same type, or `major/*`.
+/// `wanted` is a type, or `major/*`.
 #[must_use]
 pub fn matches(mime: &str, wanted: &str) -> bool {
     match wanted.strip_suffix("/*") {
@@ -347,7 +336,6 @@ mod tests {
     #[test]
     fn single_type_name_skips_read() {
         let db = database();
-        // The path does not exist: a read would fail and give no type.
         let missing = Path::new("/nowhere/Film.MP4");
         assert_eq!(db.of(missing, None).as_deref(), Some("video/mp4"));
         assert_eq!(
@@ -367,8 +355,7 @@ mod tests {
             db.of(Path::new("/nowhere/Widget.C"), None).as_deref(),
             Some("text/x-c++src")
         );
-        // A lighter second type does not make the name ambiguous: these paths
-        // do not exist, so any answer came from the name alone.
+        // A lighter second type does not make the name ambiguous.
         assert_eq!(
             db.of(Path::new("/nowhere/page.html"), None).as_deref(),
             Some("text/html")
@@ -417,7 +404,6 @@ mod tests {
             .as_deref(),
             Some("text/vnd.trolltech.linguist")
         );
-        // Content that confirms no candidate is what the file is.
         let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
         png.extend([0_u8; 64]);
         assert_eq!(
@@ -437,7 +423,6 @@ mod tests {
         };
         let mut stream = vec![0_u8; 188 * 4];
         stream.iter_mut().step_by(188).for_each(|byte| *byte = 0x47);
-        // No extension at all: the content alone.
         assert_eq!(
             db.of(&write("clip", &stream), None).as_deref(),
             Some("video/mp2t")

@@ -1,10 +1,8 @@
 //! Document kind from the words at its top, in Portuguese, English and Spanish.
 //!
-//! A document usually names itself in its first lines ("CONTRATO DE LOCAÇÃO",
-//! "MINUTES OF THE MEETING", "ACTA DE LA SESIÓN"). Each kind has a pattern per
-//! language over the normalized first 600 characters; the earliest hit wins, and
-//! the language of that pattern is the language of the word used in the file
-//! name. Text in other languages gets no kind and is named by its title.
+//! Each kind has a pattern per language over the normalized first 600 characters. The
+//! earliest match wins, and its language is that of the word in the file name. Text in
+//! other languages gets no kind and is named by its title.
 
 use std::sync::LazyLock;
 
@@ -195,9 +193,9 @@ const RULES: &[(&str, &str, &str)] = &[
     ("es", "anotacoes", r"^apuntes\b"),
 ];
 
-/// All rules as one alternation, one group per rule: the leftmost match wins and,
-/// at the same position, the earlier rule (the tie order of `RULES`). One
-/// automaton instead of one per rule keeps start-up time and memory small.
+/// All rules as one alternation, one group per rule: the leftmost match wins and, at
+/// the same position, the earlier rule. One automaton keeps start-up time and memory
+/// small.
 static COMBINED: LazyLock<Regex> = LazyLock::new(|| {
     // Groups inside a rule become non-capturing, so group i + 1 is rule i.
     let alternation: Vec<String> = RULES
@@ -207,15 +205,13 @@ static COMBINED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&alternation.join("|")).expect("kind patterns are valid")
 });
 
-/// The kind named earliest in the document's head, with the language that named
-/// it. A kind named only in passing, in prose below a heading, is skipped: a
-/// checklist that cites "the annual Network Threat Report" is not a report; and
-/// a "Case Report" is an article.
+/// The kind named earliest in the document's head, with the language that named it. A
+/// kind named only in passing, in prose below a heading, is skipped: a checklist that
+/// cites "the annual Network Threat Report" is not a report.
 pub fn by_rules(text: &str) -> Option<(&'static str, &'static str)> {
     let lines = content_lines(first_chars(text, HEAD_CHARS));
-    // The normalized head, line by line: `norm` turns a line break into one
-    // space, so joining the normalized lines gives the same string, and the end
-    // of each line in it tells which line a match falls on.
+    // The normalized lines joined are what `norm` gives for the whole head, and the end
+    // of each tells which line a match falls on.
     let mut head = String::new();
     let mut ends = Vec::with_capacity(lines.len());
     for line in &lines {
@@ -245,18 +241,16 @@ pub fn by_rules(text: &str) -> Option<(&'static str, &'static str)> {
     })
 }
 
-/// Whether a normalized line names some kind ("Ofício nº 027/2026" does).
 pub fn names_a_kind(normalized: &str) -> bool {
     COMBINED.is_match(normalized)
 }
 
-/// Whether a normalized line opens with a kind ("real decreto 105 2025 de…").
 pub fn opens_with_kind(normalized: &str) -> bool {
     COMBINED.find(normalized).is_some_and(|m| m.start() == 0)
 }
 
-/// The words a file name opens with, by kind, in the document's own language:
-/// a name the document would give itself, whatever the desktop's language.
+/// The word a file name opens with, by kind, in the document's own language whatever
+/// the desktop's.
 const LABELS_EN: &[(&str, &str)] = &[
     ("nota_fiscal", "Invoice"),
     ("recibo", "Receipt"),
@@ -277,9 +271,8 @@ const LABELS_PT: &[(&str, &str)] = &[
     ("contrato", "Contrato"),
 ];
 
-/// The word a file name opens with for `kind`, in the language that named it,
-/// only for kinds whose own words are evidence enough (an invoice says
-/// "nota fiscal"); an article or a report is named by its title alone.
+/// Only for kinds whose own words are evidence enough (an invoice says "nota fiscal"):
+/// an article or a report is named by its title alone.
 pub fn label(kind: &str, lang: &str) -> Option<&'static str> {
     let labels = match lang {
         "en" => LABELS_EN,

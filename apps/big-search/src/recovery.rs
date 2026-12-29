@@ -1,17 +1,17 @@
-//! Bringing the indexes and the state database back in line, after a crash, a
-//! power cut or a damaged file left one behind the other. Called with the index
-//! lock held.
+//! Brings the indexes and the state database back in line after a crash, a power cut or
+//! a damaged file left one behind the other. Every function here is called with the
+//! index lock held.
 use crate::catalogue::State;
 use crate::{catalogue, content, index, paths, scan, watch};
 use anyhow::{Context, Result};
 use tantivy::Index;
 
-/// The name catalogue and how many paths it holds. A damaged database is set
-/// aside for a new one: it holds nothing a walk does not find again. Called with
-/// the index lock held, before anything else opens the database.
+/// The name catalogue and how many paths it holds, opened before anything else opens
+/// the database. A damaged database is set aside for a new one: a walk finds everything
+/// in it again.
 ///
-/// Every page is read when `read_all` asks, and after a run that left no
-/// record: damage may be what it failed on.
+/// Every page is read when `read_all` asks, and after a run that left no record, since
+/// damage may be what it failed on.
 pub fn open_sound_name_state(read_all: bool) -> Result<(u64, State)> {
     let db_path = paths::state_db_path();
     let open = || {
@@ -36,9 +36,9 @@ pub fn open_sound_name_state(read_all: bool) -> Result<(u64, State)> {
     })
 }
 
-/// Have the name index hold what its catalogue does: a few missing documents are
-/// added back, and an index further apart is emptied together with the
-/// catalogue, for the walk that follows to fill both.
+/// Makes the name index hold what the catalogue does. A few missing documents are added
+/// back; an index further apart is emptied with the catalogue, for the walk that
+/// follows to fill both.
 pub fn match_name_index(index: &mut Index, catalogued: u64, state: &mut State) -> Result<()> {
     let indexed = index::document_count(&index::fixed_reader(index)?);
     let missing = catalogued.saturating_sub(indexed);
@@ -57,12 +57,12 @@ pub fn match_name_index(index: &mut Index, catalogued: u64, state: &mut State) -
     state.persist()
 }
 
-/// Missing documents always worth adding back rather than walking every source;
-/// past it, a hundredth of the catalogue is.
+/// Missing documents always worth adding back instead of walking every source; past it,
+/// a hundredth of the catalogue is.
 const MIN_REPAIRABLE: u64 = 1_000;
 
-/// Whether the index holds far more documents than the catalogue has paths. Some
-/// are left by a run cut short between its two commits.
+/// Whether the index holds far more documents than the catalogue has paths. A run cut
+/// short between its two commits leaves a few.
 fn has_surplus(indexed: u64, catalogued: u64) -> bool {
     const ALWAYS_ALLOWED: u64 = 10_000;
     let allowed = if catalogued == 0 {
@@ -73,7 +73,6 @@ fn has_surplus(indexed: u64, catalogued: u64) -> bool {
     indexed > catalogued + allowed
 }
 
-/// Adds back the name documents of catalogued paths the index lost.
 fn add_missing_names(index: &Index, state: &mut State) -> Result<()> {
     let f = index::fields(index)?;
     state.begin_scan()?;
@@ -97,15 +96,14 @@ fn add_missing_names(index: &Index, state: &mut State) -> Result<()> {
     Ok(())
 }
 
-/// Forget what was read of every file when the content index turns out empty.
+/// Forgets which files were read when the content index turns out empty.
 pub fn match_content_state(content_index: &Index) -> Result<()> {
     if index::is_content_state_synced(&paths::content_index_dir()) {
         return Ok(());
     }
     let read = State::open(&paths::state_db_path(), catalogue::CONTENT_NAMESPACE)?.count()?;
-    // Only an empty index proves the rows lie: a file without text keeps a row
-    // and no document, so fewer documents than rows is normal and must not wipe
-    // the extraction done so far.
+    // Only an empty index proves the rows wrong: a file without text keeps a row and no
+    // document, so fewer documents than rows is normal.
     if read > 0 && index::document_count(&index::fixed_reader(content_index)?) == 0 {
         log::warn!("the content index is empty for {read} files read; reading them again");
         content::clear_content_state(&[])?;
@@ -113,7 +111,8 @@ pub fn match_content_state(content_index: &Index) -> Result<()> {
     Ok(())
 }
 
-/// Empty the content index and forget what was read, with content turned off.
+/// Empties the content index and forgets which files were read, for when content is
+/// turned off.
 pub fn clear_content(content_index: &Index) -> Result<()> {
     content::clear_content_state(&[])?;
     let mut writer = index::background_writer(content_index).context("content writer")?;

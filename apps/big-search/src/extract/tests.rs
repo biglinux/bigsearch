@@ -4,8 +4,7 @@ use super::office::slide_names;
 use super::*;
 use std::io::Write;
 
-/// The content worker checks a path is a regular file before the readers open
-/// it; a FIFO renamed into place between the two gets no text instead of a wait.
+/// A `stat` taken before the open cannot see a FIFO renamed into place since.
 #[test]
 fn readers_pass_over_fifo() {
     let dir = temporary_extract_dir("fifo");
@@ -46,8 +45,6 @@ fn pages_and_markdown_name_titles() {
     );
 }
 
-/// A saved page is indexed by what a reader sees, and still tells big-docinfo
-/// its title and heading.
 #[test]
 fn html_page_indexed_as_text() {
     let dir = temporary_extract_dir("html");
@@ -81,8 +78,8 @@ fn html_page_indexed_as_text() {
     assert!(page.text.contains("Relatório"));
 }
 
-/// Expected values from the HTML standard: tag open state, comments and the
-/// numeric character reference table.
+/// Expected values from the HTML standard: tag open state, comments and the numeric
+/// character reference table.
 #[test]
 fn html_comments_dropped_text_kept() {
     for (html, text) in [
@@ -123,8 +120,6 @@ fn unclosed_script_hides_the_rest() {
     assert_eq!(html_text("<p>kept<script>a<script>b<style>c"), "\nkept");
 }
 
-/// Paragraphs become lines, a word Word split across runs stays whole, and
-/// entity references come back as characters.
 #[test]
 fn office_lines_keep_whole_words() {
     let docx = br#"<w:document><w:body><w:p><w:r><w:instrText> XE "index" </w:instrText></w:r><w:r><w:t>Re</w:t></w:r><w:r><w:delText>xx</w:delText></w:r><w:r><w:t>lat&#243;rio</w:t></w:r></w:p><w:p><w:r><w:t xml:space="preserve">Lopes &amp; Filhos</w:t></w:r><w:r><w:br/></w:r><w:r><w:t>Curitiba</w:t></w:r></w:p></w:body></w:document>"#;
@@ -155,15 +150,13 @@ fn text_file_and_binary_reject() {
 
     let bin = dir.join("blob.txt");
     std::fs::write(&bin, [0u8, 1, 2, 3, 0, 9]).unwrap();
-    assert!(content(&bin).is_none()); // NUL → binary
+    assert!(content(&bin).is_none());
 
     let unknown = dir.join("thing.xyz");
     std::fs::write(&unknown, b"data").unwrap();
-    assert!(content(&unknown).is_none()); // not content-eligible
+    assert!(content(&unknown).is_none());
 }
 
-/// Each kind of document is read up to the input cap that governs it, and
-/// refused past it.
 #[test]
 fn documents_over_input_cap_refused() {
     let _programs = crate::test_env::fake_programs(&[
@@ -225,7 +218,6 @@ fn documents_over_input_cap_refused() {
     }
 }
 
-/// An office archive in memory holding `parts`.
 fn office_zip(parts: &[(impl AsRef<str>, impl AsRef<[u8]>)]) -> std::io::Cursor<Vec<u8>> {
     let mut zw = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     for (name, body) in parts {
@@ -237,8 +229,8 @@ fn office_zip(parts: &[(impl AsRef<str>, impl AsRef<[u8]>)]) -> std::io::Cursor<
     zip
 }
 
-/// `zip` with every entry of `size` bytes declared as a deflate stream of them
-/// that inflates to nothing (the header fields of APPNOTE 4.3.7 and 4.3.12).
+/// Declares every entry of `size` bytes as a deflate stream that inflates to nothing
+/// (the header fields of APPNOTE 4.3.7 and 4.3.12).
 fn declared_deflate(zip: std::io::Cursor<Vec<u8>>, size: u32) -> std::io::Cursor<Vec<u8>> {
     let mut bytes = zip.into_inner();
     for (signature, method_at) in [(b"PK\x03\x04", 8), (b"PK\x01\x02", 10)] {
@@ -256,9 +248,9 @@ fn declared_deflate(zip: std::io::Cursor<Vec<u8>>, size: u32) -> std::io::Cursor
     std::io::Cursor::new(bytes)
 }
 
-/// What the index reads from an office file, per ECMA-376: the runs of a
-/// paragraph are one text, deleted text and field codes are not the document's,
-/// each `si` is one shared string and `rPh` only its phonetic reading.
+/// Expected text per ECMA-376: the runs of a paragraph are one text, deleted text and
+/// field codes are left out, each `si` is one shared string and `rPh` only its phonetic
+/// reading.
 #[test]
 fn office_index_text_as_written() {
     let docx = r#"<w:document><w:body><w:p><w:r><w:instrText> HYPERLINK "x" </w:instrText></w:r><w:r><w:t>Re</w:t></w:r><w:r><w:delText>xx</w:delText></w:r><w:r><w:t>lat&#243;rio</w:t></w:r></w:p></w:body></w:document>"#;
@@ -304,8 +296,8 @@ fn office_index_text_as_written() {
     }
 }
 
-/// ECMA-376 18.3.1.4: `t` is the cell's type. `s` indexes the shared table,
-/// `n`, `b` and `e` hold no text; `inlineStr` and a formula's `str` do.
+/// ECMA-376 18.3.1.4: `t` is the cell's type. `s` indexes the shared table, `n`, `b`
+/// and `e` hold no text; `inlineStr` and a formula's `str` do.
 #[test]
 fn xlsx_sheet_strings_indexed() {
     let sheet = r#"<x:worksheet><x:sheetData>
@@ -316,8 +308,6 @@ fn xlsx_sheet_strings_indexed() {
     assert_eq!(text.as_deref(), Some("Relatório\tTotal geral\nFim\n"));
 }
 
-/// A docx's headers, footers and notes follow its body; a pptx's speaker notes
-/// follow its slides.
 #[test]
 fn office_text_outside_body_indexed() {
     let docx = [
@@ -355,8 +345,6 @@ fn office_text_outside_body_indexed() {
     assert_eq!(text.as_deref(), Some("Slide\nFala\n"));
 }
 
-/// An archive declaring more entries than [`MAX_ZIP_ENTRIES`] is refused before
-/// any part is read; one at the cap is read.
 #[test]
 fn zip_entry_cap_refuses_one_more() {
     let docx = |entries: usize| {
@@ -372,8 +360,6 @@ fn zip_entry_cap_refuses_one_more() {
     assert_eq!(docx(MAX_ZIP_ENTRIES + 1), None);
 }
 
-/// Parts are read until the archive's markup budget, four extraction caps, is
-/// spent: a part past it is not read.
 #[test]
 fn archive_markup_budget_stops_reading() {
     let _lock = crate::test_env::env_lock();
@@ -394,8 +380,8 @@ fn archive_markup_budget_stops_reading() {
     );
     assert_eq!(office_text_from_reader(office_zip(&parts), "xlsx"), None);
 
-    // Empty stored blocks, then an empty final one (RFC 1951): a part that
-    // yields nothing costs the budget its compressed size.
+    // Empty stored blocks, then an empty final one (RFC 1951): a part that yields
+    // nothing costs the budget its compressed size.
     let mut nothing = [0, 0, 0, 0xff, 0xff].repeat((1 << 20) / 5);
     nothing.extend_from_slice(&[3, 0]);
     let size = u32::try_from(nothing.len()).unwrap();
@@ -431,7 +417,6 @@ fn docx_zip_xml_extraction() {
     assert!(text.contains("budget"));
 }
 
-/// The parts of an EPUB whose spine lists `chapters` in their order.
 fn book(chapters: &[&str]) -> Vec<(String, String)> {
     let container = r#"<container><rootfile full-path="book.opf"/></container>"#;
     let items: String = (0..chapters.len())
@@ -451,8 +436,6 @@ fn book(chapters: &[&str]) -> Vec<(String, String)> {
     parts
 }
 
-/// Chapters of markup without text never reach the output cap: the book stops
-/// at its own budget of four extraction caps.
 #[test]
 fn epub_markup_budget_stops_reading() {
     let _lock = crate::test_env::env_lock();
@@ -470,8 +453,6 @@ fn epub_markup_budget_stops_reading() {
     assert_eq!(read(4), None);
 }
 
-/// An EPUB reads in its spine's order, from the package `container.xml`
-/// names, with the title its metadata declares.
 #[test]
 fn epub_reads_spine_in_order() {
     let dir = temporary_extract_dir("epub");
@@ -507,7 +488,6 @@ fn epub_reads_spine_in_order() {
     assert!(is_content_path(&path));
     let (text, title) = read_epub(&path).unwrap();
     assert_eq!(title.as_deref(), Some("Dom Casmurro & Cia"));
-    // A chapter the spine lists twice is read once.
     assert_eq!(text.matches("Do título").count(), 1, "{text:?}");
     let (first, second) = (
         text.find("Do título").unwrap(),
@@ -519,7 +499,7 @@ fn epub_reads_spine_in_order() {
     );
 }
 
-/// A web page exported as a Word file, as web applications do.
+/// Web applications export a page under a Word name.
 #[test]
 fn html_in_doc_reads_as_page() {
     let dir = temporary_extract_dir("htmldoc");
@@ -541,8 +521,6 @@ fn html_in_doc_reads_as_page() {
     );
 }
 
-/// Programs save the zip formats under the old extensions, and downloads mix
-/// them: the parts tell the format.
 #[test]
 fn misnamed_office_document_read() {
     let dir = temporary_extract_dir("misnamed-office");
@@ -566,8 +544,6 @@ fn misnamed_office_document_read() {
     }
 }
 
-/// Guards: bound: a spine naming one long file over and over costs that file
-/// once, and an endless one stops at the limit.
 #[test]
 fn epub_spine_is_bounded() {
     let long = "a".repeat(10_000);
@@ -623,7 +599,6 @@ fn docx_without_breaks_reports_no_page() {
                 .unwrap();
         zw.finish().unwrap();
     }
-    // term is present, but no cached page breaks → no page reported (no guess).
     assert!(pages_with(&path, &["soloword".to_string()]).is_empty());
 }
 
@@ -669,9 +644,9 @@ fn zip_entries_match_stored_bytes() {
     assert!(zip_entry(&mut zip, "plain.xml").is_ok());
 }
 
-/// Bytes before the header do not make a document its own source.
 #[test]
 fn late_header_is_no_text() {
+    let _lock = crate::test_env::env_lock();
     let dir = temporary_extract_dir("late-header");
     let pdf = dir.join("scan.pdf");
     std::fs::write(&pdf, "\n%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n").unwrap();
@@ -681,8 +656,7 @@ fn late_header_is_no_text() {
     assert_eq!(content(&rtf).as_deref().map(str::trim), Some("segredo"));
 }
 
-/// Guards: bound: looking for a repeated name compares it with every one before
-/// it, minutes of a CPU for a crafted element.
+/// Looking for a repeated name costs minutes of CPU on a crafted element.
 #[test]
 fn repeated_attributes_read_plainly() {
     let element = quick_xml::events::BytesStart::from_content(r#"c a="1" a="2" t="str""#, 1);
@@ -692,11 +666,10 @@ fn repeated_attributes_read_plainly() {
     assert_eq!(names, ["a", "a", "t"]);
 }
 
-/// The real programs accept the options they are given and write UTF-8: a
-/// document LibreOffice saved as Word 97, and the smallest PDF with text.
+/// The documents are one LibreOffice saved as Word 97 and the smallest PDF with text.
 #[test]
 fn installed_programs_read_documents() {
-    // Another test's stand-ins would be first on `PATH`.
+    // Another test's stand-ins would come first on `PATH`.
     let _lock = crate::test_env::env_lock();
     let dir = temporary_extract_dir("installed");
     let word = dir.join("-report.doc");
@@ -722,9 +695,6 @@ fn installed_programs_read_documents() {
     assert_eq!(content(&pdf).as_deref().map(str::trim), Some("Coração"));
 }
 
-/// A `.doc` is read by what it holds: OLE2 through `antiword` (argv checked by
-/// a fake one on PATH), RTF and PDF saved as `.doc` by their readers, text as
-/// text.
 #[test]
 fn doc_files_route_by_content() {
     let _programs = crate::test_env::fake_programs(&[

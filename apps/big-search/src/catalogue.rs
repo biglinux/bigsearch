@@ -1,7 +1,9 @@
-//! Persisted `path → (mtime, size)` cache. Drives incremental dedup (unchanged
-//! files are never re-extracted) and deletion detection on a full reconcile.
-//! Stored in SQLite so each persist writes only changed rows instead of a full
-//! JSON catalog rewrite.
+//! The catalogue: `path -> (mtime, size)` rows in `state.sqlite`, in namespaces for the
+//! paths found in the sources, the files the content pass has read and the folders
+//! watched. It tells the passes which files changed and which are gone.
+//!
+//! Every row can be read from the sources again. What no walk can bring back belongs to
+//! the stores of `history` and `origin`.
 use crate::sqlite::{self, subtree_range};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -18,13 +20,12 @@ pub use listing::CatalogueReader;
 pub(crate) use listing::ListOrder;
 use rows::{merge_scan_rows, write_pending};
 
-/// Namespace of the content-extraction state inside the shared state database.
+/// The files the content pass has read, with the mtime and size they had.
 pub(crate) const CONTENT_NAMESPACE: &str = "content";
-/// Namespace of the name-catalogue state inside the shared state database.
+/// The paths found in the sources.
 pub const NAME_NAMESPACE: &str = "name";
-/// Namespace of the folders the watcher holds a watch on, so a start can watch
-/// them again without walking the sources (see `watch::saved_run_started`).
-/// Rows carry no mtime or size.
+/// The folders the watcher holds a watch on, so a start can watch them without walking
+/// the sources (`watch::saved_run_started`). The size column holds each folder's inode.
 pub const WATCH_NAMESPACE: &str = "watch";
 
 pub struct State {
@@ -32,21 +33,20 @@ pub struct State {
     namespace: String,
     conn: Connection,
     pending: HashMap<String, PendingChange>,
-    /// Folders removed with everything under them since the last persist. Their
-    /// rows are dropped as one key range when it runs, never read into memory.
+    /// Folders removed with everything under them since the last persist, which drops
+    /// their rows as one key range without reading them.
     removed_trees: Vec<String>,
     clear_before_persist: bool,
-    /// The folders whose rows that clear leaves.
+    /// The folders whose rows the clear leaves.
     kept_on_clear: Vec<String>,
     dirty: bool,
     changes: Changes,
 }
 
-/// A difference a reconciliation pass found (see `State::scan_changes_after`).
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ScanChange {
-    /// On disk with this `(mtime, size)`, which the catalogue records otherwise
-    /// (`recorded`) or not at all.
+    /// On disk with this `(mtime, size)`, which differs from the catalogue's
+    /// (`recorded`).
     Seen {
         path: PathBuf,
         mtime: i64,
@@ -64,7 +64,6 @@ enum PendingChange {
 }
 
 impl State {
-    /// The `namespace` rows of the state database at `db_path`.
     pub fn open(db_path: &Path, namespace: &str) -> Result<Self> {
         Ok(State {
             db_path: db_path.to_path_buf(),
@@ -79,14 +78,11 @@ impl State {
         })
     }
 
-    /// Whether `path` is recorded with exactly this mtime and size.
     pub fn unchanged(&self, path: &Path, mtime: i64, size: u64) -> Result<bool> {
         Ok(self.recorded(path)? == Some((mtime, size)))
     }
 
-    /// The mtime and size `path` is catalogued with, or `None` when it is not
-    /// catalogued. One lookup answers both of the scanner's questions: is it
-    /// unchanged, and is it known at all.
+    /// The mtime and size `path` is catalogued with, pending changes included.
     pub fn recorded(&self, path: &Path) -> Result<Option<(i64, u64)>> {
         let path_key = key(path);
         match self.pending.get(&path_key).copied() {
@@ -97,7 +93,7 @@ impl State {
         }
     }
 
-    /// The persisted row of `path_key`, pending changes ignored.
+    /// The persisted row alone, pending changes ignored.
     fn stored(&self, path_key: &str) -> Result<Option<(i64, u64)>> {
         self.conn
             .prepare_cached("SELECT mtime, size FROM file_state WHERE namespace = ?1 AND path = ?2")
@@ -110,9 +106,8 @@ impl State {
             .with_context(|| format!("look up {path_key}"))
     }
 
-    /// Whether `path` is catalogued at all (any mtime/size). A catalogued path
-    /// already has its name document indexed, so a metadata-only change must
-    /// not rewrite the name index.
+    /// Whether `path` is catalogued with any mtime and size. It then has its name
+    /// document, which a change of metadata alone must not rewrite.
     pub fn contains(&self, path: &Path) -> Result<bool> {
         Ok(self.recorded(path)?.is_some())
     }
@@ -131,8 +126,7 @@ impl State {
     /// The persisted paths directly inside `dir`.
     pub(crate) fn children(&self, dir: &Path) -> Result<Vec<PathBuf>> {
         let (low, high) = subtree_range(&key(dir));
-        // substr() and length() both count characters, so they agree with
-        // each other whatever the path holds.
+        // substr() and length() both count characters, so they agree on any path.
         let mut statement = self.conn.prepare_cached(
             "SELECT path FROM file_state
               WHERE namespace = ?1 AND path >= ?2 AND path < ?3
@@ -174,7 +168,7 @@ impl State {
         Ok(paths.into_iter().map(PathBuf::from).collect())
     }
 
-    /// Forget `path` and every path under it. A folder moved away, to the trash
+    /// Forgets `path` and every path under it. A folder moved away, to the trash
     /// included, is one event naming the folder and none for what it held.
     pub(crate) fn remove_tree(&mut self, path: &Path) {
         let path_key = key(path);
@@ -186,15 +180,12 @@ impl State {
         self.dirty = true;
     }
 
-    /// Forget every entry. A `Rebuild` clears the index, so the cache must agree
-    /// or unchanged-checks would skip re-indexing the wiped documents.
     pub fn clear(&mut self) {
         self.clear_except(&[]);
     }
 
-    /// [`Self::clear`], leaving the rows of the folders `kept` and below: an
-    /// unplugged source keeps its entries. They read as absent, like the rest,
-    /// until [`Self::persist`].
+    /// Forgets every entry except those of the folders `kept` and below: an unplugged
+    /// source keeps its rows. Those too read as absent until [`Self::persist`].
     pub(crate) fn clear_except(&mut self, kept: &[PathBuf]) {
         self.kept_on_clear = kept.iter().map(|folder| key(folder)).collect();
         self.pending.clear();
@@ -203,44 +194,39 @@ impl State {
         self.dirty = true;
     }
 
-    /// Whether [`Self::persist`] has something to write.
     pub(crate) const fn has_unsaved(&self) -> bool {
         self.dirty
     }
 
-    /// Number of not-yet-flushed row changes. The scanner uses this to keep the
-    /// pending map bounded on machines with little memory.
+    /// Row changes not yet persisted; the scan flushes by this count to bound memory.
     pub(crate) fn pending_len(&self) -> usize {
         self.pending.len()
     }
 
-    /// Run a reconciliation pass in one transaction. Each lookup and seen-mark
-    /// would otherwise take and release the database's locks on its own, two
-    /// `fcntl` and an `fstat` apiece. Batches persisted meanwhile commit with
-    /// the pass, and a failed pass rolls all of them back.
+    /// Runs a pass over the sources in one transaction: on its own, each lookup and
+    /// seen-mark would take and release the database's locks. Batches persisted
+    /// meanwhile commit with the pass, and a failed pass rolls all of them back.
     pub(crate) fn scan_pass<T>(&mut self, pass: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         self.conn
             .execute_batch("BEGIN")
             .context("begin scan transaction")?;
         let result = pass(self);
         if result.is_err() {
-            // The caller has not committed the index either: keeping the
-            // catalogue's half would record work the index never got.
+            // The caller has not committed the index either: keeping these rows would
+            // record work the index never got.
             let _ = self.conn.execute_batch("ROLLBACK");
             return result;
         }
         if let Err(error) = self.conn.execute_batch("COMMIT") {
             // Never leave it open: every later flush would nest in it unseen.
             let _ = self.conn.execute_batch("ROLLBACK");
-            // The pass's own failure, if any, says more than the commit's.
-            result?;
             return Err(error).context("commit scan transaction");
         }
         result
     }
 
-    /// Start a low-RAM reconciliation pass. Seen paths are recorded in a SQLite
-    /// temporary B-tree instead of a process-wide `HashSet<String>`.
+    /// Starts a pass over the sources. The paths it sees go to a temporary table
+    /// instead of a set in memory.
     pub(crate) fn begin_scan(&mut self) -> Result<()> {
         self.conn
             .execute_batch(
@@ -256,9 +242,8 @@ impl State {
             .context("initialize scan seen table")
     }
 
-    /// Mark `path` as observed in the current reconciliation pass, with the
-    /// `(mtime, size)` found on disk when the pass compares them (see
-    /// [`Self::scan_changes_after`]).
+    /// Marks `path` as seen by the current pass, with the `(mtime, size)` found on disk
+    /// when the pass compares them (see [`Self::scan_changes_after`]).
     pub(crate) fn mark_seen(&mut self, path: &Path, found: Option<(i64, u64)>) -> Result<()> {
         let (mtime, size) = found.map_or((None, None), |(mtime, size)| {
             (Some(mtime), Some(u64_to_db_size(size)))
@@ -273,14 +258,10 @@ impl State {
             .context("mark path seen")
     }
 
-    /// What this pass saw that the catalogue does not hold, in path order and
-    /// strictly after `after`, with the cursor to continue from (`None` once
-    /// both sides are read).
-    ///
-    /// Both lists are read a page at a time in path order and merged here,
-    /// where a lookup per path would cost three B-tree descents with the
-    /// seen-mark and the deletion check. The catalogue must be persisted when
-    /// the pass starts; rows written meanwhile all sort at or before `after`.
+    /// The differences between the current pass and the catalogue after the path
+    /// `after`, and the cursor to continue from (`None` once both are read). The
+    /// catalogue must be persisted when the pass starts; rows written meanwhile all
+    /// sort at or before `after`.
     pub(crate) fn scan_changes_after(
         &self,
         after: &str,
@@ -312,8 +293,8 @@ impl State {
                 Some(&self.namespace),
             )?
         };
-        // Past the last row of a full page the other side may still hold
-        // smaller paths: stop there and continue from it next time.
+        // Past the last row of a full page the other side may still hold smaller paths,
+        // so the merge stops there.
         let full_end = |rows: &[(String, Option<i64>, Option<i64>)]| {
             (rows.len() == limit)
                 .then(|| rows.last().map(|row| row.0.clone()))
@@ -327,15 +308,14 @@ impl State {
         Ok((changes, end))
     }
 
-    /// Mark every cached path under the retained prefixes as seen. Used for
-    /// offline removable/network sources whose catalogues must not be deleted just
-    /// because the mount is absent during this scan.
+    /// Marks every catalogued path under `prefixes` as seen, so an unplugged source
+    /// keeps its rows.
     pub(crate) fn mark_seen_prefixes(&mut self, prefixes: &[PathBuf]) -> Result<()> {
         for prefix in prefixes {
             let prefix_text = key(prefix);
             let (low, high) = subtree_range(&prefix_text);
-            // A key range: length() and substr() count characters and would
-            // miss the descendants of a non-ASCII prefix.
+            // A key range: length() and substr() count characters and would miss the
+            // descendants of a non-ASCII prefix.
             self.conn
                 .execute(
                     "
@@ -351,8 +331,6 @@ impl State {
         Ok(())
     }
 
-    /// Batch of cached paths not seen in the current scan, lexicographically after
-    /// `after`. Batching avoids allocating the whole deletion set.
     pub(crate) fn unseen_paths_after(
         &self,
         after: Option<&str>,
@@ -361,10 +339,10 @@ impl State {
         if limit == 0 || self.clear_before_persist {
             return Ok(Vec::new());
         }
-        // The empty cursor sorts before every (absolute) path, so a bare
-        // `path > ?` also starts a pass. Every keyset query here relies on that:
-        // an `?2 = '' OR` guard stops SQLite seeking the primary key, and each
-        // page becomes a scan from the namespace's first row.
+        // The empty cursor sorts before every absolute path, so a bare `path > ?` also
+        // starts a pass. Every keyset query here relies on that: with an `?2 = '' OR`
+        // guard SQLite cannot seek the primary key, and each page scans from the
+        // namespace's first row.
         self.path_page(
             "
             SELECT path FROM file_state
@@ -382,11 +360,6 @@ impl State {
         )
     }
 
-    /// Paths of this namespace (ordered, strictly after `after`) absent from
-    /// `other_namespace`: the mirror of [`Self::entries_stale_against`].
-    ///
-    /// Deleting a file drops only its catalogue row; this finds the content
-    /// rows and documents that would keep answering for paths that are gone.
     pub(crate) fn paths_missing_from(
         &self,
         other_namespace: &str,
@@ -418,7 +391,7 @@ impl State {
         )
     }
 
-    /// One page of the paths `sql` selects, in its first column.
+    /// `sql` selects the path in its first column.
     fn path_page(
         &self,
         sql: &str,
@@ -437,10 +410,9 @@ impl State {
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Rows of this namespace (path-ordered, strictly after `after`) whose
-    /// `(mtime, size)` is absent or different in `other_namespace` of the same
-    /// database. Streams the pending-work set in one indexed SQL join instead of
-    /// re-walking the catalogue with a `stat` + a SELECT per file.
+    /// The next `limit` rows of this namespace after `after` whose `(mtime, size)`
+    /// differs in `other_namespace` or is absent there. One indexed join finds them,
+    /// without a `stat` or a query per file.
     pub(crate) fn entries_stale_against(
         &self,
         other_namespace: &str,
@@ -488,9 +460,8 @@ impl State {
         Ok(entries)
     }
 
-    /// Recorded `(path, mtime, size)` after `after`, sorted, pending changes
-    /// included. Used by bounded catalogue passes instead of materializing the
-    /// full catalogue: a page shorter than `limit` is the last one.
+    /// The next `limit` rows after `after` in path order, pending changes included. A
+    /// page shorter than `limit` is the last one.
     pub fn entries_after(
         &self,
         after: Option<&str>,
@@ -500,9 +471,9 @@ impl State {
             return Ok(Vec::new());
         }
         let after_text = after.unwrap_or_default();
-        // Stored rows a pending change overrides do not count toward the page,
-        // and a pending row past the last stored row read waits for its page:
-        // either would end the pass early or move the cursor past unread rows.
+        // Stored rows a pending change overrides do not count toward the page, and a
+        // pending row past the last stored row read waits for its page: either would
+        // end the pass early or move the cursor past unread rows.
         let mut entries: Vec<(String, i64, u64)> = Vec::new();
         let mut stored_after = after_text.to_owned();
         let mut stored_done = self.clear_before_persist;
@@ -536,7 +507,7 @@ impl State {
             .collect())
     }
 
-    /// Up to `limit` stored rows after `after`, in path order, pending changes ignored.
+    /// The next stored rows in path order, pending changes ignored.
     fn stored_page(&self, after: &str, limit: usize) -> Result<Vec<(String, i64, u64)>> {
         let mut stmt = self
             .conn
@@ -561,7 +532,7 @@ impl State {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// How many paths are catalogued, changes not yet persisted included.
+    /// Changes not yet persisted are counted.
     pub fn count(&self) -> Result<usize> {
         let mut count = if self.clear_before_persist {
             0usize
@@ -591,7 +562,6 @@ impl State {
         Ok(count)
     }
 
-    /// The value stored under `key` in the database's `meta` table.
     pub(crate) fn meta(&self, key: &str) -> rusqlite::Result<Option<i64>> {
         self.conn
             .query_row(
@@ -602,7 +572,7 @@ impl State {
             .optional()
     }
 
-    /// Store `value` under `key` in the `meta` table, or remove the key.
+    /// `None` removes the key.
     pub(crate) fn set_meta(&self, key: &str, value: Option<i64>) -> Result<()> {
         match value {
             Some(value) => self.conn.execute(
@@ -618,7 +588,7 @@ impl State {
         Ok(())
     }
 
-    /// Read every page of the database, the other namespaces' included.
+    /// Reads every page of the database, the other namespaces' included.
     ///
     /// # Errors
     ///
@@ -634,11 +604,10 @@ impl State {
         Ok(())
     }
 
-    /// Persist changed rows in one SQLite transaction.
     ///
     /// # Errors
     ///
-    /// Returns an error when the transaction fails; the changes stay pending for the next call.
+    /// When the transaction fails; the changes stay pending for the next call.
     pub fn persist(&mut self) -> Result<()> {
         if !self.dirty {
             return Ok(());
@@ -646,8 +615,8 @@ impl State {
         if let Some(parent) = self.db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        // A savepoint, so a flush inside a scan pass nests in its transaction
-        // (see [`Self::scan_pass`]); on its own it is a transaction like any.
+        // A savepoint nests in the transaction of [`Self::scan_pass`]; on its own it is
+        // a transaction.
         let tx = self.conn.savepoint().context("begin state transaction")?;
         if self.clear_before_persist {
             // `json_each` has a `path` column of its own.
@@ -683,8 +652,6 @@ impl State {
         Ok(())
     }
 
-    /// Whether `path_key` lies under a folder removed since the last persist,
-    /// so its persisted row does not count.
     fn in_removed_tree(&self, path_key: &str) -> bool {
         self.removed_trees.iter().any(|dir| {
             path_key
@@ -694,8 +661,8 @@ impl State {
     }
 }
 
-/// Whether `error` says the state database is damaged or is no database, unlike
-/// one that cannot be reached, as on a full disk.
+/// Whether `error` says the state database is damaged or is no database, unlike one
+/// that cannot be reached, as on a full disk.
 pub fn is_damage(error: &anyhow::Error) -> bool {
     use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
     error.chain().any(|cause| {
@@ -706,8 +673,8 @@ pub fn is_damage(error: &anyhow::Error) -> bool {
     })
 }
 
-/// Rename the state database at `db_path` to `*.damaged`, over an earlier one,
-/// and return its new path. No connection to it may be open.
+/// Renames the state database to `*.damaged`, over an earlier one, and returns its new
+/// path. No connection to it may be open.
 pub(crate) fn set_aside(db_path: &Path) -> Result<PathBuf> {
     let aside = db_path.with_added_extension("damaged");
     let done_or_missing = |result: std::io::Result<()>| match result {
@@ -733,26 +700,24 @@ fn key(path: &Path) -> String {
 }
 
 fn open_state_db(db_path: &Path) -> Result<Connection> {
-    // Opening writes (init_schema), so an open while a scan pass holds the
-    // write lock waits this long, then fails.
+    // Opening writes the schema, so it waits for a scan pass that holds the write lock.
     let conn = sqlite::open_store(db_path, Duration::from_secs(5))?;
     map_file(&conn)?;
     init_schema(&conn)?;
     Ok(conn)
 }
 
-/// Read the first 64 MiB through the kernel's page cache instead of copying
-/// each page. For this store alone: a disk error under a mapping kills the
-/// process, and these rows can be read from the sources again.
+/// Reads the first 64 MiB through the page cache instead of copying each page. For this
+/// store alone: a disk error under a mapping kills the process, and only these rows can
+/// be read from the sources again.
 fn map_file(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch("PRAGMA mmap_size = 67108864")
 }
 
 fn init_schema(conn: &Connection) -> Result<()> {
-    // The mtime index serves the `list` query (`CatalogueReader`), which reads
-    // the name catalogue newest first. Partial, so the content namespace's
-    // writes do not pay for it; it must name the namespace the way the query
-    // does, or SQLite cannot use it.
+    // The mtime index serves [`CatalogueReader`], newest first. It is partial, so
+    // writes to the other namespaces do not pay for it, and SQLite uses it only for a
+    // query that names the namespace the same way.
     conn.execute_batch(&format!(
         "
         CREATE TABLE IF NOT EXISTS meta (
@@ -774,8 +739,8 @@ fn init_schema(conn: &Connection) -> Result<()> {
     .context("initialize state schema")
 }
 
-/// Stored bit for bit: the watch list keeps a folder's inode in the size
-/// column, and an inode can use all 64 bits.
+/// Stored bit for bit: the watch list keeps a folder's inode in the size column, and an
+/// inode can use all 64 bits.
 fn u64_to_db_size(size: u64) -> i64 {
     size.cast_signed()
 }
@@ -784,12 +749,13 @@ fn db_size_to_u64(size: i64) -> u64 {
     size.cast_unsigned()
 }
 
-/// `(mtime_secs, size)` from already-fetched metadata; 0 for a time before 1970.
+/// `(mtime, size)` in seconds and bytes; 0 for a time before 1970.
 pub(crate) fn meta_pair(m: &std::fs::Metadata) -> (i64, u64) {
     (m.mtime().max(0), m.len())
 }
 
-/// `(mtime_secs, size)` for `path`, or `None` if it cannot be stat'd.
+/// The `(mtime, size)` of `path` itself, a link not followed; `None` when it cannot be
+/// read.
 pub fn meta(path: &Path) -> Option<(i64, u64)> {
     Some(meta_pair(&std::fs::symlink_metadata(path).ok()?))
 }

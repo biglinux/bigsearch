@@ -1,24 +1,21 @@
-//! EPUB text: the package document named by `META-INF/container.xml`, then
-//! each spine chapter in reading order, read as HTML by [`super::html_text`].
+//! EPUB text: `META-INF/container.xml` names the package document, whose manifest maps
+//! ids to files and whose spine orders them. Each chapter is XHTML, read by
+//! [`super::html_text`].
 use super::archive::{
     ARCHIVE_MARKUP_CAPS, attributes, open_archive, push_xml_text, read_part, zip_entry,
 };
 use super::{decode_entities, html_text, lossy_utf8, max_extract_bytes, within_cap};
 use std::path::Path;
 
-/// Spine documents read from one EPUB, against a book built to be endless.
+/// Bounds the spine of a crafted book.
 pub(super) const MAX_EPUB_PARTS: usize = 2_000;
 
-/// An EPUB's text, its chapters in reading order, and its `dc:title`.
-///
-/// `META-INF/container.xml` names the package document; its manifest maps ids
-/// to files and its spine orders them. Each chapter is XHTML, read as HTML.
+/// The chapters' text in reading order, and the book's `dc:title`.
 pub(super) fn read_epub(path: &Path) -> Option<(String, Option<String>)> {
     let mut zip = open_archive(path)?;
     let cap = max_extract_bytes();
-    // Chapters of markup alone yield no text, so the output cap never stops a
-    // spine of them; this bounds what the whole book may inflate, a part that
-    // turns out damaged included.
+    // Bounds what the whole book inflates, damaged parts included: chapters of markup
+    // alone yield no text, so the output cap never stops them.
     let mut inflate_budget = cap.saturating_mul(ARCHIVE_MARKUP_CAPS);
     let mut part = |name: &str| -> Option<String> {
         let entry = zip_entry(&mut zip, name).ok()?;
@@ -51,7 +48,6 @@ pub(super) fn read_epub(path: &Path) -> Option<(String, Option<String>)> {
     Some((within_cap(text)?, title))
 }
 
-/// The local name of an XML element, without its namespace prefix.
 fn local_name(e: &quick_xml::events::BytesStart<'_>) -> String {
     e.local_name().as_ref().to_owned()
 }
@@ -62,7 +58,6 @@ fn xml_attribute(e: &quick_xml::events::BytesStart<'_>, name: &str) -> Option<St
         .map(|a| decode_entities(a.value.into_owned()))
 }
 
-/// The package document `META-INF/container.xml` points to.
 fn epub_package(container: &[u8]) -> Option<String> {
     use quick_xml::events::Event;
     let mut reader = quick_xml::Reader::from_reader(container);
@@ -79,8 +74,8 @@ fn epub_package(container: &[u8]) -> Option<String> {
     }
 }
 
-/// A package document's `dc:title` and its spine: the chapter files in reading
-/// order, at most [`MAX_EPUB_PARTS`] and each manifest item once.
+/// The `dc:title` and the chapter files in reading order: at most [`MAX_EPUB_PARTS`],
+/// each manifest item once.
 pub(super) fn epub_spine(opf: &[u8]) -> (Option<String>, Vec<String>) {
     use quick_xml::events::Event;
     let mut reader = quick_xml::Reader::from_reader(opf);
@@ -125,7 +120,6 @@ pub(super) fn epub_spine(opf: &[u8]) -> (Option<String>, Vec<String>) {
     (title, spine)
 }
 
-/// "%20" and the like in an EPUB's file references.
 fn percent_decoded(href: &str) -> String {
     let bytes = href.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());

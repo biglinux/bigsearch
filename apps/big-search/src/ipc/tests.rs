@@ -1,7 +1,5 @@
 use super::*;
 
-/// Clients do not authenticate the daemon: the socket and its directory
-/// are this user's alone.
 #[test]
 fn socket_and_directory_private() {
     let base = crate::test_env::scratch_dir("bs-ipc-mode");
@@ -12,8 +10,6 @@ fn socket_and_directory_private() {
     assert_eq!(mode(&base.join("biglinux")), 0o700);
 }
 
-/// A symlink planted where the runtime directory goes is refused, and the
-/// directory it points at keeps its mode.
 #[test]
 fn symlinked_runtime_dir_refused() {
     let base = crate::test_env::scratch_dir("bs-ipc-link");
@@ -26,7 +22,6 @@ fn symlinked_runtime_dir_refused() {
     assert_eq!(mode, 0o755);
 }
 
-/// The admission check compares the uid the kernel reports for the peer.
 #[test]
 fn peer_uid_from_kernel() {
     let (ours, _theirs) = UnixStream::pair().unwrap();
@@ -34,8 +29,6 @@ fn peer_uid_from_kernel() {
     assert_eq!(peer_uid(&ours), Some(unsafe { libc::getuid() }));
 }
 
-/// Clients of later protocols are told the version whatever their request
-/// holds, and one of this protocol what it got wrong.
 #[test]
 fn refused_requests_say_why() {
     let code = |text: &str| match read_request(text) {

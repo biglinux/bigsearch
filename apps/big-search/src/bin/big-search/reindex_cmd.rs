@@ -12,8 +12,8 @@ use tantivy::Index;
 
 pub(super) fn cmd_reindex(tokens: &[String]) -> Result<()> {
     let roots = arguments::operands(tokens)?;
-    // A running daemon holds the index writers and the state database, and the
-    // recovery below deletes index files from under them.
+    // A running service holds the index writers and the catalogue, and the recovery
+    // below deletes index files.
     let index_lock = acquire_index_lock()?;
     anyhow::ensure!(
         !daemon_listens(),
@@ -24,8 +24,8 @@ pub(super) fn cmd_reindex(tokens: &[String]) -> Result<()> {
         "another reindex is running, or the service is starting; try again when it is done",
     )?;
     settings::log_faults();
-    // Resolved before anything is deleted: a mistyped or unreadable root must
-    // not empty the index, and a relative one would store paths only this folder can read.
+    // Resolved before anything is deleted: a mistyped or unreadable root must not empty
+    // the index, and a relative one would store paths only this folder can read.
     let explicit_roots = roots
         .into_iter()
         .map(|root| {
@@ -35,8 +35,7 @@ pub(super) fn cmd_reindex(tokens: &[String]) -> Result<()> {
         })
         .collect::<Result<Vec<PathBuf>>>()?;
     throttle::lower_priority();
-    // The reindex needs neither file: a configuration folder it may not write
-    // costs a warning.
+    // The reindex needs neither file, so one that cannot be written costs a warning.
     for (name, seeded) in [
         ("config.toml", settings::seed_config_template()),
         ("ignore", scan::seed_user_ignore()),
@@ -45,9 +44,9 @@ pub(super) fn cmd_reindex(tokens: &[String]) -> Result<()> {
             log::warn!("could not write the documented {name}: {error}");
         }
     }
-    // The daemon's folder list does not follow this walk; its next start walks.
-    // The first state write, so a database that will not open refuses the
-    // reindex before any index is touched.
+    // The service's saved list of folders does not follow this walk, so its next start
+    // walks. This is the first write: a database that will not open refuses the reindex
+    // before any index is touched.
     let (cached_paths, mut state) = recovery::open_sound_name_state(true)?;
     watch::forget_saved_run(&state)?;
     let mut index = index::open_or_create(&paths::index_dir())?;
@@ -105,8 +104,9 @@ fn print_reindex_summary(started: Instant, files_read: u64) {
     }
 }
 
-/// A reindex of the configured sources: reconcile what changed, rebuilding
-/// only what an empty or divergent index forces.
+/// The plan for the configured sources: reconcile what changed, and rebuild only what
+/// an empty or divergent index forces. Returns the folders to walk and whether the
+/// content rows start again from the catalogue.
 fn reconcile_plan(
     index: &mut Index,
     content_index: &mut Index,
@@ -114,9 +114,8 @@ fn reconcile_plan(
     state: &mut catalogue::State,
 ) -> Result<(Vec<PathBuf>, bool)> {
     recovery::match_name_index(index, cached_paths, state)?;
-    // Config-driven: reconcile the available sources, keeping offline
-    // removable/network sources catalogued (a reindex while a device is
-    // unplugged must not drop it). A fresh/recreated index starts empty.
+    // Only the available sources are walked: one that is unplugged or unreachable keeps
+    // its entries.
     let available: Vec<PathBuf> = sources::available()
         .iter()
         .map(|s| s.path.clone())
@@ -139,7 +138,7 @@ fn reconcile_plan(
     ))
 }
 
-/// A reindex of explicit roots: a clean full rebuild of exactly those paths.
+/// The plan for explicit roots: a full rebuild of exactly those folders.
 fn explicit_rebuild_plan(
     explicit: Vec<PathBuf>,
     index: &Index,

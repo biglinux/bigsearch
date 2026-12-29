@@ -1,16 +1,11 @@
-//! An e-mail message saved as a file (`.eml`, RFC 5322 with MIME): its headers
-//! and the text of its body, decoded.
-//!
-//! The text keeps the headers a reader looks at (Subject, From, To, Date) as
-//! lines, then the body: the plain-text part when there is one, else the HTML
-//! part read as text. Base64 and quoted-printable bodies and RFC 2047 encoded
-//! headers (`=?UTF-8?B?…?=`) are decoded; attachments are left out. The subject
-//! is the message's own title.
+//! An e-mail message saved as a file (`.eml`, RFC 5322 with MIME). Its text is the
+//! Subject, From, To and Date headers as lines, then the plain-text part of the body,
+//! or the HTML part read as text. Attachments are left out.
 
-/// Parts read from nested `multipart/*`, against a message built to recurse.
+/// Nested `multipart/*` levels read, against a message built to recurse.
 const MAX_DEPTH: usize = 6;
 
-/// The headers a message's text opens with, as written there and by name.
+/// The label written in the text, and the header it comes from.
 const INDEXED_HEADERS: [(&str, &str); 4] = [
     ("Subject", "subject"),
     ("From", "from"),
@@ -18,10 +13,8 @@ const INDEXED_HEADERS: [(&str, &str); 4] = [
     ("Date", "date"),
 ];
 
-/// The text of a message and its subject.
-///
-/// The message is read as Latin-1 (one character per byte, nothing lost) so it
-/// can be split into headers and parts before each body is decoded by its own
+/// The text of a message and its subject. The message is split as Latin-1, one
+/// character per byte with nothing lost, and each body is then decoded by its own
 /// charset.
 pub fn mail_text(bytes: &[u8]) -> Option<(String, Option<String>)> {
     let message: String = bytes.iter().map(|&b| char::from(b)).collect();
@@ -40,12 +33,11 @@ pub fn mail_text(bytes: &[u8]) -> Option<(String, Option<String>)> {
     (!text.trim().is_empty()).then_some((text, subject))
 }
 
-/// Headers and body: they part at the first empty line.
 fn split_message(message: &str) -> (&str, &str) {
     message.split_once("\n\n").unwrap_or((message, ""))
 }
 
-/// The value of header `name` (case-insensitive), folded lines joined.
+/// Folded lines are joined with a space.
 fn header_value(headers: &str, name: &str) -> Option<String> {
     let mut value: Option<String> = None;
     for line in headers.lines() {
@@ -68,7 +60,7 @@ fn header_value(headers: &str, name: &str) -> Option<String> {
     value
 }
 
-/// A parameter of a header value: `boundary` of `multipart/mixed; boundary="x"`.
+/// `boundary` of `multipart/mixed; boundary="x"`.
 fn parameter(value: &str, name: &str) -> Option<String> {
     value.split(';').skip(1).find_map(|part| {
         let (key, v) = part.split_once('=')?;
@@ -78,7 +70,6 @@ fn parameter(value: &str, name: &str) -> Option<String> {
     })
 }
 
-/// The readable text of a body: a plain-text part first, else an HTML one.
 fn body_text(headers: &str, body: &str, depth: usize) -> Option<String> {
     let content_type = header_value(headers, "content-type").unwrap_or_else(|| "text/plain".into());
     let kind = content_type
@@ -117,8 +108,7 @@ fn body_text(headers: &str, body: &str, depth: usize) -> Option<String> {
     })
 }
 
-/// The text of a multipart body: one part of an alternative, every readable
-/// part of any other kind.
+/// One part of a `multipart/alternative`, every readable part of any other kind.
 fn multipart_text(kind: &str, content_type: &str, body: &str, depth: usize) -> Option<String> {
     if depth == MAX_DEPTH {
         return None;
@@ -161,7 +151,6 @@ fn content_kind(headers: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// The bytes a Latin-1 reading stands for.
 fn bytes_of(latin1: &str) -> Vec<u8> {
     latin1
         .chars()
@@ -169,13 +158,12 @@ fn bytes_of(latin1: &str) -> Vec<u8> {
         .collect()
 }
 
-/// A header written raw in UTF-8, as many clients do, read back as UTF-8.
+/// Many clients write a header in raw UTF-8.
 fn raw_text(latin1: &str) -> String {
     String::from_utf8(bytes_of(latin1)).unwrap_or_else(|_| latin1.to_owned())
 }
 
-/// Bytes in a charset as text: UTF-8 (lossy), else Latin-1 / Windows-1252,
-/// byte for character, which is what old mail clients send.
+/// ISO 8859 and Windows-1252 are read byte for character, anything else as lossy UTF-8.
 fn decode_charset(bytes: &[u8], charset: Option<&str>) -> String {
     let latin = charset.is_some_and(|c| {
         let c = c.to_ascii_lowercase();
@@ -188,13 +176,12 @@ fn decode_charset(bytes: &[u8], charset: Option<&str>) -> String {
     }
 }
 
-/// Longest encoded word read. RFC 2047 allows 75 characters, but some mailers
-/// write a whole subject as one word; RFC 5322 still ends a line at 998. The
-/// limit keeps each search for "?=" local, so a header of unterminated "=?"
-/// costs linear time.
+/// RFC 2047 allows 75 characters, but some mailers write a whole subject as one word,
+/// and RFC 5322 ends a line at 998. The limit keeps each search for `?=` local, so a
+/// header of unterminated `=?` costs linear time.
 const MAX_ENCODED_WORD: usize = 998;
 
-/// RFC 2047 encoded words in a header: "=?UTF-8?B?w4l…?=", "=?iso-8859-1?Q?Ol=E1?=".
+/// RFC 2047 encoded words: `=?UTF-8?B?w4l…?=`, `=?iso-8859-1?Q?Ol=E1?=`.
 fn decode_words(value: &str) -> String {
     let mut out = String::new();
     let mut rest = value;
@@ -220,7 +207,7 @@ fn decode_words(value: &str) -> String {
             after_word = false;
             continue;
         };
-        // Whitespace between two encoded words is not part of the text.
+        // RFC 2047 drops the whitespace between two encoded words.
         let gap = &rest[..start];
         if !(after_word && gap.trim().is_empty()) {
             out.push_str(gap);
@@ -233,7 +220,7 @@ fn decode_words(value: &str) -> String {
     out
 }
 
-/// Base64 decoded, ignoring line breaks and anything outside the alphabet.
+/// Line breaks and anything outside the alphabet are ignored.
 fn base64(text: &str) -> Vec<u8> {
     let value = |c: u8| match c {
         b'A'..=b'Z' => Some(c - b'A'),
@@ -256,7 +243,7 @@ fn base64(text: &str) -> Vec<u8> {
     out
 }
 
-/// Quoted-printable decoded: "=E1" a byte, "=" at a line's end a soft break.
+/// `=E1` is a byte, `=` at a line's end a soft break.
 fn quoted_printable(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

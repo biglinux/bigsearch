@@ -1,5 +1,6 @@
-//! How file names and text are cut into the terms the indexes hold and the
-//! queries look for.
+//! The analyzers: how file names and text are cut into the terms the indexes hold and
+//! the queries look for. The folding they apply is in `fold`, the word splitting of
+//! content in `cjk_tokenizer`.
 use crate::cjk_tokenizer::CjkFriendlyTokenizer;
 use std::path::Path;
 use tantivy::Index;
@@ -8,34 +9,29 @@ use tantivy::tokenizer::{
     TokenStream, Tokenizer,
 };
 
-/// Registered analyzer for the `name` field: `NameGrams` of [`name_text`].
-/// Its name changes with what it emits, so the on-disk schema differs and
-/// the name index rebuilds. A retired name, never to be used again: `name_grams`.
+/// The analyzer of the `name` field, [`NameGrams`]. Its name changes with what it
+/// emits, so the schema on disk differs and the name index is rebuilt. Used by an older
+/// version and never to be used again: `name_grams`.
 pub(crate) const NGRAM: &str = "name_nfkc";
-/// Registered analyzer for the `body` field: CJK-bigram aware with every CJK
-/// character alone too, word-splitting otherwise, folded like names
-/// ([`ScriptFold`] then ASCII folding). Renamed the same way, and when
-/// extraction changes the text it is handed, so the content index rebuilds
-/// and every file is read again. Names already used, never to
-/// be used again since an index left by an older build would match them:
-/// `body_folded`, `body_nfkc`, `body_text`, `body_words`.
+/// The analyzer of the `body` field. Its name changes with what it emits and with the
+/// text extraction hands it, so that every file is read again. A name older versions
+/// used must never return, or their index would match: `body_folded`, `body_nfkc`,
+/// `body_text`, `body_words`.
 pub(crate) const BODY: &str = "body_readable";
-/// The analyzer content queries go through: [`BODY`] without the single
-/// characters of a CJK run (see [`CjkFriendlyTokenizer`]).
+/// The analyzer of content queries: [`BODY`] without the single characters of a CJK run
+/// (see [`CjkFriendlyTokenizer`]).
 pub(crate) const BODY_QUERY: &str = "body_query";
 
-/// Register the name analyzer: plain grams, because [`name_text`] already
-/// folded the text. Folding after cutting the grams changed their length
-/// ("ß" -> "ss") and broke every gram across the letter.
+/// The grams are cut from text [`name_text`] has already folded: folding "ß" to "ss"
+/// afterwards would change their length.
 pub(crate) fn register_name_tokenizer(index: &Index) {
     index
         .tokenizers()
         .register(NGRAM, TextAnalyzer::builder(NameGrams).build());
 }
 
-/// The `name` field's grams: every two- and three-character slice of
-/// [`name_text`], and each character of a space-less script alone, since one
-/// Chinese or Korean character is often a word.
+/// Every two- and three-character slice of [`name_text`], and each character of a
+/// script without spaces alone, since one Chinese or Korean character is often a word.
 #[derive(Clone)]
 struct NameGrams;
 
@@ -55,8 +51,8 @@ impl Tokenizer for NameGrams {
     }
 }
 
-/// Like tantivy's `NgramTokenizer`, every token is at position 0: the field
-/// keeps no positions.
+/// Every token is at position 0, as in tantivy's `NgramTokenizer`: the field keeps no
+/// positions.
 struct NameGramStream<'a> {
     text: &'a str,
     /// Byte offset of the character the next grams start at.
@@ -99,12 +95,10 @@ impl TokenStream for NameGramStream<'_> {
     }
 }
 
-/// The text the `name` field indexes and every name comparison reads: folded
-/// (see [`crate::fold::fold_lower`]), separators as spaces, and a space at
-/// each end. The spaces make the edges of words grams of their own (" go"
-/// exists only where a word starts with "go", "go " only where one ends with
-/// it), so one or two letters find the names that are those letters
-/// ("GO.pdf", "Contrato GO.pdf") instead of every name containing them.
+/// The text the `name` field indexes and every name comparison reads: folded, with
+/// separators as spaces and a space at each end. Those spaces make the edges of words
+/// grams of their own: " go" exists only where a word starts with "go", so "go" finds
+/// "GO.pdf" and not every name containing it.
 pub(crate) fn name_text(name: &str) -> String {
     let mut text = String::with_capacity(name.len() + 2);
     text.push(' ');
@@ -115,8 +109,8 @@ pub(crate) fn name_text(name: &str) -> String {
     text
 }
 
-/// The `stem` term of a file name: its words without the extension, folded and
-/// joined by single spaces, what a query for exactly that name joins to.
+/// The `stem` term of a file name: its folded words without the extension, joined by
+/// single spaces as a query for that name is.
 pub(crate) fn stem_key(name: &str) -> String {
     let stem = Path::new(name)
         .file_stem()
@@ -125,7 +119,7 @@ pub(crate) fn stem_key(name: &str) -> String {
     name_words(&stem).join(" ")
 }
 
-/// The folded words of a name or of a name query, split at separators.
+/// The folded words of a file name or of a name query.
 pub(crate) fn name_words(text: &str) -> Vec<String> {
     crate::fold::fold_lower(text)
         .split(is_name_separator)
@@ -134,8 +128,7 @@ pub(crate) fn name_words(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// What separates the words of a file name: spaces, ASCII punctuation
-/// ("relatorio_final-v2.pdf") and the common dashes, quotes and CJK marks.
+/// Spaces, ASCII punctuation and the common dashes, quotes and CJK marks.
 fn is_name_separator(c: char) -> bool {
     c.is_whitespace()
         || c.is_ascii_punctuation()
@@ -163,7 +156,6 @@ fn is_name_separator(c: char) -> bool {
         )
 }
 
-/// Register the content word analyzers, for the index and for queries.
 pub(crate) fn register_body_tokenizer(index: &Index) {
     for (name, unigrams) in [(BODY, true), (BODY_QUERY, false)] {
         index.tokenizers().register(
@@ -178,12 +170,9 @@ pub(crate) fn register_body_tokenizer(index: &Index) {
     }
 }
 
-/// The folding of `fold::fold_script_into` for content words, so a
-/// word is indexed and queried the way names are compared: "отчет" finds
-/// "Отчёт", "αναφορα" "Αναφορά", "احمد" "أحمد", a decomposed accent its
-/// precomposed twin. An Arabic word also loses its article (ال, وال, بال,
-/// كال, فال, لل) when three letters or more remain, so "مبيعات" and
-/// "المبيعات" are one word.
+/// Folds content words as names are folded ([`crate::fold::fold_script_into`]). An
+/// Arabic word also loses its article when three letters or more remain, so "مبيعات"
+/// and "المبيعات" are one word.
 #[derive(Clone)]
 struct ScriptFold;
 
@@ -271,7 +260,7 @@ mod tests {
         out
     }
 
-    /// The name grams are tantivy's 2- and 3-grams, plus each CJK character.
+    /// The expected grams are those of tantivy's own tokenizer.
     #[test]
     fn name_grams_add_cjk_characters() {
         for text in [" relatorio final ", " go ", " a ", "", " ab"] {
