@@ -48,8 +48,9 @@ pub struct DocInfo {
     /// A few sentences of the document itself, in reading order; `None` for
     /// documents made of tables and fields, where sentences say little.
     pub highlights: Option<String>,
-    /// File name suggestion: kind, subject and date, with `ext` kept as given.
-    pub suggested_name: String,
+    /// File name suggestion: kind, subject and date, with `ext` kept as given;
+    /// `None` when the text names neither a kind nor a subject.
+    pub suggested_name: Option<String>,
 }
 
 /// What a file says about itself besides its text. Both are hints: the title

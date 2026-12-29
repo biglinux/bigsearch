@@ -392,7 +392,7 @@ pub(crate) fn content_fields(index: &Index) -> Result<ContentFields> {
 
 /// Open an existing index without ever repairing it, for commands that only read.
 ///
-/// [`open_or_create`] deletes and recreates on a schema mismatch or an unreadable
+/// [`open_or_create`] deletes and recreates on a schema mismatch or a damaged
 /// index. That is right for the daemon, which owns the data, but wrong for a
 /// query: `count`, `list` and the daemonless `search` fallback would silently
 /// wipe the catalogue, and a query racing a daemon that holds the writer lock
@@ -458,8 +458,8 @@ fn open_read_only_with(
 ///
 /// # Errors
 ///
-/// Returns an error when the directory cannot be created or the index cannot be opened or
-/// recreated.
+/// Returns an error when the directory cannot be created or the system fails the open,
+/// which leaves the index as it is, or when a damaged index cannot be recreated.
 pub fn open_or_create(dir: &Path) -> Result<Index> {
     let index = open_or_create_with_schema(dir, build_name_schema, |schema| {
         *schema == build_name_schema()
@@ -472,8 +472,8 @@ pub fn open_or_create(dir: &Path) -> Result<Index> {
 ///
 /// # Errors
 ///
-/// Returns an error when the directory cannot be created or the index cannot be opened or
-/// recreated.
+/// Returns an error when the directory cannot be created or the system fails the open,
+/// which leaves the index as it is, or when a damaged index cannot be recreated.
 pub fn open_content_or_create(dir: &Path) -> Result<Index> {
     let index = open_or_create_with_schema(dir, build_content_schema, reusable_content_schema)?;
     register_body_tokenizer(&index);
@@ -535,14 +535,37 @@ fn open_or_create_with_schema(
             );
             recreate(dir, build_schema)
         }
+        Err(error) if is_passing_fault(&error) => {
+            Err(error.context(format!("open the index at {}", dir.display())))
+        }
         Err(error) if is_non_empty_dir(dir) => {
             log::warn!(
-                "failed to open index at {}; recreating it: {error:#}",
+                "damaged index at {}; recreating it: {error:#}",
                 dir.display()
             );
             recreate(dir, build_schema)
         }
         Err(_) => create_in(dir, build_schema()),
+    }
+}
+
+/// Whether the system failed the open, which says nothing of the files. Tantivy
+/// tells a truncated or foreign file by an I/O error too, one without a system
+/// code. Whatever may last counts as damage, or the service would never start
+/// again: a block whose checksum is wrong gives EIO at every read.
+fn is_passing_fault(error: &anyhow::Error) -> bool {
+    use tantivy::TantivyError;
+    use tantivy::directory::error::{OpenDirectoryError, OpenReadError};
+    match error.downcast_ref::<TantivyError>() {
+        Some(TantivyError::LockFailure(..) | TantivyError::SystemError(_)) => true,
+        Some(
+            TantivyError::IoError(io_error)
+            | TantivyError::OpenDirectoryError(OpenDirectoryError::IoError { io_error, .. })
+            | TantivyError::OpenReadError(OpenReadError::IoError { io_error, .. }),
+        ) => io_error
+            .raw_os_error()
+            .is_some_and(|code| code != libc::EIO),
+        _ => false,
     }
 }
 

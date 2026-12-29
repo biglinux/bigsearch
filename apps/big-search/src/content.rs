@@ -290,8 +290,9 @@ fn index_catalog_batches(writer: &mut IndexWriter, f: &ContentFields) -> Result<
 /// What one extraction batch did.
 pub(crate) struct BatchRead {
     pub(crate) indexed: u64,
-    /// Files another process held busy: they get no content row, so they stay
-    /// pending until a later pass reads them.
+    /// Files another process held busy, or read while the system was short of
+    /// descriptors or memory: they get no content row, so they stay pending until
+    /// a later pass reads them.
     pub(crate) busy: Vec<PathBuf>,
 }
 
@@ -331,8 +332,9 @@ pub(crate) fn index_content(
 }
 
 /// One extraction worker: drains the shared queue at background priority and
-/// sends one result per file it could stat and another process does not hold
-/// busy; returns the files it found busy.
+/// sends one result per file it could read; returns those it found busy. A file
+/// whose disk fails or goes away is in neither: it keeps its text and no row, and
+/// waits for a pass over the whole catalogue instead of waking a failing disk.
 fn run_extraction_worker(
     queue: &Mutex<std::vec::IntoIter<PathBuf>>,
     tx: &mpsc::SyncSender<ContentResult>,
@@ -354,19 +356,23 @@ fn run_extraction_worker(
         // Only a regular file is read: a link would duplicate its target's body.
         // The descriptor is held through the extraction: while it is open no
         // other process can take a write lease, so no reader below skips the file.
-        let body = match extract::open_regular_with(&path, libc::O_NOFOLLOW, extract::OnLease::Fail)
+        let read = match extract::open_regular_with(&path, libc::O_NOFOLLOW, extract::OnLease::Fail)
         {
-            Ok(_lease_bar) => extract_body(&path),
-            // No result: the file stays pending and a later pass reads it.
+            Ok(_lease_bar) => extract::unless_faulted(|| extract_body(&path)),
+            Err(extract::Unopened::NotAFile) => Ok(None),
+            Err(extract::Unopened::Unreadable) => {
+                unreadable = true;
+                Ok(None)
+            }
+            Err(busy @ extract::Unopened::Busy) => Err(busy),
+        };
+        let body = match read {
+            Ok(body) => body,
             Err(extract::Unopened::Busy) => {
                 busy.push(path);
                 continue;
             }
-            Err(extract::Unopened::NotAFile) => None,
-            Err(extract::Unopened::Unreadable) => {
-                unreadable = true;
-                None
-            }
+            Err(extract::Unopened::Unreadable | extract::Unopened::NotAFile) => continue,
         };
         let sent = tx.send(ContentResult {
             path,
@@ -424,16 +430,24 @@ fn write_content_results(
     let mut indexed = 0u64;
     let mut uncommitted = false;
     let mut since_checkpoint = 0u64;
+    // The index as this call found it, opened for the first file without text.
+    let mut found: Option<tantivy::Searcher> = None;
     for result in rx {
         if let Some(body) = result.body {
             upsert_with_body(writer, f, &result.path, &body)?;
             indexed += 1;
             uncommitted = true;
         } else if !result.unreadable {
-            // What it held before must not answer for it. Without a row there
-            // was most likely no document, and the delete waits for a commit.
-            writer.delete_term(crate::scan::path_term(f.path, &result.path));
-            uncommitted |= content_state.contains(&result.path)?;
+            // What it held before must not answer for it; most held nothing.
+            let term = crate::scan::path_term(f.path, &result.path);
+            if !uncommitted {
+                let searcher = match &found {
+                    Some(searcher) => searcher,
+                    None => found.insert(writer.index().reader()?.searcher()),
+                };
+                uncommitted = searcher.doc_freq(&term)? > 0;
+            }
+            writer.delete_term(term);
         }
         content_state.set(&result.path, result.mtime, result.size);
         since_checkpoint += 1;

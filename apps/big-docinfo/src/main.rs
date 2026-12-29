@@ -98,15 +98,12 @@ fn describe(path: &Path, output: Output) -> Result<()> {
         prominent: &file.prominent,
     };
     let analysis = analyze(&file.text, ext, &hints);
-    // A suggestion with nothing to say ("documento.odt") would say less than the
-    // current name, so the current name stays.
-    let kept = analysis.suggested_name == format!("documento.{ext}")
-        || analysis.suggested_name == "documento";
-    let free = if kept {
-        path.file_name()
-            .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
-    } else {
-        free_name(path, &analysis.suggested_name, ext)
+    let kept = analysis.suggested_name.is_none();
+    let free = match &analysis.suggested_name {
+        Some(name) => free_name(path, name, ext),
+        None => path
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
     };
     match output {
         Output::Json => {

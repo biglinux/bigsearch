@@ -24,13 +24,13 @@ const DANGLING: &[&str] = &[
 
 /// Builds `[date] [kind] title.ext`. `kind` is the word for the kind, given only
 /// when the title does not already say it; `date` only when the evidence for it
-/// is strong. With neither kind nor title the stem is `documento`.
+/// is strong. With neither kind nor title there is no name to suggest.
 pub fn suggested_name(
     kind: Option<&str>,
     title: Option<&str>,
     date: Option<&str>,
     ext: &str,
-) -> String {
+) -> Option<String> {
     let dotted_ext = if ext.is_empty() {
         String::new()
     } else {
@@ -47,9 +47,9 @@ pub fn suggested_name(
     let title = tidy_end(&cut(&title, room_chars, room_bytes));
     // A title that was nothing but punctuation and joining words ("; o") is none.
     if title.is_empty() && kind.is_none() {
-        return format!("documento{dotted_ext}");
+        return None;
     }
-    format!("{}{dotted_ext}", format!("{lead}{title}").trim())
+    Some(format!("{}{dotted_ext}", format!("{lead}{title}").trim()))
 }
 
 /// `title` as a file name part: characters a path or a FAT drive refuses
@@ -181,7 +181,7 @@ mod tests {
 
     #[test]
     fn names_read_as_written() {
-        let name = |kind, title, date| suggested_name(kind, title, date, "pdf");
+        let name = |kind, title, date| suggested_name(kind, title, date, "pdf").unwrap();
         assert_eq!(
             name(
                 None,
@@ -223,14 +223,15 @@ mod tests {
             "Vinos y Aceites del Maule S.A.pdf"
         );
         assert_eq!(name(None, Some(".hidden?"), None), "hidden.pdf");
-        assert_eq!(name(None, None, Some("2026-03-14")), "documento.pdf");
-        assert_eq!(name(None, Some("; o"), None), "documento.pdf");
+        for title in [None, Some("; o")] {
+            assert_eq!(suggested_name(None, title, Some("2026-03-14"), "pdf"), None);
+        }
     }
 
     #[test]
     fn long_titles_cut_between_words() {
         let long = "Development and validation of a clinical prediction model for ninety day venous thromboembolism risk after hospital discharge in adults";
-        let name = suggested_name(None, Some(long), Some("2023-06-12"), "pdf");
+        let name = suggested_name(None, Some(long), Some("2023-06-12"), "pdf").unwrap();
         let stem = name.trim_end_matches(".pdf");
         assert!(stem.chars().count() <= MAX_NAME, "{name}");
         assert!(
@@ -239,7 +240,7 @@ mod tests {
         );
         assert!(!stem.ends_with(" in") && !stem.ends_with(" for"), "{name}");
         let cjk = "房屋租赁合同".repeat(40);
-        let name = suggested_name(None, Some(&cjk), None, "pdf");
+        let name = suggested_name(None, Some(&cjk), None, "pdf").unwrap();
         assert!(
             name.len() <= NAME_MAX_BYTES && name.ends_with(".pdf"),
             "{name}"

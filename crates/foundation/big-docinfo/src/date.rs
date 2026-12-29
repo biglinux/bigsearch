@@ -27,10 +27,11 @@ static NUMERIC: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})\b").expect("valid"));
 static ISO: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b(\d{4})-(\d{2})-(\d{2})\b").expect("valid"));
-/// "4 de outubro de 2026", "4. Oktober 2026", "4 października 2026", "a 4 de octubre de 2026".
+/// "4 de outubro de 2026", "1.º de maio de 2026", "4. Oktober 2026", "4 października
+/// 2026", "a 4 de octubre de 2026", "4th October 2026".
 static DAY_MONTH_YEAR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"\b(\d{1,2})\s?[.ºo°]?\s+(?:(?i:de|of)\s+)?(\p{L}+)\.?,?\s+(?:(?i:de|del)\s+)?(\d{4})\b",
+        r"\b(\d{1,2})(?:(?i:(st|nd|rd|th))|\s?\.?[ºo°]?)\s+(?:(?i:de|of)\s+)?(\p{L}+)\.?,?\s+(?:(?i:de|del)\s+)?(\d{4})\b",
     )
     .expect("valid")
 });
@@ -310,12 +311,19 @@ fn candidates(text: &str) -> Vec<Found> {
         }
     }
     for c in DAY_MONTH_YEAR.captures_iter(text) {
-        if let Some(m) = month(&c[2]) {
-            push_calendar_date(&mut out, &c[3], m, &c[1], span(&c));
+        let english_ordinal = c.get(2).is_some();
+        if let Some(m) = month(&c[3])
+            && (!english_ordinal || opens_a_date(&c[3]))
+            && !opens_postal_code(text, &c)
+        {
+            push_calendar_date(&mut out, &c[4], m, &c[1], span(&c));
         }
     }
     for c in MONTH_DAY_YEAR.captures_iter(text) {
-        if let Some(m) = month(&c[1]) {
+        if let Some(m) = month(&c[1])
+            && opens_a_date(&c[1])
+            && !opens_postal_code(text, &c)
+        {
             push_calendar_date(&mut out, &c[3], m, &c[2], span(&c));
         }
     }
@@ -331,6 +339,72 @@ fn candidates(text: &str) -> Vec<Found> {
     }
     formal_candidates(text, &mut out);
     out
+}
+
+/// Whether a date may open with the month `name` or follow it with an English
+/// ordinal: the names of English, and the whole ones of Spanish and Portuguese.
+/// Any other there is a word: "iPad Pro 11 2024", "13th Gen 2023".
+fn opens_a_date(name: &str) -> bool {
+    matches!(
+        fold_lower(name).as_str(),
+        "jan"
+            | "january"
+            | "enero"
+            | "janeiro"
+            | "feb"
+            | "february"
+            | "febrero"
+            | "fevereiro"
+            | "mar"
+            | "march"
+            | "marzo"
+            | "marco"
+            | "apr"
+            | "april"
+            | "abril"
+            | "may"
+            | "mayo"
+            | "maio"
+            | "jun"
+            | "june"
+            | "junio"
+            | "junho"
+            | "jul"
+            | "july"
+            | "julio"
+            | "julho"
+            | "aug"
+            | "august"
+            | "agosto"
+            | "sep"
+            | "sept"
+            | "september"
+            | "septiembre"
+            | "setiembre"
+            | "setembro"
+            | "oct"
+            | "october"
+            | "octubre"
+            | "outubro"
+            | "nov"
+            | "november"
+            | "noviembre"
+            | "novembro"
+            | "dec"
+            | "december"
+            | "diciembre"
+            | "dezembro"
+    )
+}
+
+/// Whether the year `date` ends on is half a Portuguese postal code: "Rua 5 de
+/// Outubro 1050-047 Lisboa".
+fn opens_postal_code(text: &str, date: &regex::Captures<'_>) -> bool {
+    let (at, len) = span(date);
+    text[at + len..].strip_prefix('-').is_some_and(|rest| {
+        let digits = rest.bytes().take(4).take_while(u8::is_ascii_digit);
+        digits.count() == 3
+    })
 }
 
 /// Byte offset and length of the whole match.
@@ -504,7 +578,7 @@ pub fn scored_date(text: &str) -> Option<(String, i32)> {
     let title_end = third_line_start(text);
     let mut cursor = LineCursor::default();
     let mut best: Option<(i32, f64, String)> = None;
-    let mut first_stamp: Option<(usize, String)> = None;
+    let mut first_stamp: Option<String> = None;
     for found in found_all {
         cursor.advance_to(text, found.at);
         let before_raw = &text[..found.at];
@@ -528,9 +602,7 @@ pub fn scored_date(text: &str) -> Option<(String, i32)> {
             continue;
         }
         if STAMP.is_match(&norm(window)) {
-            if first_stamp.as_ref().is_none_or(|(at, _)| found.at < *at) {
-                first_stamp = Some((found.at, found.iso));
-            }
+            first_stamp.get_or_insert(found.iso);
             continue;
         }
         let mut score = role_score(text, &found, &cursor, scope, title_end);
@@ -544,7 +616,7 @@ pub fn scored_date(text: &str) -> Option<(String, i32)> {
     }
     best.filter(|(score, _, _)| *score >= 1)
         .map(|(score, _, iso)| (iso, score))
-        .or(first_stamp.map(|(_, iso)| (iso, 0)))
+        .or(first_stamp.map(|iso| (iso, 0)))
 }
 
 /// Where the third non-empty line starts: a cited act opening a line up to
@@ -593,11 +665,10 @@ impl LineCursor {
         self.scanned = at;
     }
 
-    /// Where the words that give the date its role start.
+    /// Where the words that give the date its role start: on its line ("Data: …"),
+    /// or on the line above when at most two words precede it ("nascido" / "em 13
+    /// de março").
     fn role_scope(&mut self, before_raw: &str) -> usize {
-        // The words that give the date its role sit on its line ("Data: …",
-        // "Vencimento …") or, when the date opens its line, on the line above…
-        // …or when only a word or two precede it ("nascido" / "em 13 de março").
         if self.words > 2 {
             return self.line_start;
         }
@@ -676,7 +747,7 @@ fn role_score(
     score
 }
 
-/// Tuple order: score, then position, then the ISO string.
+/// Whether `a` outranks `b`: a higher score, the earlier place, the later date.
 fn greater(a: &(i32, f64, String), b: &(i32, f64, String)) -> bool {
     match a.0.cmp(&b.0) {
         std::cmp::Ordering::Equal => match a.1.partial_cmp(&b.1) {
@@ -714,6 +785,45 @@ mod tests {
             ("תל אביב, 4 באוקטובר 2026", "2026-10-04"),
             ("北京，2026年10月4日", "2026-10-04"),
             ("서울, 2026년 10월 4일", "2026-10-04"),
+        ] {
+            assert_eq!(document_date(text).as_deref(), Some(iso), "{text}");
+        }
+    }
+
+    /// A word that is a month name in some language dates nothing where that
+    /// language would not write it, and four digits may open a postal code.
+    #[test]
+    fn words_like_months_are_no_dates() {
+        for text in [
+            "iPad Pro 11 2024",
+            "Windows 10 Pro 2024",
+            "We set 10 2048-bit keys",
+            "The LED 12 2020 model",
+            "Augusta 15 2024",
+            "Intel Core i7 13th Gen 2023",
+            "Rua 25 de Abril 15 1250-096 Lisboa",
+            "Rua 5 de Outubro 1050-047 Lisboa",
+        ] {
+            assert!(candidates(text).is_empty(), "{text}");
+        }
+        for (text, iso) in [
+            ("Bogotá, octubre 4, 2026", "2026-10-04"),
+            ("Roma, 10 set 2026", "2026-09-10"),
+            ("Boston, Sept. 4th 2026", "2026-09-04"),
+        ] {
+            assert_eq!(document_date(text).as_deref(), Some(iso), "{text}");
+        }
+    }
+
+    #[test]
+    fn shipped_day_forms_are_read() {
+        for (text, iso) in [
+            ("Bratislava, 4. októbra 2026", "2026-10-04"),
+            ("Košice, 12. marca 2026", "2026-03-12"),
+            ("Lisboa, 1.º de maio de 2026", "2026-05-01"),
+            ("São Paulo, 1º de maio de 2026", "2026-05-01"),
+            ("London, 4th October 2026", "2026-10-04"),
+            ("London, 2nd of October 2026", "2026-10-02"),
         ] {
             assert_eq!(document_date(text).as_deref(), Some(iso), "{text}");
         }

@@ -185,6 +185,149 @@ fn corrupt_index_is_recreated() {
     assert_eq!(document_count(&index.reader().unwrap()), 0);
 }
 
+/// A closed name index of two segments, one of its three documents deleted.
+fn stored_index(label: &str) -> crate::test_env::ScratchDir {
+    let dir = crate::test_env::scratch_dir(label);
+    let index = open_or_create(&dir).unwrap();
+    let f = fields(&index).unwrap();
+    let mut writer = bulk_writer(&index).unwrap();
+    writer.set_merge_policy(Box::new(tantivy::indexer::NoMergePolicy));
+    for names in [&["alpha", "beta"][..], &["gamma"]] {
+        for name in names {
+            let path = Path::new("/catalog").join(name);
+            crate::scan::add_name_only(&writer, &f, &path, None).unwrap();
+        }
+        writer.commit().unwrap();
+    }
+    writer.delete_term(crate::scan::path_term(f.path, Path::new("/catalog/alpha")));
+    writer.commit().unwrap();
+    writer.wait_merging_threads().unwrap();
+    dir
+}
+
+/// What a power cut or another version can leave of a file, given its bytes.
+type Harm = fn(&Path, Vec<u8>) -> std::io::Result<()>;
+const HARMS: [(&str, Harm); 8] = [
+    ("missing", |file, _| std::fs::remove_file(file)),
+    ("empty", |file, _| std::fs::write(file, b"")),
+    ("one byte", |file, bytes| std::fs::write(file, &bytes[..1])),
+    ("half", |file, bytes| {
+        std::fs::write(file, &bytes[..bytes.len() / 2])
+    }),
+    ("last byte cut", |file, bytes| {
+        std::fs::write(file, &bytes[..bytes.len() - 1])
+    }),
+    ("zeros", |file, bytes| {
+        std::fs::write(file, vec![0; bytes.len()])
+    }),
+    ("zeros at the end", |file, mut bytes| {
+        let half = bytes.len() / 2;
+        bytes[half..].fill(0);
+        std::fs::write(file, bytes)
+    }),
+    ("format of another version", |file, mut bytes| {
+        let format = b"\"index_format_version\":";
+        if let Some(at) = memchr::memmem::find(&bytes, format) {
+            bytes[at + format.len()] = b'1';
+        }
+        std::fs::write(file, bytes)
+    }),
+];
+
+/// The files of an index that hold something.
+fn filled_files(dir: &Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|file| std::fs::metadata(file).unwrap().len() > 0)
+        .collect()
+}
+
+/// Whatever happened to its files, the service starts, with the documents or
+/// with an empty index.
+#[test]
+fn damaged_index_files_let_service_start() {
+    let kinds: std::collections::BTreeSet<_> = filled_files(&stored_index("bs-index-kinds"))
+        .iter()
+        .map(|file| file.extension().unwrap().to_str().unwrap().to_owned())
+        .collect();
+    let mut recreated = std::collections::BTreeSet::new();
+    for kind in &kinds {
+        for (harm, apply) in HARMS {
+            let dir = stored_index("bs-index-damage");
+            for file in filled_files(&dir) {
+                if file
+                    .extension()
+                    .is_some_and(|extension| extension == &**kind)
+                {
+                    apply(&file, std::fs::read(&file).unwrap()).unwrap();
+                }
+            }
+            let index =
+                open_or_create(&dir).unwrap_or_else(|error| panic!("{kind} {harm}: {error:#}"));
+            let documents = document_count(&index.reader().unwrap());
+            assert!([0, 2].contains(&documents), "{kind} {harm}: {documents}");
+            if documents == 0 {
+                recreated.insert((kind.as_str(), harm));
+            }
+        }
+    }
+    for told in [
+        ("term", "missing"),
+        ("term", "half"),
+        ("term", "format of another version"),
+        ("json", "zeros"),
+    ] {
+        assert!(recreated.contains(&told), "{told:?}");
+    }
+}
+
+#[test]
+fn folder_without_index_gets_one() {
+    let dir = crate::test_env::scratch_dir("bs-index-foreign");
+    std::fs::write(dir.join("notes.txt"), "not an index").unwrap();
+    let index = open_or_create(&dir).unwrap();
+    assert_eq!(document_count(&index.reader().unwrap()), 0);
+}
+
+#[test]
+fn system_codes_tell_faults_from_damage() {
+    use std::io::{Error, ErrorKind};
+    use tantivy::TantivyError;
+    use tantivy::directory::error::{LockError, OpenReadError};
+    let file = Path::new("a.term");
+    let unread = |error| TantivyError::from(OpenReadError::wrap_io_error(error, file.into()));
+    for code in [libc::EMFILE, libc::ENFILE, libc::ENOMEM, libc::EACCES] {
+        let of_system = || Error::from_raw_os_error(code);
+        for error in [unread(of_system()), TantivyError::from(of_system())] {
+            let error = anyhow::Error::from(error).context("open index reader");
+            assert!(is_passing_fault(&error), "{error:#}");
+        }
+    }
+    let held = TantivyError::LockFailure(LockError::LockBusy, None);
+    assert!(is_passing_fault(&held.into()));
+    for error in [
+        unread(ErrorKind::UnexpectedEof.into()),
+        TantivyError::from(Error::new(ErrorKind::InvalidData, "footer")),
+        unread(Error::from_raw_os_error(libc::EIO)),
+        TantivyError::from(OpenReadError::FileDoesNotExist(file.into())),
+    ] {
+        assert!(!is_passing_fault(&error.into()));
+    }
+}
+
+/// `/proc/self/mem` opens as a regular file and refuses its first byte with EIO,
+/// as a file with a damaged block does.
+#[test]
+fn unreadable_index_is_recreated() {
+    let dir = stored_index("bs-index-eio");
+    let meta = dir.join("meta.json");
+    std::fs::remove_file(&meta).unwrap();
+    std::os::unix::fs::symlink("/proc/self/mem", &meta).unwrap();
+    let index = open_or_create(&dir).unwrap();
+    assert_eq!(document_count(&index.reader().unwrap()), 0);
+}
+
 #[test]
 fn deflated_index_repair_adds_missing_paths() {
     let dir = crate::test_env::scratch_dir("bs-index-repair");

@@ -77,6 +77,20 @@ fn suggests_free_name_keeping_extension() {
     fs::remove_dir_all(dir).expect("cleanup");
 }
 
+/// A script can tell a document with nothing to suggest from one named so.
+#[test]
+fn document_without_suggestion_keeps_name() {
+    let dir = scratch("nothing");
+    let doc = dir.join("scan0002.txt");
+    fs::write(&doc, "uma linha solta, sem mais nada,\n").expect("write");
+    let out = run(&["--json", arg(&doc)]);
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(json["suggested_name"], serde_json::Value::Null);
+    assert_eq!(json["free_name"], "scan0002.txt");
+    assert_eq!(json["kept_name"], true);
+    fs::remove_dir_all(dir).expect("cleanup");
+}
+
 #[test]
 fn rename_never_replaces_an_existing_file() {
     let dir = scratch("noreplace");

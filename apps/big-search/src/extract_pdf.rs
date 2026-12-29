@@ -135,6 +135,7 @@ fn run_capped(
     let deadline = match Deadline::arm(&child, wall_deadline()) {
         Ok(deadline) => deadline,
         Err(error) => {
+            crate::extract::note_shortage(&error);
             log::warn!("{program} stopped, no deadline can be set for it: {error}");
             kill_group(&child);
             let _ = child.wait();
@@ -148,7 +149,16 @@ fn run_capped(
     let status = child.wait();
     deadline.reap();
     let (bytes, was_cut) = read.ok()?;
-    if bytes.is_empty() && !was_cut && !status.ok()?.success() {
+    let status = status.ok()?;
+    // It fails alike on a damaged document and on a failing disk, which reading
+    // the file here tells apart. A limit ends it by a signal, without a code.
+    if !was_cut
+        && status.code().is_some_and(|code| code != 0)
+        && let Some(mut document) = crate::extract::open_regular(path)
+    {
+        let _ = std::io::copy(&mut document, &mut std::io::sink());
+    }
+    if bytes.is_empty() && !was_cut && !status.success() {
         return None;
     }
     Some(bytes)
@@ -206,7 +216,10 @@ fn spawn_capped(program: &'static str, path: &Path, options: &[&str]) -> Option<
             Ok(())
         });
     }
-    command.spawn().ok()
+    command
+        .spawn()
+        .inspect_err(crate::extract::note_shortage)
+        .ok()
 }
 
 /// Stops an extractor that hangs: a thread waits for its end and kills it, with
@@ -395,7 +408,7 @@ pub(crate) fn for_each_pdf_page(path: &Path, on_page: &mut dyn FnMut(&str)) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
@@ -428,7 +441,11 @@ mod tests {
 
     /// What `read` gives for a PDF while `script` stands in for `pdftotext`,
     /// with a time setting of 1 s.
-    fn with_fake_pdftotext<T>(label: &str, script: &str, read: impl Fn(&Path) -> T) -> T {
+    pub(crate) fn with_fake_pdftotext<T>(
+        label: &str,
+        script: &str,
+        read: impl Fn(&Path) -> T,
+    ) -> T {
         let _env_guard = subprocess_env_guard();
         let dir = temporary_extract_dir(label);
         let bin = temporary_executable_dir(label);

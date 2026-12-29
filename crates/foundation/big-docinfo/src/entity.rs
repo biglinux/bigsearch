@@ -47,13 +47,16 @@ static PERSON_NAME: LazyLock<Regex> = LazyLock::new(|| {
 static INSTITUTION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         concat!(
-            r"\b(prefeitura|camara|secretaria|ministerio|universidade|instituto|associacao|condominio|fundacao|tribunal|governo|companhia|cooperativa|banco|hospital|escola|agencia|conselho|assembleia|ltda|s a|eireli|me",
+            r"\b(prefeitura|camara|secretaria|ministerio|universidade|instituto|associacao|condominio|fundacao|tribunal|governo|companhia|cooperativa|banco|hospital|escola|agencia|conselho|assembleia|ltda|s a|eireli",
             r"|ayuntamiento|municipalidad|universidad|asociacion|gobierno|compania|escuela|consejo|junta|diputacion|s l",
             r"|city of|county|department|ministry|university|institute|association|foundation|court|government|company|bank|school|agency|council|inc|llc|ltd|corp|corporation)\b"
         ),
     )
     .expect("valid")
 });
+/// The suffix of a Brazilian microenterprise ("Padaria do Zé ME"), which only its
+/// capitals tell from the pronoun of "let me know".
+static MICROENTERPRISE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bME\b").expect("valid"));
 static SUBJECT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^(?:assunto|asunto|subject):\s*(.+)").expect("valid"));
 
@@ -66,8 +69,6 @@ const FALLBACK_TITLE_LINES: usize = 8;
 const OPENING_LINES: usize = 30;
 /// How much of the text must bear out a declared title: its first page or so.
 const DECLARED_TITLE_CHARS: usize = 8_000;
-/// Up to three words and a colon open a field rather than a title ("CPF:179…",
-/// "Local de pagamento: …"; "Compressão zstd em Btrfs: impacto…" is a title).
 /// A sentence that ends inside or at the end of the line is running text
 /// ("…ao todo. Alguém lembrou…", "…disseram na época."); "S.A." at the end is
 /// still a name.
@@ -98,7 +99,8 @@ static AFFILIATION: LazyLock<Regex> = LazyLock::new(|| {
 });
 /// A filing or billing code ("6730–02–P", "1–13–25"): number, dash, number, dash.
 static CODE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d+[-–]\d+[-–]\w").expect("valid"));
-/// A label of up to three words and its value: "Nome: Maria", "Médico :JOANA".
+/// A label of up to three words and its value: "Nome: Maria", "Médico :JOANA";
+/// "Compressão zstd em Btrfs: impacto…" is a title.
 static FIELD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(\S+\s+){0,2}\S+\s*:\s*\S").expect("valid"));
 /// The opening of a letterhead, normalized: "GOVERNO DO DISTRITO FEDERAL",
@@ -165,15 +167,9 @@ pub fn main_entity(text: &str, kind: Option<&str>) -> Option<String> {
     let text = first_chars(text, HEAD_CHARS);
     let lines = content_lines(text);
     for line in lines.iter().take(PARTY_LINES) {
-        if let Some(c) = COMPANY_NAME.captures(line) {
-            return Some(c[1].trim_matches([' ', '.', ',', ';']).to_owned());
-        }
-        if let Some(c) = PARTY.captures(line) {
-            let name = first_chars(&c[1], 81); // at most 80 after the capital
-            return Some(name.trim_matches([' ', '.', ',', ';']).to_owned());
-        }
-        if let Some(c) = SENDER.captures(line) {
-            return Some(c[1].trim().to_owned());
+        // A label may have no value, and a sender only an address.
+        if let Some(name) = labeled_party(line).filter(|name| !name.is_empty()) {
+            return Some(name.to_owned());
         }
     }
     if let Some(name) = FIRST_PERSON
@@ -193,11 +189,27 @@ pub fn main_entity(text: &str, kind: Option<&str>) -> Option<String> {
         }
     }
     for line in lines.iter().take(HEADER_LINES) {
-        if line.chars().count() <= 80 && INSTITUTION.is_match(&norm(line)) {
+        // Without its apostrophes "it's a" is not the "S.A." of a company.
+        let named = || {
+            INSTITUTION.is_match(&norm(&line.replace(['\'', '’'], "")))
+                || MICROENTERPRISE.is_match(line)
+        };
+        if line.chars().count() <= 80 && named() {
             return Some(line.trim_matches([' ', '-', '—', ':']).to_owned());
         }
     }
     None
+}
+
+/// What `line` names after the label of a company, a party or a sender.
+fn labeled_party(line: &str) -> Option<&str> {
+    let value = |label: &Regex| Some(label.captures(line)?.get(1)?.as_str());
+    let ends = [' ', '.', ',', ';'];
+    value(&COMPANY_NAME)
+        .map(|name| name.trim_matches(ends))
+        // at most 80 after the capital
+        .or_else(|| value(&PARTY).map(|name| first_chars(name, 81).trim_matches(ends)))
+        .or_else(|| value(&SENDER).map(str::trim))
 }
 
 /// The title a file declares in its metadata, when the opening of its text
@@ -505,9 +517,8 @@ fn without_article_type(line: &str) -> &str {
         .map_or(line, |(at, _)| line[at..].trim_start())
 }
 
-/// What a journal prints above a title (its section, its name), a lone
-/// capitalized word ("TRANSPLANTATION"), and a poster's section headings set
-/// side by side ("Introduction Results", "Population and Methods").
+/// A paper's section, or a poster's set side by side ("Introduction Results",
+/// "Population and Methods").
 fn is_section_heading(line: &str) -> bool {
     line.split_whitespace().all(|word| {
         SECTION_WORDS
@@ -515,6 +526,8 @@ fn is_section_heading(line: &str) -> bool {
     })
 }
 
+/// What stands above a title and is none: an issuer's letterhead, a journal's
+/// section or name, a lone word in capitals ("TRANSPLANTATION").
 fn is_above_title(line: &str) -> bool {
     // A letterhead, in capitals or short, names the issuer, not the document.
     let cased_lower = line
@@ -648,6 +661,41 @@ fn is_cjk(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_party_leaves_the_next_line() {
+        for empty in [
+            "From: <ana@example.org>",
+            "Razão social: .",
+            "De: <ana@example.org>",
+        ] {
+            let text = format!("{empty}\nCliente: Rafaela Quintino\n");
+            assert_eq!(
+                main_entity(&text, None).as_deref(),
+                Some("Rafaela Quintino"),
+                "{empty}"
+            );
+            assert_eq!(main_entity(empty, None), None);
+        }
+    }
+
+    #[test]
+    fn short_words_name_no_company() {
+        for line in [
+            "Please let me know when you arrive.",
+            "It's a long way home from here",
+            "It’s a long way home from here",
+        ] {
+            assert_eq!(main_entity(line, None), None, "{line}");
+        }
+        for company in [
+            "Padaria do Zé ME",
+            "Vinhos do Sul S.A.",
+            "Oficina Souza Ltda",
+        ] {
+            assert_eq!(main_entity(company, None).as_deref(), Some(company));
+        }
+    }
 
     const ARTICLE: &str = "Special Report\nMoving toward disease modification in polycythemia vera\nJ. P. Bewersdorf, J. How\nPolycythemia vera belongs to the myeloproliferative neoplasms.";
 
