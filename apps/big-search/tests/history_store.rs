@@ -79,6 +79,7 @@ fn versions_survive_replacing_saves() {
     created_where_a_document_left(&mut history, &home);
     parked_versions_forgotten(&mut history, &home);
     renamed_link_keeps_versions(&history, &home);
+    renamed_link_lists_last_to_leave(&history, &home);
     file_in_place_of_link(&history, &home);
     linked_folder_never_kept(&history, &home);
     non_documents_never_kept(&history, &home);
@@ -499,6 +500,34 @@ fn renamed_link_keeps_versions(history: &SharedHistory, home: &Path) {
     heard_rename(history, &linked, &live);
     let listed = listed_objects(history, &live);
     assert!(kept.iter().all(|object| listed.contains(object)));
+}
+
+/// Guards: persisted data: where a document had left both names of a renamed
+/// link, the new name lists the one that left last, as a folder the link stands
+/// for does, checked in between or not; the other's versions are not erased.
+fn renamed_link_lists_last_to_leave(history: &SharedHistory, home: &Path) {
+    for (first, last, checked) in [
+        ("provisorio", "pasta", false),
+        ("provisorio", "pasta", true),
+        ("pasta", "provisorio", false),
+        ("pasta", "provisorio", true),
+    ] {
+        let docs = home.join(format!("Documentos/nomes-{first}-{checked}"));
+        let left_first = moved_to_another_disk(history, &docs.join(first));
+        if checked {
+            check_kept_paths(history).expect("check the kept paths");
+        }
+        let left_last = moved_to_another_disk(history, &docs.join(last));
+        let (link, folder) = (docs.join("provisorio"), docs.join("pasta"));
+        std::os::unix::fs::symlink(home.join("unplugged"), &link).expect("link");
+        heard_rename(history, &link, &folder);
+        assert_eq!(
+            listed_objects(history, &folder.join("a.odt")),
+            left_last,
+            "{first} left first, checked: {checked}"
+        );
+        assert!(left_first.iter().all(|object| object.exists()));
+    }
 }
 
 /// Guards: persisted data: a file that takes the place of a link gets none of

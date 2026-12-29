@@ -27,7 +27,7 @@
 //! * Never delays the search. A failure here is a version that does not exist,
 //!   and nothing else.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -153,6 +153,13 @@ struct VersionToCopy {
     saved_at: i64,
 }
 
+/// A document heard leaving its path.
+struct Departure {
+    /// What was heard leaving: the document or a folder above it.
+    left: PathBuf,
+    heard: Instant,
+}
+
 /// Delete a copy somebody asked to forget: its row stays while it is on disk.
 fn remove_object(object: &Path) -> Result<()> {
     match std::fs::remove_file(object) {
@@ -227,10 +234,9 @@ pub struct History {
     /// while nothing watched.
     started_at: i64,
     /// Rows whose document was heard leaving its path, until a file is heard
-    /// or kept there, each with what was heard leaving: the document or a folder
-    /// above it. A file that arrives with no row of its own is the same
+    /// or kept there. A file that arrives with no row of its own is the same
     /// document saved again, as an editor that deletes first saves it.
-    gone: HashMap<i64, PathBuf>,
+    gone: HashMap<i64, Departure>,
     /// When a restore last kept its undo in each row.
     restored: HashMap<i64, Instant>,
     /// The row each copy under way was judged for, by the copy's name, until a
@@ -423,7 +429,16 @@ impl History {
     fn left_before(&self, id: i64, folder: &Path) -> bool {
         self.gone
             .get(&id)
-            .is_some_and(|left| left != folder && left.starts_with(folder))
+            .is_some_and(|departure| departure.left != folder && departure.left.starts_with(folder))
+    }
+
+    /// How late the document of a row left its path, to compare two rows: one
+    /// known behind a link last, then by when it was heard leaving, then by when
+    /// it was found gone.
+    fn departure_order(&self, kept: &Kept) -> (bool, Option<Instant>, Option<i64>) {
+        let heard = self.gone.get(&kept.id).map(|departure| departure.heard);
+        let behind_link = kept.missing_since == Some(BEHIND_LINK);
+        (behind_link, heard, kept.missing_since)
     }
 
     /// The rows a rename moves, each with the path its file would be at; and
@@ -457,7 +472,10 @@ impl History {
         };
         for (_, Kept { id, .. }) in kept_under(conn, path)? {
             if !self.restored_since(id, heard) {
-                self.gone.entry(id).or_insert_with(|| path.to_path_buf());
+                self.gone.entry(id).or_insert_with(|| Departure {
+                    left: path.to_path_buf(),
+                    heard,
+                });
             }
         }
         Ok(())
@@ -497,6 +515,15 @@ impl History {
             .collect();
         // One deleted before its folder moved is not in the folder that arrived.
         moves.retain(|(id, _, _)| settled.contains_key(id) || !self.left_before(*id, from));
+        // Where a document had left both names of a link, the link stands for
+        // the last to leave.
+        let at_destination: BTreeMap<PathBuf, Kept> = kept_under(conn, to)?.into_iter().collect();
+        moves.retain(|(id, _, moved)| {
+            !at_destination.get(moved).is_some_and(|there| {
+                settled.get(&there.id) == Some(&Some(BEHIND_LINK))
+                    && self.departure_order(there) > self.departure_order(&rows[id])
+            })
+        });
         // Only to a place the versions could be asked for again. A document
         // renamed into a hidden name is on its way out: a file manager deletes
         // for good with one rename to `.something-delete-...` and then an
@@ -506,7 +533,11 @@ impl History {
             if eligible_name(moved).is_ok() {
                 self.gone.remove(id);
             } else {
-                self.gone.insert(*id, from.to_path_buf());
+                let departure = Departure {
+                    left: from.to_path_buf(),
+                    heard: Instant::now(),
+                };
+                self.gone.insert(*id, departure);
             }
         }
         moves.retain(|(id, _, _)| !self.gone.contains_key(id));
@@ -516,7 +547,7 @@ impl History {
         // folder and was restored before the rename was heard here. Below a
         // link it is a moved document's, which the link leads to.
         let transaction = conn.unchecked_transaction()?;
-        for (path, kept) in kept_under(&transaction, to)? {
+        for (path, kept) in at_destination {
             // A document's row, its versions join those of what arrived over it.
             if path == to && moves.iter().any(|(_, _, moved)| moved == to) {
                 continue;
