@@ -169,6 +169,31 @@ fn text_file_and_binary_reject() {
     assert!(content(&unknown).is_none());
 }
 
+/// The bytes as Python's codecs write each text.
+#[test]
+fn old_encodings_of_plain_text() {
+    let dir = temporary_extract_dir("encodings");
+    let read = |bytes: &[u8]| {
+        let path = dir.join("note.txt");
+        std::fs::write(&path, bytes).unwrap();
+        content(&path).unwrap()
+    };
+    for (bytes, text) in [
+        (&b"Relat\xf3rio de gest\xe3o"[..], "Relatório de gestão"),
+        (b"Le chef-d'\x9cuvre \x96 10 \x80", "Le chef-d'œuvre – 10 €"),
+        (b"\xff\xfeA\0\xe7\0\xe3\0o\0", "Ação"),
+        (b"\xfe\xff\0A\0\xe7\0\xe3\0o", "Ação"),
+        // One byte cut off leaves the rest of a UTF-8 text as it is.
+        (b"A\xc3\xa7\xc3\xa3o e gest\xc3", "Ação e gestÃ"),
+    ] {
+        assert_eq!(read(bytes), text);
+    }
+    // KOI8-R for a Russian greeting: as Windows-1252 it would index the word "ðÒÉ×ÅÔ".
+    let russian = read(b"\xf0\xd2\xc9\xd7\xc5\xd4 abc");
+    assert!(russian.contains("abc"), "{russian}");
+    assert!(!russian.contains(|c: char| c.is_alphabetic() && !c.is_ascii()));
+}
+
 /// A document of each kind that says "zebra" and takes a little over 1 MiB, with the
 /// setting that caps its size.
 fn documents_over_one_mebibyte() -> [(&'static str, Vec<u8>, &'static str); 8] {

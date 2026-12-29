@@ -4,6 +4,7 @@
 //!
 //! Opening an untrusted path belongs to `regular_file`, media types to `mime`.
 mod archive;
+mod decode;
 mod epub;
 mod external;
 mod html;
@@ -317,10 +318,10 @@ pub(crate) fn lossy_utf8(bytes: Vec<u8>) -> String {
 
 /// `None` for an empty or binary blob. Public for the fuzz targets.
 pub fn text_from_bytes(buf: Vec<u8>) -> Option<String> {
-    if looks_binary(&buf) {
-        return None;
+    if let Some(text) = decode::utf16(&buf) {
+        return Some(text);
     }
-    Some(lossy_utf8(buf))
+    (!looks_binary(&buf)).then(|| decode::undeclared(buf))
 }
 
 /// The 1-based pages (PDF, documents that record page breaks) or slides (PPTX) whose

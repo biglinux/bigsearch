@@ -1,6 +1,7 @@
 //! An e-mail message saved as a file (`.eml`, RFC 5322 with MIME). Its text is the
 //! Subject, From, To and Date headers as lines, then the plain-text part of the body,
 //! or the HTML part read as text. Attachments are left out.
+use super::decode::{undeclared, windows_1252};
 
 /// Nested `multipart/*` levels read, against a message built to recurse.
 const MAX_DEPTH: usize = 6;
@@ -100,7 +101,10 @@ fn body_text(headers: &str, body: &str, depth: usize) -> Option<String> {
         "quoted-printable" => quoted_printable(&bytes_of(body)),
         _ => bytes_of(body),
     };
-    let text = decode_charset(&raw, parameter(&content_type, "charset").as_deref());
+    let text = decode_charset(
+        raw,
+        &parameter(&content_type, "charset").unwrap_or_default(),
+    );
     Some(if kind == "text/html" {
         super::html_text(&text)
     } else {
@@ -163,16 +167,17 @@ fn raw_text(latin1: &str) -> String {
     String::from_utf8(bytes_of(latin1)).unwrap_or_else(|_| latin1.to_owned())
 }
 
-/// ISO 8859 and Windows-1252 are read byte for character, anything else as lossy UTF-8.
-fn decode_charset(bytes: &[u8], charset: Option<&str>) -> String {
-    let latin = charset.is_some_and(|c| {
-        let c = c.to_ascii_lowercase();
-        c.contains("8859") || c.contains("1252") || c == "latin1"
-    });
-    if latin {
-        bytes.iter().map(|&b| char::from(b)).collect()
+/// The charsets of Western Europe are read as Windows-1252, any other as text that names
+/// none.
+fn decode_charset(bytes: Vec<u8>, charset: &str) -> String {
+    let charset = charset.to_ascii_lowercase();
+    if ["8859-1", "8859-15", "1252", "latin1"]
+        .iter()
+        .any(|western| charset.ends_with(western))
+    {
+        bytes.into_iter().map(windows_1252).collect()
     } else {
-        String::from_utf8_lossy(bytes).into_owned()
+        undeclared(bytes)
     }
 }
 
@@ -199,7 +204,7 @@ fn decode_words(value: &str) -> String {
                 _ => return None,
             };
             let consumed = 2 + charset.len() + 1 + encoding.len() + 1 + text.len() + 2;
-            Some((decode_charset(&bytes, Some(charset)), consumed))
+            Some((decode_charset(bytes, charset), consumed))
         })();
         let Some((word, consumed)) = decoded else {
             out.push_str(&rest[..start + 2]);
@@ -307,6 +312,13 @@ Content-Transfer-Encoding: base64\r\n\r\nJVBERi0=\r\n--b1--\r\n";
         assert!(text.contains("Reunião"), "{text}");
         let latin = b"Subject: Ola\nContent-Type: text/plain; charset=ISO-8859-1\n\nRelat\xf3rio\n";
         assert!(mail_text(latin).expect("text").0.contains("Relatório"));
+        // Most mail that says Latin-1 is Windows-1252, whose 0x9C is a letter.
+        for charset in ["windows-1252", "iso-8859-1"] {
+            let mut eml = format!("Content-Type: text/plain; charset={charset}\n\n").into_bytes();
+            eml.extend_from_slice(b"Le chef-d'\x9cuvre\n");
+            let (text, _) = mail_text(&eml).expect("text");
+            assert!(text.contains("Le chef-d'œuvre"), "{charset}: {text}");
+        }
     }
 
     /// RFC 2046, section 5.1: a part may have no headers, and is then plain text.

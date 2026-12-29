@@ -3,6 +3,7 @@
 //!
 //! Markup is matched by bytes with ASCII case ignored. Every byte looked for is ASCII,
 //! so each position found is a char boundary.
+use super::decode::windows_1252;
 
 /// The text of the first `name` element, on one line.
 pub(super) fn html_element(html: &str, name: &str) -> Option<String> {
@@ -249,19 +250,6 @@ pub(super) fn decode_entities(text: String) -> String {
     out
 }
 
-/// Pages written in Windows-1252 number its characters by byte, and HTML reads 0x80 to
-/// 0x9F that way.
-fn windows_1252_reference(code: u32) -> u32 {
-    const FROM_0X80: [u16; 32] = [
-        0x20AC, 0x81, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160,
-        0x2039, 0x0152, 0x8D, 0x017D, 0x8F, 0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013,
-        0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x9D, 0x017E, 0x0178,
-    ];
-    code.checked_sub(0x80)
-        .and_then(|at| FROM_0X80.get(at as usize))
-        .map_or(code, |&mapped| u32::from(mapped))
-}
-
 /// The character whose digits open `number`, and the text after them and their `;`.
 fn numeric_reference(number: &str) -> Option<(char, &str)> {
     let (digits, radix) = match number.strip_prefix(['x', 'X']) {
@@ -275,10 +263,11 @@ fn numeric_reference(number: &str) -> Option<(char, &str)> {
     if digits.is_empty() {
         return None;
     }
-    // HTML reads NUL, a surrogate and a number past Unicode as U+FFFD.
+    // HTML reads NUL, a surrogate and a number past Unicode as U+FFFD, and a number of
+    // one byte as Windows-1252.
     let c = u32::from_str_radix(digits, radix)
         .ok()
-        .map(windows_1252_reference)
+        .map(|code| u8::try_from(code).map_or(code, |byte| u32::from(windows_1252(byte))))
         .filter(|&code| code != 0)
         .and_then(char::from_u32)
         .unwrap_or(char::REPLACEMENT_CHARACTER);

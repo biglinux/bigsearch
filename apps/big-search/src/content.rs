@@ -535,9 +535,9 @@ pub(crate) fn mark_content_stale(path: &Path) -> Result<()> {
 /// next start reads those documents again, once.
 const READERS_VERSION: i64 = 2;
 const READERS_VERSION_KEY: &str = "content_readers_version";
-const REREAD_EXTENSIONS: [&str; 13] = [
-    "doc", "docx", "eml", "epub", "htm", "html", "odp", "ods", "odt", "pptx", "rtf", "xhtml",
-    "xlsx",
+const REREAD_EXTENSIONS: [&str; 17] = [
+    "csv", "doc", "docx", "eml", "epub", "htm", "html", "odp", "ods", "odt", "pptx", "rtf", "srt",
+    "tex", "txt", "xhtml", "xlsx",
 ];
 
 /// Marks stale the documents read under an older `READERS_VERSION`. Each keeps

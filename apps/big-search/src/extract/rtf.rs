@@ -4,6 +4,7 @@
 //!
 //! Groups that are not text (fonts, styles, pictures, embedded objects, every `{\* …}`
 //! destination) are skipped whole.
+use super::decode::windows_1252;
 
 const SKIPPED: &[&str] = &[
     "fonttbl",
@@ -44,12 +45,6 @@ const SKIPPED: &[&str] = &[
 
 /// Each level kept apart costs memory; deeper groups are read as part of their parent.
 const MAX_GROUP_DEPTH: usize = 1024;
-
-/// Windows-1252 bytes 0x80 to 0x9F, which Latin-1 leaves as controls.
-const CP1252: [char; 32] = [
-    '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}',
-    '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
-];
 
 /// `fallback` is how many characters follow each `\u`.
 #[derive(Clone, Copy)]
@@ -179,11 +174,7 @@ impl RtfReader {
                     .and_then(|hex| std::str::from_utf8(hex).ok())
                     .and_then(|hex| u8::from_str_radix(hex, 16).ok());
                 if let Some(byte) = byte {
-                    let c = match byte {
-                        0x80..=0x9f => CP1252[usize::from(byte - 0x80)],
-                        b => char::from(b),
-                    };
-                    self.push_unless_fallback(c);
+                    self.push_unless_fallback(windows_1252(byte));
                 }
                 3
             }

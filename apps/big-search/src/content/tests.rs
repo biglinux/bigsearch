@@ -153,12 +153,12 @@ fn clearing_state_rearms_unreferenced_sweep() {
     std::fs::create_dir_all(&dir).unwrap();
 
     crate::index::mark_unreferenced_pruned(&dir).unwrap();
-    assert!(crate::index::is_unreferenced_pruned(&dir), "marcado");
+    assert!(crate::index::is_unreferenced_pruned(&dir));
 
     clear_content_state(&[]).unwrap();
     assert!(
         !crate::index::is_unreferenced_pruned(&dir),
-        "limpar o estado de conteudo tem de re-armar a varredura"
+        "emptied rows leave documents for the sweep to find"
     );
 }
 
@@ -653,8 +653,8 @@ fn older_readings_read_again_once() {
         )
         .unwrap()
     };
-    let (document, note) = (Path::new("/h/Old.DOC"), Path::new("/h/note.txt"));
-    let others = ["/h/page.html", "/h/book.epub", "/h/letter.eml"].map(Path::new);
+    let (document, note) = (Path::new("/h/Old.DOC"), Path::new("/h/note.md"));
+    let others = ["/h/page.html", "/h/book.epub", "/h/letter.eml", "/h/a.txt"].map(Path::new);
     let mut rows = open();
     rows.set(document, 5, 7);
     for other in others {
