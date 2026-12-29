@@ -47,13 +47,16 @@ static PERSON_NAME: LazyLock<Regex> = LazyLock::new(|| {
 static INSTITUTION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         concat!(
-            r"\b(prefeitura|camara|secretaria|ministerio|universidade|instituto|associacao|condominio|fundacao|tribunal|governo|companhia|cooperativa|banco|hospital|escola|agencia|conselho|assembleia|ltda|s a|eireli|me",
+            r"\b(prefeitura|camara|secretaria|ministerio|universidade|instituto|associacao|condominio|fundacao|tribunal|governo|companhia|cooperativa|banco|hospital|escola|agencia|conselho|assembleia|ltda|s a|eireli",
             r"|ayuntamiento|municipalidad|universidad|asociacion|gobierno|compania|escuela|consejo|junta|diputacion|s l",
             r"|city of|county|department|ministry|university|institute|association|foundation|court|government|company|bank|school|agency|council|inc|llc|ltd|corp|corporation)\b"
         ),
     )
     .expect("valid")
 });
+/// The suffix of a Brazilian microenterprise ("Padaria do Zé ME"), which only its
+/// capitals tell from the pronoun of "let me know".
+static MICROENTERPRISE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bME\b").expect("valid"));
 static SUBJECT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^(?:assunto|asunto|subject):\s*(.+)").expect("valid"));
 
@@ -165,15 +168,9 @@ pub fn main_entity(text: &str, kind: Option<&str>) -> Option<String> {
     let text = first_chars(text, HEAD_CHARS);
     let lines = content_lines(text);
     for line in lines.iter().take(PARTY_LINES) {
-        if let Some(c) = COMPANY_NAME.captures(line) {
-            return Some(c[1].trim_matches([' ', '.', ',', ';']).to_owned());
-        }
-        if let Some(c) = PARTY.captures(line) {
-            let name = first_chars(&c[1], 81); // at most 80 after the capital
-            return Some(name.trim_matches([' ', '.', ',', ';']).to_owned());
-        }
-        if let Some(c) = SENDER.captures(line) {
-            return Some(c[1].trim().to_owned());
+        // A label may have no value, and a sender only an address.
+        if let Some(name) = labeled_party(line).filter(|name| !name.is_empty()) {
+            return Some(name.to_owned());
         }
     }
     if let Some(name) = FIRST_PERSON
@@ -193,11 +190,27 @@ pub fn main_entity(text: &str, kind: Option<&str>) -> Option<String> {
         }
     }
     for line in lines.iter().take(HEADER_LINES) {
-        if line.chars().count() <= 80 && INSTITUTION.is_match(&norm(line)) {
+        // Without its apostrophes "it's a" is not the "S.A." of a company.
+        let named = || {
+            INSTITUTION.is_match(&norm(&line.replace(['\'', '’'], "")))
+                || MICROENTERPRISE.is_match(line)
+        };
+        if line.chars().count() <= 80 && named() {
             return Some(line.trim_matches([' ', '-', '—', ':']).to_owned());
         }
     }
     None
+}
+
+/// What `line` names after the label of a company, a party or a sender.
+fn labeled_party(line: &str) -> Option<&str> {
+    let value = |label: &Regex| Some(label.captures(line)?.get(1)?.as_str());
+    let ends = [' ', '.', ',', ';'];
+    value(&COMPANY_NAME)
+        .map(|name| name.trim_matches(ends))
+        // at most 80 after the capital
+        .or_else(|| value(&PARTY).map(|name| first_chars(name, 81).trim_matches(ends)))
+        .or_else(|| value(&SENDER).map(str::trim))
 }
 
 /// The title a file declares in its metadata, when the opening of its text
@@ -648,6 +661,41 @@ fn is_cjk(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_party_leaves_the_next_line() {
+        for empty in [
+            "From: <ana@example.org>",
+            "Razão social: .",
+            "De: <ana@example.org>",
+        ] {
+            let text = format!("{empty}\nCliente: Rafaela Quintino\n");
+            assert_eq!(
+                main_entity(&text, None).as_deref(),
+                Some("Rafaela Quintino"),
+                "{empty}"
+            );
+            assert_eq!(main_entity(empty, None), None);
+        }
+    }
+
+    #[test]
+    fn short_words_name_no_company() {
+        for line in [
+            "Please let me know when you arrive.",
+            "It's a long way home from here",
+            "It’s a long way home from here",
+        ] {
+            assert_eq!(main_entity(line, None), None, "{line}");
+        }
+        for company in [
+            "Padaria do Zé ME",
+            "Vinhos do Sul S.A.",
+            "Oficina Souza Ltda",
+        ] {
+            assert_eq!(main_entity(company, None).as_deref(), Some(company));
+        }
+    }
 
     const ARTICLE: &str = "Special Report\nMoving toward disease modification in polycythemia vera\nJ. P. Bewersdorf, J. How\nPolycythemia vera belongs to the myeloproliferative neoplasms.";
 
