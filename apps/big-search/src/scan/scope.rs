@@ -120,6 +120,7 @@ pub fn write_effective_ignore() -> Result<String> {
     }
     let mut content = String::from(DEFAULT_IGNORE);
     let user = crate::config::user_ignore();
+    // ast-grep-ignore: document-open-regular (the person's own rules, not a document)
     match std::fs::read(&user) {
         Ok(rules) => {
             content.push_str("\n# --- user overrides ---\n");
