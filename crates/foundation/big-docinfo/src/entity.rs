@@ -1,11 +1,12 @@
 //! Who a document belongs to, and its title.
 //!
-//! The entity comes from the first evidence found, in this order: a labeled
-//! party ("Razão social:", "Paciente:", "Contratante:"…), an e-mail sender
-//! ("De: Nome <…>"), a first-person declaration ("Eu, Fulana de Tal,"), the name
-//! heading a résumé, and finally an institution named in the header lines.
-//! The title is the e-mail subject, or the first line that names a kind of
-//! document ("CONTRATO DE LOCAÇÃO RESIDENCIAL").
+//! The entity is the first evidence found, in this order: a labeled party ("Razão
+//! social:", "Paciente:") or an e-mail sender, a first-person declaration ("Eu, Fulana
+//! de Tal,"), the name heading a résumé, an institution named in the header lines.
+//!
+//! The title is the e-mail subject, else the first line that names a kind of document
+//! ("CONTRATO DE LOCAÇÃO RESIDENCIAL"), else the largest type that reads as a title,
+//! else the heading.
 
 use std::sync::LazyLock;
 
@@ -69,9 +70,8 @@ const FALLBACK_TITLE_LINES: usize = 8;
 const OPENING_LINES: usize = 30;
 /// How much of the text must bear out a declared title: its first page or so.
 const DECLARED_TITLE_CHARS: usize = 8_000;
-/// A sentence that ends inside or at the end of the line is running text
-/// ("…ao todo. Alguém lembrou…", "…disseram na época."); "S.A." at the end is
-/// still a name.
+/// A sentence that ends inside or at the end of the line is running text ("…disseram na
+/// época."); "S.A." at the end is still a name.
 static TWO_SENTENCES: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[.!?] [A-ZÀ-Ý]|[a-zà-ÿ]\.$").expect("valid"));
 /// A reference to a journal issue: "2021; 66:e025", "2018 mar;39(2):134",
@@ -113,10 +113,9 @@ static LETTERHEAD: LazyLock<Regex> = LazyLock::new(|| {
     ))
     .expect("valid")
 });
-/// The type of article a journal prints above its title, in the original or
-/// translated: "Original Article", "Relatório especial", "Carta al editor".
-/// Alone on its line, or glued to the next word by the extraction
-/// ("revisãoAcesso aberto").
+/// The type of article a journal prints above its title, in the original or translated
+/// ("Original Article", "Relatório especial"): alone on its line, or glued to the next
+/// word by the extraction ("revisãoAcesso aberto").
 static ARTICLE_TYPE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)^(?:(?:original|regular|review|research|special|accepted|supplement) article",
@@ -144,7 +143,6 @@ static ARTICLE_TYPE: LazyLock<Regex> = LazyLock::new(|| {
     ))
     .expect("valid")
 });
-/// Whether `line` is the type of article a journal prints above its title.
 pub(crate) fn is_article_type(line: &str) -> bool {
     ARTICLE_TYPE.is_match(line)
 }
@@ -212,15 +210,13 @@ fn labeled_party(line: &str) -> Option<&str> {
         .or_else(|| value(&SENDER).map(str::trim))
 }
 
-/// The title a file declares in its metadata, when the opening of its text
-/// bears it out: most of its words are there. That leaves out what tools write
-/// in that field ("Microsoft Word - doc1.docx", "untitled", a file name) and the
-/// original title of a translated copy.
+/// The title a file declares in its metadata, when the opening of its text holds most
+/// of its words. That leaves out what tools write there ("Microsoft Word - doc1.docx",
+/// "untitled") and the original title of a translated copy.
 pub fn declared_title(declared: &str, text: &str) -> Option<String> {
     let declared = declared.trim();
-    // A page saved from the web: "Recommendations for Women | NBDF",
-    // "Shader Debugger Setup — Nsight Graphics"; a file
-    // name kept by the tool that made the PDF: "Microsoft Word - Ata.docx".
+    // A page saved from the web ("Recommendations for Women | NBDF"), or a file name
+    // kept by the tool that made the PDF ("Microsoft Word - Ata.docx").
     let declared = [" | ", " — ", " – "]
         .iter()
         .find_map(|bar| declared.rsplit_once(bar))
@@ -284,10 +280,9 @@ pub fn title(text: &str, prominent: &[String]) -> Option<String> {
     if let Some(at) = kind_line.filter(|&at| !in_passing(lines, at)) {
         return Some(lines[at].to_owned());
     }
-    // The largest words on the page are the title a reader sees, when they
-    // read as one. Past a decorative initial ("C") or a journal's label, name or
-    // banner set larger, the next size; past anything else, smaller type is
-    // section headings and authors.
+    // The largest words on the page are the title a reader sees, when they read as one.
+    // Past a decorative initial or a journal's label, name or banner set larger, the
+    // next size; past anything else, smaller type is section headings and authors.
     if let Some(line) = prominent_title(prominent) {
         return Some(line.to_owned());
     }
@@ -313,9 +308,9 @@ fn prominent_title(prominent: &[String]) -> Option<&str> {
         .iter()
         // a section label set as large as the title, on the same line
         .map(|line| without_article_type(line))
-        // Past what a journal or a translator sets above an article's title; a
-        // letterhead or a poster's section headings set largest mean the title
-        // is not the largest type, and position decides.
+        // Past what a journal or a translator sets above an article's title. A
+        // letterhead or a poster's section headings set largest mean that the title is
+        // not the largest type, and position decides.
         .find(|line| {
             line.chars().filter(|c| c.is_alphabetic()).count() >= 2
                 && !ARTICLE_TYPE.is_match(line)
@@ -431,11 +426,9 @@ fn is_letter_spaced(line: &str) -> bool {
     words >= 3 && line.chars().filter(|c| c.is_alphabetic()).count() < words * 2
 }
 
-/// The heading among the opening lines: a text that is not a known kind of
-/// document usually opens with its title (an article, a chapter, a review).
-/// What a journal prints above the title, and a lone capitalized word
-/// ("TRANSPLANTATION"), are never the title. Only lines of words count toward
-/// the opening: "-", "2.12.008" and a bare link do not push the title out of it.
+/// The heading among the opening lines: a text that is not a known kind of document
+/// usually opens with its title. Only lines of words count toward the opening: "-",
+/// "2.12.008" and a bare link do not push the title out of it.
 fn heading(lines: &[&str]) -> Option<usize> {
     let mut seen = 0;
     let mut letterhead = None;
@@ -448,7 +441,7 @@ fn heading(lines: &[&str]) -> Option<usize> {
         }
         let at_top = seen < 3;
         seen += 1;
-        // …nor does the rest of a journal's name: "Revista Internacional de" /
+        // The rest of a journal's name is no title: "Revista Internacional de" /
         // "Dermatologia e Venereologia".
         let continues_label =
             at > 0 && is_above_title(lines[at - 1]) && continuation(lines, at - 1).is_some();
@@ -489,7 +482,7 @@ fn heading(lines: &[&str]) -> Option<usize> {
 /// em direção…" → "Avançando em direção…".
 fn without_article_type(line: &str) -> &str {
     // A label set in spaced letters first ("Edi t or i a l Advanced therapy…"):
-    // fragments of a few letters, three or more of them single letters.
+    // fragments of up to three letters, three or more of them single.
     let (mut end, mut fragments, mut single) = (0, 0, 0);
     for word in line.split_whitespace() {
         if word.chars().count() > 3 {
@@ -579,10 +572,9 @@ fn has_glued_words(line: &str) -> bool {
     })
 }
 
-/// Whether line `at` of a document's opening `lines` names a kind only in
-/// passing: running prose below a heading ("…compiled from the annual Network
-/// Threat Report and the"), not a line that opens with the kind as wrapped
-/// titles do ("Real Decreto 105/2025, de 18 de febrero, por el que se").
+/// Whether line `at` names a kind only in passing, in running prose below a heading
+/// ("…compiled from the annual Network Threat Report and the"). A line that opens with
+/// the kind, as wrapped titles do, is not.
 pub(crate) fn in_passing(lines: &[&str], at: usize) -> bool {
     is_wrapped_prose(lines[at])
         && !opens_with_kind(&norm(lines[at]))

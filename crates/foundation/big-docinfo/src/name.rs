@@ -1,12 +1,9 @@
-//! The suggested file name: `[date] [kind] title.ext`, built from fields, never
-//! guessed.
+//! The suggested file name, `[date] [kind] title.ext`. A part without evidence is left
+//! out, and the extension is the one the file has.
 //!
-//! The title reads as the document writes it (capitals, spaces, accents and
-//! all), so the name is the one a person would type. Parts with no evidence are
-//! left out; the extension is the one the file already has. The characters that
-//! break a path or a FAT/exFAT pen drive (`/ \ : * ? " < > |`) are replaced, a
-//! title in capitals is set in sentence case (acronyms kept), and a long title
-//! is cut between words.
+//! The title reads as the document writes it, spaces and accents included. Three things
+//! change it: capitals throughout, characters a path or a FAT drive refuses, and the
+//! length limits.
 
 use crate::text::fold_lower;
 
@@ -22,9 +19,8 @@ const DANGLING: &[&str] = &[
     "con",
 ];
 
-/// Builds `[date] [kind] title.ext`. `kind` is the word for the kind, given only
-/// when the title does not already say it; `date` only when the evidence for it
-/// is strong. With neither kind nor title there is no name to suggest.
+/// `kind` is the word for the kind, given only when the title does not already say it,
+/// and `date` only when its evidence is strong. `None` with neither kind nor title.
 pub fn suggested_name(
     kind: Option<&str>,
     title: Option<&str>,
@@ -52,8 +48,8 @@ pub fn suggested_name(
     Some(format!("{}{dotted_ext}", format!("{lead}{title}").trim()))
 }
 
-/// `title` as a file name part: characters a path or a FAT drive refuses
-/// replaced, spaces collapsed, no leading dot (a hidden file), capitals tamed.
+/// `title` as a file name part: characters a path or a FAT drive refuses replaced,
+/// spaces collapsed, no leading dot, capitals tamed.
 fn readable(title: &str) -> String {
     let mut out = String::with_capacity(title.len());
     let mut chars = title.chars().peekable();
@@ -76,12 +72,10 @@ fn readable(title: &str) -> String {
     sentence_case(out.trim_start_matches(['.', '-', ' ']))
 }
 
-/// A title written in capitals, tamed: a short one (up to six words, usually a
-/// name) in title case ("KAUAN RODRIGUES DE LIMA" → "Kauan Rodrigues de Lima"),
-/// a longer one in sentence case ("CONTRATO DE LOCAÇÃO DA SALA" → "Contrato de
-/// locação da sala"). Words with digits (TF-8-SECEC/2025), parts without vowels
-/// (PBM, CNPJ, the "NFS" of "NFS-e") and abbreviations (S.A.) stay as written. A
-/// title mostly in lower case is left alone.
+/// Tames a title in capitals. Up to six words, usually a name, it takes title case
+/// ("KAUAN RODRIGUES DE LIMA" → "Kauan Rodrigues de Lima"); a longer one takes sentence
+/// case. Words with digits, parts without vowels (PBM, the "NFS" of "NFS-e"),
+/// abbreviations (S.A.) and a title mostly in lower case stay as written.
 fn sentence_case(title: &str) -> String {
     // "º" counts as lower case but has no capital: it does not make "Nº" mixed.
     let cased_lower = |c: &char| c.is_lowercase() && c.to_uppercase().next() != Some(*c);
@@ -149,7 +143,7 @@ fn cut(title: &str, chars: usize, bytes: usize) -> String {
         end = at + c.len_utf8();
     }
     let mut kept = &title[..end];
-    // Between words, when the title has them (Chinese and Japanese do not).
+    // Chinese and Japanese titles have no space to cut at.
     if let Some(space) = kept.rfind(' ')
         && title[end..].starts_with(|c: char| !c.is_whitespace())
     {

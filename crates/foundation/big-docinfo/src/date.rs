@@ -1,20 +1,15 @@
 //! The date that identifies a document, chosen by the words around each date.
 //!
-//! A contract mentions its signature, its start, its end and the tenant's birth;
-//! a bill has an issue date and a due date. Every date in the text is a
-//! candidate, and the words just before it on its line decide its role:
-//! "vencimento", "due", "validez", "nascimento", a law it cites or a letter it
-//! answers push it down; "emissão", "signed", "fecha", a weekday dateline, a
-//! signature line ("Porto Alegre, 22 de abril de 2026.") or the formal "aos onze
-//! dias do mês de maio…" push it up. The best candidate wins only with a positive
-//! score, the earliest among equals; otherwise the first electronic signature
-//! stamp, if any, dates the document.
+//! Every date in the text is a candidate, and the words just before it on its line
+//! decide its role: a due date, a birth, a law it cites or a letter it answers push it
+//! down; a signature line, an issue date or a dateline push it up. The best candidate
+//! wins only with a positive score, the earliest among equals; otherwise the first
+//! electronic signature stamp, if any, dates the document.
 //!
-//! Written dates are read in every alphabetic language BigLinux ships (month
-//! names from glibc, see `months.rs`), plus the `2026年10月4日` / `2026년 10월 4일`
-//! forms of Chinese, Japanese and Korean. In English text a numeric date whose
-//! day and month could swap (`04/10/2026`: April in the US, October in the UK) is
-//! not a candidate at all.
+//! Written dates are read in every alphabetic language BigLinux ships (see `months`),
+//! and in the forms of Chinese, Japanese and Korean. In English text a numeric date
+//! whose day and month could swap (`04/10/2026`) is a candidate only when another date
+//! of the text settles the order.
 
 use std::sync::LazyLock;
 
@@ -46,10 +41,10 @@ static YEAR_MONTH_DAY: LazyLock<Regex> =
 static CJK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(\d{4})\s*[年년]\s*(\d{1,2})\s*[月월]\s*(\d{1,2})\s*[日일]").expect("valid")
 });
-/// The formal date of minutes, deeds and declarations: "aos 25 dias de fevereiro
-/// de 2025", "aos onze dias do mês de maio do ano de dois mil e dezoito", "a los
-/// veinte días del mes de marzo de", "this 12th day of March, 2026". The year
-/// after the match is read in code, in digits or in words.
+/// The formal date of minutes, deeds and declarations: "aos 25 dias de fevereiro de
+/// 2025", "aos onze dias do mês de maio do ano de dois mil e dezoito", "a los veinte
+/// días del mes de marzo de", "this 12th day of March, 2026". The year after the match
+/// is read in code.
 static DAYS_OF: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         // Day words are Latin letters ("vinte e um", "veintidós"); a small class,
@@ -72,9 +67,8 @@ static AGAINST: LazyLock<Regex> = LazyLock::new(|| {
     ))
     .expect("valid")
 });
-/// An article's history line ("Submitted …; accepted for publication …"): its
-/// dates date the article only when nothing better does, whatever "em" or
-/// "publication" says next to them.
+/// An article's history line ("Submitted …; accepted for publication …"), whose dates
+/// date the article only when nothing better does.
 static HISTORY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"submet|submitted|received|recebid|recibid|aceit[oa]|accepted|aceptad[oa]")
         .expect("valid")
@@ -93,23 +87,23 @@ static FOR: LazyLock<Regex> = LazyLock::new(|| {
     ))
     .expect("valid")
 });
-/// An electronic signature stamp ("Documento assinado eletronicamente por …, em",
-/// "Firmado por … el"): repeated on every page and by every signer, so it only
-/// dates a document that offers no other date, and then the first one does.
+/// An electronic signature stamp ("Documento assinado eletronicamente por …, em"). It
+/// repeats on every page and for every signer, so the first one dates only a document
+/// that offers no other date.
 static STAMP: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"eletronicamente|electronicamente|firmado por|firma electronica|digitally signed|signed by")
         .expect("valid")
 });
-/// "Downloaded from … by guest on", "acessado em": the date of a copy, which a
-/// publisher stamps on every page, never the document's.
+/// "Downloaded from … by guest on", "acessado em": the date of a copy, never the
+/// document's.
 static COPY_STAMP: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)downloaded|accessed|retrieved|baixado|acess[oa]|descargado|consultado|recuperado|\.pdf (?:by|por)\b",
     )
     .expect("valid")
 });
-/// The header a browser prints on a saved page: "18/12/2024, 23:13", alone on
-/// its line. It dates the printout, not the page.
+/// The header a browser prints on a saved page, alone on its line: "18/12/2024, 23:13".
+/// It dates the printout.
 static PRINT_HEADER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\s*\d{1,2}/\d{1,2}/\d{2,4},?\s+\d{1,2}:\d{2}\s*$").expect("valid")
 });
@@ -119,9 +113,9 @@ static IDENTITY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"habilitacao|carteira de identidade|\brg\b|passaporte|passport|driver s license")
         .expect("valid")
 });
-/// A law, decree or order named by its number just before its date ("Lei nº
-/// 13.844, de", "Decreto Municipal nº 2.812 de", "Reglamento (UE) 2016/679 …
-/// de"): the date of the act, which is the document's own only in its title.
+/// A law, decree or order named by its number just before its date ("Lei nº 13.844,
+/// de", "Reglamento (UE) 2016/679 … de"): the date of the act, which is the document's
+/// own only in its title.
 static CITED_ACT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"\b(?:lei|decreto|portaria|resolucao|instrucao normativa|medida provisoria|emenda|acordao|deliberacao",
@@ -136,9 +130,8 @@ static CITED_ACT: LazyLock<Regex> = LazyLock::new(|| {
     ))
     .expect("valid")
 });
-/// A place and a comma alone before the date ("Porto Alegre, ", "Lyon, le ",
-/// "Москва, ", "北京，"): a capital in scripts with case, any letter in those
-/// without.
+/// A place and a comma alone before the date ("Porto Alegre, ", "Lyon, le ", "北京，"): a
+/// capital in scripts with case, any letter in those without.
 static SIGNATURE_LINE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         // Place length is checked in code (`signature_line`): a counted repeat of
@@ -153,8 +146,7 @@ static SIGNATURE_LINE: LazyLock<Regex> = LazyLock::new(|| {
 
 /// A place of at most 41 characters, a comma, and nothing else before the date.
 fn signature_line(before: &str) -> bool {
-    // Even indented by a layout extractor, such a line is far shorter; the
-    // bound keeps a long line from being matched once per date on it.
+    // The bound keeps a long line from being matched once per date on it.
     if before.len() > 512 {
         return false;
     }
@@ -165,7 +157,7 @@ fn signature_line(before: &str) -> bool {
             .is_some_and(|comma| place[..comma].chars().count() <= 41)
 }
 
-/// A date found in the text: ISO form and byte offset where it starts.
+/// A date of the text, with its place in bytes.
 struct Found {
     iso: String,
     at: usize,
@@ -201,7 +193,6 @@ fn number(words: &[&str]) -> Option<u32> {
     any.then_some(total + current)
 }
 
-/// Value of one Portuguese or Spanish number word below a thousand.
 fn word_value(word: &str) -> Option<u32> {
     let value = match word {
         "um" | "uma" | "un" | "uno" | "una" | "primeiro" | "primero" => 1,
@@ -254,8 +245,8 @@ fn word_value(word: &str) -> Option<u32> {
     Some(value)
 }
 
-/// The year that opens `rest`: four digits, or number words up to the first word
-/// that is not one ("dois mil e dezoito, com início às…").
+/// The year that opens `rest` and where it ends: four digits, or number words up to the
+/// first word that is not one ("dois mil e dezoito, com início às…").
 fn leading_year(rest: &str) -> Option<(u32, usize)> {
     let mut words = Vec::new();
     let mut end = 0;
@@ -412,7 +403,7 @@ fn span(c: &regex::Captures<'_>) -> (usize, usize) {
     c.get(0).map_or((0, 0), |m| (m.start(), m.len()))
 }
 
-/// Add the date written with digits for year and day, if the day exists.
+/// Adds the date if its day exists.
 fn push_calendar_date(
     out: &mut Vec<Found>,
     year: &str,
@@ -481,8 +472,8 @@ fn formal_candidates(text: &str, out: &mut Vec<Found>) {
     }
 }
 
-/// A day that exists, in the years a document can carry: "31 de abril" is a
-/// typo or a misread, and a wrong date is worse than none.
+/// A day that exists, in the years a document can carry: "31 de abril" is a typo or a
+/// misread.
 fn is_calendar_date(year: u32, month: u32, day: u32) -> bool {
     let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
     let days = match month {
@@ -540,8 +531,7 @@ fn numeric_order(text: &str) -> Option<Order> {
     }
 }
 
-/// English text, told by its most common words outnumbering those of Portuguese
-/// and Spanish. Only used to refuse day/month-swappable numeric dates.
+/// Whether the most common English words outnumber those of Portuguese and Spanish.
 fn is_english(text: &str) -> bool {
     let sample = norm(crate::text::first_chars(text, 4000));
     let (mut english, mut iberian) = (0, 0);
@@ -561,14 +551,12 @@ fn is_english(text: &str) -> bool {
     english >= 5 && english > iberian * 2
 }
 
-/// The document's own date, or `None` when no candidate scores above zero, with
-/// the score that chose it: how much evidence says this is the document's own
-/// date (a signature line, "emitido em", a dateline). A signature stamp, the
-/// fallback, scores 0.
+/// The document's own date with the score of the evidence for it, or `None` when no
+/// candidate scores above zero. A signature stamp, the fallback, scores 0.
 pub fn scored_date(text: &str) -> Option<(String, i32)> {
-    // A document's own date heads it or closes it; past this many candidates
-    // only the first and last halves are scored, which bounds the work on a
-    // text that is nothing but dates.
+    // A document's own date heads it or closes it: past this many candidates only the
+    // first and last halves are scored, which bounds the work on a text that is nothing
+    // but dates.
     const SCORED: usize = 1000;
     let mut found_all = candidates(text);
     found_all.sort_by_key(|found| found.at);
@@ -583,16 +571,16 @@ pub fn scored_date(text: &str) -> Option<(String, i32)> {
         cursor.advance_to(text, found.at);
         let before_raw = &text[..found.at];
         let scope = cursor.role_scope(before_raw);
-        // Position as a share of the text, in bytes: counting characters from the
-        // start for every candidate would be quadratic on a long document.
+        // In bytes: counting characters from the start for every candidate would be
+        // quadratic on a long document.
         #[expect(
             clippy::cast_precision_loss,
             reason = "document lengths are far below 2^52 bytes"
         )]
         let place = found.at as f64 / text.len().max(1) as f64;
         let window = last_chars(before_raw, 160);
-        // The stamp's own date follows it with no other date in between: the
-        // issue header after "…by guest on 29 September 2026" is not the copy's.
+        // Only with no other date between the stamp and this one: the issue header
+        // after "…by guest on 29 September 2026" is not the copy's.
         let copy_stamp = COPY_STAMP
             .find_iter(window)
             .last()
@@ -636,9 +624,8 @@ fn third_line_start(text: &str) -> usize {
     usize::MAX
 }
 
-/// The line of the candidate being scored. The line and the words before each
-/// date are tracked while walking the candidates in order, so a long line is
-/// scanned once, not once per date.
+/// The line of the candidate being scored, tracked while walking the candidates in
+/// order, so a long line is scanned once.
 #[derive(Default)]
 struct LineCursor {
     scanned: usize,
@@ -685,7 +672,6 @@ impl LineCursor {
         }
     }
 
-    /// Whether the date's line is a print header, which dates the printout.
     fn is_print_header(&mut self, text: &str, at: usize) -> bool {
         match self.header_line {
             Some((line, header)) if line == self.line_start => header,
@@ -717,9 +703,9 @@ fn role_score(
         score -= 3;
     }
     if CITED_ACT.is_match(&norm(last_chars(before_raw, 120))) {
-        // Opening one of the first lines, it is the document's own title
-        // ("DECRETO Nº 010, DE 02 DE ABRIL DE 2020"); "(Lei nº 7.115, de …)"
-        // under a title is the law the document rests on.
+        // Opening one of the first lines, it is the document's own title ("DECRETO Nº
+        // 010, DE 02 DE ABRIL DE 2020"); "(Lei nº 7.115, de …)" under a title is the
+        // law the document rests on.
         let line = &text[line_start..found.at];
         let own_title = line.len() <= 300
             && line_start <= title_end
@@ -733,8 +719,8 @@ fn role_score(
     if signature_line(&text[line_start..found.at]) || found.formal {
         score += 3;
     }
-    // A date may run across a line break ("26 de\nmaio de 2026"): what
-    // follows it on its line starts where the date ends.
+    // A date may run across a line break ("26 de\nmaio de 2026"): what follows it
+    // starts where the date ends.
     let date_end = found.at + found.len;
     if cursor.words == 0
         && text[date_end..]
@@ -790,8 +776,8 @@ mod tests {
         }
     }
 
-    /// A word that is a month name in some language dates nothing where that
-    /// language would not write it, and four digits may open a postal code.
+    /// A month name of some language dates nothing where that language would not write
+    /// it.
     #[test]
     fn words_like_months_are_no_dates() {
         for text in [
@@ -871,7 +857,6 @@ mod tests {
         assert_eq!(document_date(own).as_deref(), Some("2020-04-02"));
     }
 
-    /// A date broken across two lines reads as one date.
     #[test]
     fn a_date_across_a_line_break() {
         let text = "Relatório anual\n26 de\nmaio de 2026\nTexto do relatório.";
@@ -910,8 +895,6 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(10));
     }
 
-    /// Stamps repeat on every page and for every signer; they date a document
-    /// only when nothing else does, and then the first one does.
     #[test]
     fn signature_stamps_are_a_fallback() {
         let stamps = "Encaminho o relatório.\nDocumento assinado eletronicamente por Ana Souza, Diretora, em 08/03/2024, às 10:00.\nAnexo\nDocumento assinado eletronicamente por Rui Lima, Chefe, em 07/03/2024, às 09:00.";

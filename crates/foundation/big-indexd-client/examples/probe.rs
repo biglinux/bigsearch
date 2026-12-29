@@ -1,5 +1,4 @@
-//! A minimal client, the shape a graphical one takes: the daemon filters and
-//! pages, the client shows the page and keeps no state.
+//! A minimal client: the daemon filters and pages, and the client shows one page.
 //!
 //! ```sh
 //! cargo run -p big-indexd-client --example probe -- 'relatorio'
@@ -24,7 +23,7 @@ fn main() {
         }
     }
 
-    // First page only; virtual scroll would request the rest via `next_offset`.
+    // The first page only: `next_offset` asks for the rest.
     let page = match client.query(
         &query,
         Mode::Both,

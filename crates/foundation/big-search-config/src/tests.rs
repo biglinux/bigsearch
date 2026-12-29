@@ -1,7 +1,6 @@
 use super::*;
 use crate::edit::*;
 
-/// The lines of the `[[source]]` block for `path`, if the file has one.
 fn find_source(lines: &[String], path: &Path) -> Option<std::ops::Range<usize>> {
     source_blocks(lines).ok()?.into_iter().find_map(|block| {
         block
@@ -10,7 +9,6 @@ fn find_source(lines: &[String], path: &Path) -> Option<std::ops::Range<usize>> 
     })
 }
 
-/// A machine nobody has configured shows the recommended amount of work.
 #[test]
 fn untouched_machine_is_balanced() {
     assert_eq!(preset_of(&Defaults::default()), Some(Preset::Balanced));
@@ -25,7 +23,6 @@ fn every_preset_recognizes_its_own_values() {
     }
 }
 
-/// The file and a settings window say the same of a preset, over any values.
 #[test]
 fn preset_written_as_applied() {
     let custom = Defaults {
@@ -232,8 +229,8 @@ fn faults_name_unknown_settings() {
     assert_eq!(faults(sound), Vec::<String>::new());
 }
 
-/// A dotfiles disk that is away leaves a link with no target: what it says is
-/// unknown, so nothing is written over it and nothing reads as "no file".
+/// A dotfiles disk that is away leaves a link with no target: what the file says is
+/// unknown.
 #[test]
 fn dangling_link_is_an_error() {
     let dir = scratch("dangling");
@@ -260,8 +257,7 @@ fn seed_keeps_existing_file() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// A setting is changed where the service reads it or not at all; a header
-/// quoted inside a multi-line string is text.
+/// A header quoted inside a multi-line string is text.
 #[test]
 fn setting_edit_reads_as_asked() {
     let text = "[origin]\nnote = \"\"\"\n[\"defaults\"]\ncontent = true\n\"\"\"\n\n[defaults]\ncontent=true # keep\n";
@@ -284,7 +280,6 @@ fn setting_edit_reads_as_asked() {
     assert_eq!(same, set, "a value already set was rewritten");
 }
 
-/// A folder added with its own link settings keeps them over the defaults.
 #[test]
 fn added_folder_keeps_overrides() {
     let text = "[defaults]\nfollow_symlinks = true\n\n[[source]]\npath = \"/home/p\"\n";
@@ -314,8 +309,6 @@ fn last_folder_kept() {
     assert_eq!(lines, ["[[source]]", "path = \"/mnt/disk\""]);
 }
 
-/// Comments right above a header belong to its table: removing a folder
-/// takes its own and leaves the next table's.
 #[test]
 fn removal_keeps_neighbor_comments() {
     let text = "[[source]]\npath = \"/home/p\"\n\n# external disk\n[[source]]\npath = \"/mnt/disk\"\ncontent = false\n\n# where files came from\n[origin]\nenabled = true\n";
@@ -327,8 +320,7 @@ fn removal_keeps_neighbor_comments() {
     );
 }
 
-/// Comments are kept with what they describe: the file's own at its top, a
-/// setting commented out under its table, a folder's note above its block.
+/// The file's own comments at its top, and a setting commented out under its table.
 #[test]
 fn removal_keeps_other_comments() {
     let home = Path::new("/home/p");
@@ -453,8 +445,6 @@ fn one_folder_stops_being_read_inside() {
     assert_eq!(parsed.sources[1].content, Some(false));
 }
 
-/// A file that is not TOML at all keeps the search running, with nothing
-/// recorded about the person.
 #[test]
 fn broken_file_disables_privacy() {
     let parsed = read_text("this is not = = toml [[[");
@@ -465,7 +455,6 @@ fn broken_file_disables_privacy() {
     assert!(!parsed.history.enabled);
 }
 
-/// One bad value loses its own table, not the rest of the file.
 #[test]
 fn bad_value_keeps_valid_tables() {
     let text = "[defaults]\ncontent = false\n\n[origin]\nenabled = true\n\n\
@@ -478,7 +467,6 @@ fn bad_value_keeps_valid_tables() {
     assert_eq!(parsed.sources, vec![SourceEntry::new("/mnt/data")]);
 }
 
-/// A header with a comment after it is still the same table.
 #[test]
 fn commented_headers_are_recognized() {
     let text = "[defaults]  # mine\ncontent = true\n\n[[source]] # usb\npath = \"/mnt/disk\"\n";
@@ -492,7 +480,6 @@ fn commented_headers_are_recognized() {
     assert!(find_source(&lines, Path::new("/mnt/disk")).is_some());
 }
 
-/// A path is matched by its value, however the file spells it.
 #[test]
 fn folder_found_by_path_value() {
     for (line, path) in [
@@ -531,7 +518,6 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
-/// A file that exists but cannot be read is never replaced.
 #[test]
 fn unreadable_file_stays_untouched() {
     let dir = scratch("unreadable");
@@ -547,7 +533,6 @@ fn unreadable_file_stays_untouched() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// An edit keeps the file's mode and writes through a symbolic link.
 #[test]
 fn an_edit_keeps_mode_and_link() {
     use std::os::unix::fs::PermissionsExt;
@@ -578,8 +563,6 @@ fn an_edit_keeps_mode_and_link() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// The disk budget fits the disk it is on, and a number written by hand
-/// wins.
 #[test]
 fn the_budget_fits_the_disk() {
     const GIB: u64 = 1 << 30;
@@ -589,8 +572,6 @@ fn the_budget_fits_the_disk() {
     assert_eq!(history_budget_bytes(0, 20 * GIB), GIB);
 }
 
-/// A choice another build added reads as the default, and leaves the rest of
-/// the file, its folders included, as written.
 #[test]
 fn unknown_choice_keeps_the_rest() {
     let config = parse(
@@ -617,7 +598,6 @@ fn unknown_choice_keeps_the_rest() {
     );
 }
 
-/// A folder whose name needs escaping in the file is still found.
 #[test]
 fn an_escaped_folder_path_is_found() {
     let path = Path::new("/mnt/a \"quoted\" \\ disk");
@@ -626,8 +606,6 @@ fn an_escaped_folder_path_is_found() {
     assert!(find_source(&lines, path).is_some(), "{lines:?}");
 }
 
-/// A line break or another control character in a folder name stays inside
-/// its one line of TOML.
 #[test]
 fn control_characters_stay_valid_toml() {
     let path = Path::new("/home/u/notes\nold\u{1}\u{7f}\ttab");
@@ -639,7 +617,6 @@ fn control_characters_stay_valid_toml() {
     assert!(find_source(&lines, path).is_some());
 }
 
-/// The home folder a file without folders stands for gets its own block.
 #[test]
 fn implicit_home_gets_written() {
     let mut lines = vec!["[defaults]".to_owned(), "content = true".to_owned()];
@@ -651,7 +628,6 @@ fn implicit_home_gets_written() {
     assert_eq!(parsed.sources[0].content, Some(false));
 }
 
-/// A folder the file does not list is not added back.
 #[test]
 fn unlisted_folder_is_refused() {
     let mut lines = vec!["[[source]]".to_owned(), "path = \"/mnt/disk\"".to_owned()];
@@ -660,7 +636,6 @@ fn unlisted_folder_is_refused() {
     assert_eq!(lines, before);
 }
 
-/// The first folder added brings the home folder with it, once.
 #[test]
 fn first_folder_keeps_home() {
     let home = Path::new("/home/p");
@@ -681,8 +656,8 @@ fn scratch_file(name: &str, text: &str) -> (PathBuf, PathBuf) {
     (dir, file)
 }
 
-/// A file that does not parse is not edited: a folder added to it could land
-/// as a second block for one folder, or the rewrite could drop the rest.
+/// The folder could land as a second block, or the rewrite could drop the rest of the
+/// file.
 #[test]
 fn broken_file_refuses_new_folder() {
     let original = "[[source]]\npath = \"/home/p\"\ncontent = = true\n";
@@ -696,7 +671,6 @@ fn broken_file_refuses_new_folder() {
     assert_eq!(left, original);
 }
 
-/// A file somebody made read-only is not replaced by the rename.
 #[test]
 fn read_only_file_is_kept() {
     use std::os::unix::fs::PermissionsExt;
@@ -713,7 +687,6 @@ fn read_only_file_is_kept() {
     assert_eq!(left, original);
 }
 
-/// Two writers at once keep each other's changes.
 #[test]
 fn concurrent_writers_keep_both() {
     let (dir, file) = scratch_file("concurrent", "[defaults]\n");
@@ -757,7 +730,6 @@ fn inline_table_edit_refused() {
     assert_eq!(text, original);
 }
 
-/// A file written with Windows line endings keeps them.
 #[test]
 fn crlf_file_stays_crlf() {
     let (dir, file) = scratch_file("crlf", "# mine\r\n[defaults]\r\ncontent = true\r\n");
