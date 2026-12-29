@@ -449,7 +449,7 @@ fn configuration() -> &'static (ConfigFile, Vec<String>) {
     CONFIGURATION.get_or_init(big_search_config::read_reporting)
 }
 
-pub(crate) fn read_config() -> &'static ConfigFile {
+pub fn read_config() -> &'static ConfigFile {
     &configuration().0
 }
 

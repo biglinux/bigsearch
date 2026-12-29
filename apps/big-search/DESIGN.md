@@ -750,7 +750,6 @@ or `0`, `false`, `no` or `off`, in any case; any other value is ignored.
 | `BIG_SEARCH_FOLLOW_LINKS` | `follow_symlinks` |
 | `BIG_SEARCH_ORIGIN`, `BIG_SEARCH_ORIGIN_WATCH`, `BIG_SEARCH_ORIGIN_BROWSER_HISTORY` | `[origin]` `enabled` (and the watch it starts), `browser_history` |
 | `BIG_SEARCH_CONTENT_WORKERS` | extraction workers (up to 4) |
-| `BIG_SEARCH_BACKGROUND_WRITER_MB`, `BIG_SEARCH_BULK_WRITER_MB`, `BIG_SEARCH_CONTENT_WRITER_MB` | tantivy writer memory |
 
 Debug builds and tests also read `BIG_SEARCH_CATALOG_CONTENT_BATCH`,
 `BIG_SEARCH_DAEMON_CONTENT_BATCH`, `BIG_SEARCH_DAEMON_CONTENT_BATCH_MB`,

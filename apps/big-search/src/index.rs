@@ -30,9 +30,10 @@ pub const BODY: &str = "body_readable";
 /// The analyzer content queries go through: [`BODY`] without the single
 /// characters of a CJK run (see [`CjkFriendlyTokenizer`]).
 pub const BODY_QUERY: &str = "body_query";
-const DEFAULT_BACKGROUND_WRITER_MEMORY_MB: usize = 15;
-const DEFAULT_BULK_WRITER_MEMORY_MB: usize = 32;
-const MIN_WRITER_MEMORY_MB: usize = 15;
+/// The least tantivy accepts.
+const BACKGROUND_WRITER_BYTES: usize = 15 << 20;
+const BULK_WRITER_BYTES: usize = 32 << 20;
+const LOW_MEMORY_BULK_WRITER_BYTES: usize = 16 << 20;
 const MAX_INDEX_TO_STATE_EXTRA_PERCENT: u64 = 20;
 const MAX_INDEX_TO_STATE_SURPLUS: u64 = 10_000;
 const MIN_REPAIRABLE_NAME_DEFICIT: u64 = 1_000;
@@ -433,6 +434,20 @@ pub fn query_reader(index: &Index) -> Result<tantivy::IndexReader> {
         .try_into()?)
 }
 
+/// A reader of what `index` holds when called, which later commits do not
+/// change. One that follows them keeps a thread and an inotify watch until the
+/// index is closed.
+///
+/// # Errors
+///
+/// Returns an error when the index cannot be read.
+pub fn fixed_reader(index: &Index) -> Result<tantivy::IndexReader> {
+    Ok(index
+        .reader_builder()
+        .reload_policy(tantivy::ReloadPolicy::Manual)
+        .try_into()?)
+}
+
 fn open_read_only_with(
     dir: &Path,
     directory: fn(&Path) -> tantivy::Result<crate::nosync_dir::NoFsyncDirectory>,
@@ -584,8 +599,7 @@ fn open_existing_with(
     directory: fn(&Path) -> tantivy::Result<crate::nosync_dir::NoFsyncDirectory>,
 ) -> Result<Index> {
     let index = Index::open(directory(dir)?)?;
-    index
-        .reader()
+    fixed_reader(&index)
         .context("open index reader")?
         .searcher()
         .segment_readers();
@@ -694,14 +708,14 @@ fn recreate(dir: &Path, build_schema: fn() -> Schema) -> Result<Index> {
     create_in(dir, build_schema()).context("recreate index")
 }
 
-pub(crate) fn background_writer(index: &Index) -> Result<IndexWriter<TantivyDocument>> {
-    low_impact_writer(
-        index,
-        writer_memory_budget_mb(
-            "BIG_SEARCH_BACKGROUND_WRITER_MB",
-            DEFAULT_BACKGROUND_WRITER_MEMORY_MB,
-        ),
-    )
+/// A writer for the changes the watcher hears, and for the content index.
+///
+/// # Errors
+///
+/// Returns an error when the writer cannot be created, as when another process holds the
+/// index lock.
+pub fn background_writer(index: &Index) -> Result<IndexWriter<TantivyDocument>> {
+    low_impact_writer(index, BACKGROUND_WRITER_BYTES)
 }
 
 /// A writer with the memory budget of a full walk.
@@ -711,43 +725,12 @@ pub(crate) fn background_writer(index: &Index) -> Result<IndexWriter<TantivyDocu
 /// Returns an error when the writer cannot be created, as when another process holds the
 /// index lock.
 pub fn bulk_writer(index: &Index) -> Result<IndexWriter<TantivyDocument>> {
-    low_impact_writer(
-        index,
-        writer_memory_budget_mb("BIG_SEARCH_BULK_WRITER_MB", DEFAULT_BULK_WRITER_MEMORY_MB),
-    )
-}
-
-/// A writer for the content index, with the background budget.
-///
-/// # Errors
-///
-/// Returns an error when the writer cannot be created, as when another process holds the
-/// index lock.
-pub fn content_writer(index: &Index) -> Result<IndexWriter<TantivyDocument>> {
-    low_impact_writer(
-        index,
-        writer_memory_budget_mb(
-            "BIG_SEARCH_CONTENT_WRITER_MB",
-            DEFAULT_BACKGROUND_WRITER_MEMORY_MB,
-        ),
-    )
-}
-
-fn writer_memory_budget_mb(env_name: &str, default_mb: usize) -> usize {
-    let adaptive_default = if crate::settings::low_memory_machine() {
-        match default_mb {
-            DEFAULT_BULK_WRITER_MEMORY_MB => 16,
-            _ => MIN_WRITER_MEMORY_MB,
-        }
+    let budget = if crate::settings::low_memory_machine() {
+        LOW_MEMORY_BULK_WRITER_BYTES
     } else {
-        default_mb
+        BULK_WRITER_BYTES
     };
-    std::env::var(env_name)
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|megabytes| *megabytes >= MIN_WRITER_MEMORY_MB)
-        .unwrap_or(adaptive_default)
-        .saturating_mul(1 << 20)
+    low_impact_writer(index, budget)
 }
 
 /// Deletes every document of either index but those of the folders `kept` and
@@ -845,7 +828,7 @@ pub(crate) fn for_each_indexed_path(
     mut visit: impl FnMut(&Path) -> Result<()>,
 ) -> Result<()> {
     let path_field = index.schema().get_field("path").context("field path")?;
-    let searcher = index.reader()?.searcher();
+    let searcher = fixed_reader(index)?.searcher();
     for segment in searcher.segment_readers() {
         let store = segment.get_store_reader(0)?;
         for doc in store.iter::<TantivyDocument>(segment.alive_bitset()) {

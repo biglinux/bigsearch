@@ -185,7 +185,7 @@ fn prepare_data_dir() {
 /// `count`: how many entries are catalogued, in all or under a folder.
 fn cmd_count(tokens: &[String]) -> Result<()> {
     let search = parse_listing("count", tokens, COUNT_OPTIONS)?;
-    let reader = index::open_read_only(&config::index_dir())?.reader()?;
+    let reader = index::fixed_reader(&index::open_read_only(&config::index_dir())?)?;
     let count = match search.under.as_deref() {
         None => query::count(&reader),
         Some(dir) => query::list_paths(&reader, usize::MAX, Some(dir))?.len() as u64,
@@ -197,7 +197,7 @@ fn cmd_count(tokens: &[String]) -> Result<()> {
 /// `list`: every catalogued path, sorted, with or without the service.
 fn cmd_list(tokens: &[String]) -> Result<()> {
     let search = parse_listing("list", tokens, LIST_OPTIONS)?;
-    let reader = index::open_read_only(&config::index_dir())?.reader()?;
+    let reader = index::fixed_reader(&index::open_read_only(&config::index_dir())?)?;
     let limit = search.limit.unwrap_or(usize::MAX);
     let paths = query::list_paths(&reader, limit, search.under.as_deref())?;
     print_paths(paths.iter().map(String::as_str), search.null)

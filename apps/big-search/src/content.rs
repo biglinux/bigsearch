@@ -109,7 +109,7 @@ pub fn prune_unreferenced_content_docs(index: &Index) -> Result<usize> {
         return Ok(0);
     }
     let f = content_fields(index)?;
-    let mut writer = crate::index::content_writer(index)?;
+    let mut writer = crate::index::background_writer(index)?;
     for path in &doomed {
         writer.delete_term(crate::scan::path_term(f.path, path));
     }
@@ -175,7 +175,7 @@ pub fn prune_orphaned_content(index: &Index, limit: usize) -> Result<(usize, boo
         cursor = orphans.last().map(|p| p.to_string_lossy().into_owned());
         let active = match writer.as_mut() {
             Some(active) => active,
-            None => writer.insert(crate::index::content_writer(index)?),
+            None => writer.insert(crate::index::background_writer(index)?),
         };
         for path in &orphans {
             active.delete_term(crate::scan::path_term(f.path, path));
@@ -251,7 +251,7 @@ pub fn index_pending_catalog(index: &Index) -> Result<u64> {
         return Ok(0);
     }
     let f = content_fields(index)?;
-    let mut writer = crate::index::content_writer(index).context("content writer")?;
+    let mut writer = crate::index::background_writer(index).context("content writer")?;
     writer.set_merge_policy(Box::new(tantivy::indexer::NoMergePolicy));
     let pass = index_catalog_batches(&mut writer, &f);
     // A pass that fails halfway has committed its batches: merged, they cost
@@ -443,7 +443,7 @@ fn write_content_results(
             if !uncommitted {
                 let searcher = match &found {
                     Some(searcher) => searcher,
-                    None => found.insert(writer.index().reader()?.searcher()),
+                    None => found.insert(crate::index::fixed_reader(writer.index())?.searcher()),
                 };
                 uncommitted = searcher.doc_freq(&term)? > 0;
             }

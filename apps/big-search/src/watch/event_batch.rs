@@ -24,6 +24,8 @@ pub(super) const MAX_FOLDERS: usize = 256;
 /// Events a batch keeps for the versions worker; past it a renamed document's
 /// versions stay under its old path.
 const MAX_HISTORY_EVENTS: usize = 16_384;
+/// Changed files one batch looks up the origin of; past it, none is.
+const MAX_ORIGIN_PATHS: usize = 256;
 const MAX_DEPARTURES: usize = 16_384;
 
 /// Filled by the inotify thread, one entry per path however often it
@@ -153,7 +155,7 @@ impl WatchBatch {
             return;
         }
         for path in paths {
-            if self.origin_paths.len() >= origin::settings().max_batch {
+            if self.origin_paths.len() >= MAX_ORIGIN_PATHS {
                 self.origin_paths.clear();
                 self.origin_overflow = true;
                 return;

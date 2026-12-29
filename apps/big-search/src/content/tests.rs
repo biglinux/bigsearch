@@ -2,7 +2,7 @@ use super::*;
 use crate::test_env::{EnvVarGuard, env_lock};
 
 fn index_files(index: &Index, files: Vec<PathBuf>) -> Result<u64> {
-    let mut writer = crate::index::content_writer(index)?;
+    let mut writer = crate::index::background_writer(index)?;
     let read = index_content(&mut writer, &content_fields(index)?, files)?;
     writer.wait_merging_threads()?;
     Ok(read.indexed)
@@ -136,7 +136,7 @@ fn unopenable_catalogue_sweeps_nothing() {
     ];
     let index = crate::index::open_content_or_create(&crate::config::content_index_dir()).unwrap();
     let fields = content_fields(&index).unwrap();
-    let mut writer = crate::index::content_writer(&index).unwrap();
+    let mut writer = crate::index::background_writer(&index).unwrap();
     upsert_with_body(&writer, &fields, Path::new("/d/a.txt"), "zebra").unwrap();
     writer.commit().unwrap();
     drop(writer);
@@ -762,7 +762,7 @@ fn body_upsert_keeps_one_document() {
     let content_fields = crate::index::content_fields(&content_index).unwrap();
     // One writer: a process another test is starting can hold a dropped one's
     // lock until it runs its program.
-    let mut writer = crate::index::content_writer(&content_index).unwrap();
+    let mut writer = crate::index::background_writer(&content_index).unwrap();
     for body in ["old text", "new text"] {
         upsert_with_body(&writer, &content_fields, &path, body).unwrap();
         writer.commit().unwrap();

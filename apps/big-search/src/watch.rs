@@ -998,7 +998,7 @@ fn open_content_writer<'a>(
     writer: &'a mut Option<IndexWriter>,
 ) -> Result<&'a mut IndexWriter> {
     if writer.is_none() {
-        *writer = Some(crate::index::content_writer(index).context("content index writer")?);
+        *writer = Some(crate::index::background_writer(index).context("content index writer")?);
     }
     Ok(active_index_writer(writer))
 }

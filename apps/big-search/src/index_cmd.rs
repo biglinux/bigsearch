@@ -63,7 +63,7 @@ pub(super) fn cmd_reindex(tokens: &[String]) -> Result<()> {
     let merged = index::merge_into_one_segment(name_writer).context("merge the name index");
     synced?;
     merged?;
-    let names = index::document_count(&index.reader()?);
+    let names = index::document_count(&index::fixed_reader(&index)?);
     println!(
         "indexed {names} names in {:.2}s",
         t0.elapsed().as_secs_f64()
@@ -122,7 +122,7 @@ fn reconcile_plan(
         available,
         sources.all().len()
     );
-    if index::document_count(&index.reader()?) == 0 {
+    if index::document_count(&index::fixed_reader(index)?) == 0 {
         state.clear();
         *content_index = index::recreate_content_on_disk(&config::content_index_dir())?;
         content::clear_content_state(&[])?;
@@ -154,7 +154,7 @@ fn explicit_rebuild_plan(
 
 fn clear_content_sidecar(content_index: &tantivy::Index) -> Result<()> {
     content::clear_content_state(&[])?;
-    let mut writer = index::content_writer(content_index).context("content writer")?;
+    let mut writer = index::background_writer(content_index).context("content writer")?;
     writer.delete_all_documents()?;
     writer.commit().context("clear content index")?;
     index::mark_content_state_synced(&config::content_index_dir())
@@ -175,7 +175,7 @@ fn ensure_content_state_matches_index(content_index: &tantivy::Index) -> Result<
     // Only an empty index proves the rows lie: policy-skipped files and files
     // with no extractable body keep a row without a document, so fewer documents
     // than rows is normal and must not wipe the extraction done so far.
-    let indexed_content_documents = index::document_count(&content_index.reader()?);
+    let indexed_content_documents = index::document_count(&index::fixed_reader(content_index)?);
     if indexed_content_documents == 0 {
         log::warn!(
             "content index/state divergence detected: {indexed_content_documents} content docs for {cached_content_paths} cached paths; rebuilding content cache"
@@ -305,7 +305,7 @@ pub(super) fn cmd_daemon() -> Result<()> {
     stop_on_signal(control.commands.clone(), control.activity.clone())?;
     // One versions store shared by the watcher (writes) and IPC (answers).
     let history = big_search::history::SharedHistory::new(big_search::history::History::open(
-        &big_search_config::read().history,
+        &settings::read_config().history,
     ));
 
     // All indexing runs in the watcher thread at background priority; the main
@@ -575,7 +575,7 @@ fn startup_sync(
     // is compiled after run_fingerprint writes the rules it reads.
     let scope = scan::Scope::compile();
     let detachable = available.iter().any(|s| settings::is_detachable(s, &scope));
-    let empty = index::document_count(&index.reader()?) == 0;
+    let empty = index::document_count(&index::fixed_reader(index)?) == 0;
     let mut state = startup_name_state(empty, content_index)?;
     let mut watch_list =
         catalogue::State::open(&config::state_db_path(), catalogue::WATCH_NAMESPACE)?;
@@ -847,7 +847,7 @@ fn recover_inflated_index(
     cached_paths: u64,
     cached_state: &mut catalogue::State,
 ) -> Result<()> {
-    let indexed_documents = index::document_count(&index.reader()?);
+    let indexed_documents = index::document_count(&index::fixed_reader(index)?);
     if !index::is_divergent_document_count(indexed_documents, cached_paths) {
         return Ok(());
     }

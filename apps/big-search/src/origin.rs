@@ -161,7 +161,6 @@ pub struct OriginSettings {
     /// Read browsers' download lists to learn which site a file came from.
     /// Opt-in: that list belongs to the browser.
     pub browser_history: bool,
-    pub max_batch: usize,
 }
 
 impl OriginSettings {
@@ -180,7 +179,6 @@ impl OriginSettings {
                 "BIG_SEARCH_ORIGIN_BROWSER_HISTORY",
                 configured.browser_history,
             ),
-            max_batch: 256,
         }
     }
 }
