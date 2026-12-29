@@ -10,7 +10,7 @@ use arguments::{
     COUNT_OPTIONS, LIST_OPTIONS, SEARCH_OPTIONS, Search, UsageError, no_operands, operands,
     parse_search, path_from_cwd, usage_error,
 };
-use big_indexd_client::{CANDIDATE_CEILING, Client, ClientError};
+use big_indexd_client::{CANDIDATE_CEILING, Client, ClientError, MAX_QUERY_CHARS, Mode};
 use big_search::{
     catalogue, config, content, epoch, extract, index, ipc, mounts, origin, query, scan, settings,
     terminal_text, throttle, watch,
@@ -20,6 +20,7 @@ use config_cmd::{cmd_config, format_bytes};
 use index_cmd::{cmd_daemon, cmd_reindex};
 
 use anyhow::{Context, Result};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::Ordering;
@@ -32,7 +33,7 @@ Usage:
   big-search [--color auto|always|never] <query>
   big-search content <query>           search inside the indexed files
   big-search both <query>              names and contents, without duplicates
-  big-search config show               the effective profile
+  big-search config show               the settings in force
   big-search config preset low-memory  the profile for a weak machine
   big-search reindex                   rebuild the index of the searched folders
   big-search reindex ROOT...           an index of only these folders, until the
@@ -40,7 +41,7 @@ Usage:
 
 Commands:
   count           count catalogued entries; takes --under DIR
-  list            list paths; takes --under DIR and -n N
+  list            list paths; takes --under DIR, -n N and -0
   daemon          the service: local server and change watcher; run it from
                   big-search.service, which restarts it when a source comes or goes
   status          what the service is doing
@@ -64,6 +65,7 @@ Search:
   -e, --ext EXT      only this extension; may repeat
   -p, --pages        show matching pages or slides of the visible hits
   --origin           show where each file came from
+  -0, --null         paths alone, each ended by a NUL byte, for `xargs -0`
   --                 end of options; the rest is the query, as written
   -h, --help         this text
   -V, --version      print the version
@@ -129,6 +131,8 @@ fn run() -> Result<()> {
         println!("big-search {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    // Every path starts from it, and no other folder may stand in for it.
+    big_search_config::home_dir()?;
     prepare_data_dir();
     match command.as_str() {
         "reindex" => cmd_reindex(rest),
@@ -149,9 +153,9 @@ fn run() -> Result<()> {
         "register-copy" => cmd_register_pair(command, rest, Client::register_copy),
         "register-move" => cmd_register_pair(command, rest, Client::register_move),
         "register-derived" => cmd_register_pair(command, rest, Client::register_derived),
-        "content" => cmd_search(rest, "content"),
-        "both" => cmd_search(rest, "both"),
-        _ => cmd_search(&args, "name"),
+        "content" => cmd_search(rest, Mode::Content),
+        "both" => cmd_search(rest, Mode::Both),
+        _ => cmd_search(&args, Mode::Name),
     }
 }
 
@@ -195,10 +199,23 @@ fn cmd_list(tokens: &[String]) -> Result<()> {
     let search = parse_listing("list", tokens, LIST_OPTIONS)?;
     let reader = index::open_read_only(&config::index_dir())?.reader()?;
     let limit = search.limit.unwrap_or(usize::MAX);
-    for path in query::list_paths(&reader, limit, search.under.as_deref())? {
-        println!("{}", terminal_text(&path));
+    let paths = query::list_paths(&reader, limit, search.under.as_deref())?;
+    print_paths(paths.iter().map(String::as_str), search.null)
+}
+
+/// Print each path on a line for a person, or as it is before a NUL, which no
+/// path holds, for another program.
+fn print_paths<'a>(paths: impl Iterator<Item = &'a str>, null: bool) -> Result<()> {
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    for path in paths {
+        if null {
+            out.write_all(path.as_bytes())?;
+            out.write_all(b"\0")?;
+        } else {
+            writeln!(out, "{}", terminal_text(path))?;
+        }
     }
-    Ok(())
+    Ok(out.flush()?)
 }
 
 /// The options of `count` and `list`, which search for no words.
@@ -249,6 +266,20 @@ fn cmd_status() -> Result<()> {
         status.indexed,
         status.activity
     );
+    if status.version != env!("CARGO_PKG_VERSION") {
+        let running = if status.version.is_empty() {
+            "an older version".to_string()
+        } else {
+            format!("version {}", terminal_text(&status.version))
+        };
+        println!(
+            "{}",
+            yellow(&format!(
+                "the running service is {running} and this command is {}; `systemctl --user restart big-search` runs the installed one",
+                env!("CARGO_PKG_VERSION")
+            ))
+        );
+    }
     if status.activity == "failed" {
         println!(
             "{}",
@@ -466,7 +497,7 @@ fn cmd_control(
 /// Cap on how many results we re-extract for `-p` page numbers (pdftotext per file).
 const PAGES_SCAN_CAP: usize = 200;
 
-fn cmd_search(tokens: &[String], mode: &str) -> Result<()> {
+fn cmd_search(tokens: &[String], mode: Mode) -> Result<()> {
     let s = parse_search(tokens, SEARCH_OPTIONS)?;
     if s.query.is_empty() {
         return Err(usage_error("no words to search for"));
@@ -498,7 +529,7 @@ fn cmd_search(tokens: &[String], mode: &str) -> Result<()> {
     let (outcome, content_on) = match daemon_query {
         Some((client, Ok(outcome))) => {
             // A status that fails after the query answered leaves the note out.
-            let content_on = mode == "name"
+            let content_on = mode == Mode::Name
                 || !client.status().is_ok_and(|status| {
                     status
                         .capabilities
@@ -514,14 +545,24 @@ fn cmd_search(tokens: &[String], mode: &str) -> Result<()> {
         Some((_, Err(error))) => return Err(daemon_error(error)),
     };
 
-    print_hits(&s, &outcome);
-    print_search_notes(&outcome, mode != "name" && !content_on);
+    if s.null {
+        print_paths(outcome.hits.iter().map(|hit| hit.path.as_str()), true)?;
+    } else {
+        print_hits(&s, &outcome);
+    }
+    print_search_notes(&s.query, &outcome, mode != Mode::Name && !content_on);
     Ok(())
 }
 
-/// What may be missing from a search, on stderr: content search off in this
-/// profile, matches past the candidate ceiling, files not yet extracted.
-fn print_search_notes(outcome: &big_indexd_client::QueryOutcome, content_off: bool) {
+/// What a search left out, on stderr: words past the query's limit, content
+/// search off in this profile, matches past the candidate ceiling, files not yet
+/// extracted.
+fn print_search_notes(words: &str, outcome: &big_indexd_client::QueryOutcome, content_off: bool) {
+    if words.chars().nth(MAX_QUERY_CHARS).is_some() {
+        print_note(&format!(
+            "only the words in the first {MAX_QUERY_CHARS} characters were searched for"
+        ));
+    }
     if content_off {
         print_note(
             "content search is off in this profile; `big-search config preset balanced` turns it on",
@@ -545,12 +586,12 @@ fn print_search_notes(outcome: &big_indexd_client::QueryOutcome, content_off: bo
 /// The same query against the index files, read-only, when no daemon listens.
 fn query_without_daemon(
     s: &Search,
-    mode: &str,
+    mode: Mode,
     filter: &query::Filter,
     page: &query::Page,
 ) -> Result<big_indexd_client::QueryOutcome> {
     let index = index::open_for_queries(&config::index_dir())?;
-    let content_index = matches!(mode, "content" | "both")
+    let content_index = matches!(mode, Mode::Content | Mode::Both)
         .then(|| index::open_for_queries(&config::content_index_dir()))
         .transpose()?;
     let origin_reader = s

@@ -9,7 +9,22 @@ pub fn data_home() -> PathBuf {
     std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|dir| dir.is_absolute())
-        .unwrap_or_else(|| big_search_config::home_dir().join(".local/share"))
+        .unwrap_or_else(|| home_dir().join(".local/share"))
+}
+
+/// A folder found from the home folder, which `main` refuses to start without.
+fn checked_at_start(folder: std::io::Result<PathBuf>) -> PathBuf {
+    folder.expect("a home folder, checked at the start")
+}
+
+/// The person's home folder.
+pub fn home_dir() -> PathBuf {
+    checked_at_start(big_search_config::home_dir())
+}
+
+/// The folder of the person's configuration files.
+pub fn config_home() -> PathBuf {
+    checked_at_start(big_search_config::config_home())
 }
 
 /// Data directory (`$XDG_DATA_HOME/big-search`): holds the index, cache, etc.
@@ -93,7 +108,7 @@ pub fn user_ignore() -> PathBuf {
 /// Structured config (`$XDG_CONFIG_HOME/big-search/config.toml`): sources + policy.
 /// Resolved by `big_search_config`, which owns the file.
 pub fn config_file() -> PathBuf {
-    big_search_config::path()
+    checked_at_start(big_search_config::path())
 }
 
 /// Query socket: the path clients look for, so the daemon listens where they

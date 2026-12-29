@@ -15,6 +15,7 @@
 mod daemon;
 mod scratch;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -151,6 +152,50 @@ fn config_show_writes_no_file() {
     assert!(Path::new(file).exists(), "config path seeds {file}");
 }
 
+/// `config show` and the documented file name the same settings with the same
+/// values, so neither misses a key or states another default.
+#[test]
+fn config_show_matches_documented_file() {
+    let base = scratch::scratch_dir("bs-cli-keys");
+    let home = base.join("home");
+    let xdg_storage_home = base.join("data");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&xdg_storage_home).unwrap();
+    // Each `key = value` under its table, a commented-out one included.
+    let settings = |text: &str| -> BTreeSet<String> {
+        let mut table = String::new();
+        let mut found = BTreeSet::new();
+        for line in text.lines() {
+            let line = line.trim_start_matches("# ");
+            let line = line.split_once('#').map_or(line, |(code, _)| code).trim();
+            if line.starts_with('[') {
+                table = line.to_owned();
+            } else if let Some((key, _)) = line.split_once(" = ")
+                && key.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+                && table != "[[source]]"
+            {
+                found.insert(format!("{table} {line}"));
+            }
+        }
+        found
+    };
+    let shown = run(&home, &xdg_storage_home, &["config", "show"]);
+    let file = run(&home, &xdg_storage_home, &["config", "path"]);
+    let documented = settings(&fs::read_to_string(file.trim()).unwrap());
+    assert!(
+        documented.contains("[history] keep_days = 30"),
+        "{documented:?}"
+    );
+    assert_eq!(settings(&shown), documented);
+
+    fs::write(file.trim(), "[defaults]\ncontnt = false\n").unwrap();
+    let shown = run(&home, &xdg_storage_home, &["config", "show"]);
+    assert!(
+        shown.contains(r#""contnt" is not a setting of [defaults]"#),
+        "{shown}"
+    );
+}
+
 /// The optional features are switched by command, each in its own table of
 /// the file, and a value that is not a yes or no is refused.
 #[test]
@@ -211,7 +256,7 @@ fn config_show_reads_stored_detail() {
     assert!(reindexed.success());
     let after = shown();
     assert!(
-        after.contains("requested=auto, effective=basic, from the content index"),
+        after.contains("content_index_mode = \"auto\"  # basic, from the content index"),
         "{after}"
     );
 }
@@ -244,6 +289,16 @@ fn file_names_print_without_control_characters() {
             "{args:?}: {out:?}"
         );
     }
+    // For a program the names come as they are, whatever they hold.
+    for args in [&["-0", "rel"][..], &["list", "--null"][..]] {
+        let out = run(&home, &xdg_storage_home, args);
+        assert!(out.ends_with('\0'), "{args:?}: {out:?}");
+        assert!(
+            out.split('\0')
+                .any(|path| path.ends_with("/rel\u{1b}]0;title\u{7}.txt")),
+            "{args:?}: {out:?}"
+        );
+    }
 }
 
 /// An error exits 1, a command line that is not understood 2; a search with no
@@ -270,6 +325,11 @@ fn exit_status_tells_error_from_empty() {
     assert_eq!(status(&["nothing-matches-this"]), Some(0));
     assert_eq!(status(&["reindex", "/no/such/folder"]), Some(1));
     assert_eq!(status(&["config", "set", "no-such-key", "1"]), Some(2));
+    let homeless = big_search(&home, &xdg_storage_home, &["list"])
+        .env("HOME", "relative")
+        .status()
+        .unwrap();
+    assert_eq!(homeless.code(), Some(1));
 }
 
 /// `reindex ROOT` stores absolute paths whatever the working directory, and a

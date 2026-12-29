@@ -25,6 +25,30 @@ fn every_preset_recognizes_its_own_values() {
     }
 }
 
+/// The file and a settings window say the same of a preset, over any values.
+#[test]
+fn preset_written_as_applied() {
+    let custom = Defaults {
+        extract_max_mb: 7,
+        text_max_mb: 7,
+        office_max_mb: 7,
+        pdf_max_mb: 7,
+        pdf_timeout_secs: 7,
+        ..Defaults::default()
+    };
+    let written = "[defaults]\nextract_max_mb = 7\ntext_max_mb = 7\noffice_max_mb = 7\n\
+                   pdf_max_mb = 7\npdf_timeout_secs = 7\n";
+    for preset in Preset::all() {
+        let mut lines: Vec<String> = written.lines().map(String::from).collect();
+        let values = preset_values(preset);
+        let pairs: Vec<(&str, &str)> = values.iter().map(|(key, v)| (*key, v.as_str())).collect();
+        set_table_values(&mut lines, "[defaults]", &pairs).unwrap();
+        let mut applied = custom.clone();
+        apply_preset_in_memory(&mut applied, preset);
+        assert_eq!(read_text(&lines.join("\n")).defaults, applied, "{preset:?}");
+    }
+}
+
 #[test]
 fn custom_values_read_as_mixture() {
     let defaults = Defaults {
@@ -184,20 +208,56 @@ fn edits_follow_parsed_folders() {
 }
 
 #[test]
-fn unknown_choices_named() {
-    let text = "[defaults]\ncontent_index_mode = \"freq\"\nsymlink_policy = \"local-exact\"\n\n[[source]]\npath = \"/mnt/disk\"\nsymlink_policy = \"everywhere\"\n";
+fn faults_name_unknown_settings() {
+    let text = "[defaults]\ncontnt = false\ncontent_index_mode = \"freq\"\n\
+                symlink_policy = \"local-exact\"\nextract_max_mb = 8\n\n\
+                [histroy]\nenabled = false\n\n\
+                [[source]]\npath = \"/mnt/disk\"\nsymlink_policy = \"everywhere\"\n\
+                content_index_mode = \"basic\"\n";
+    let mut found = faults(text);
+    found.sort_unstable();
     assert_eq!(
-        unknown_choices(text),
+        found,
         [
-            "content_index_mode = \"freq\"",
-            "symlink_policy = \"everywhere\""
+            r#""content_index_mode" is not a setting of [[source]]"#,
+            r#""contnt" is not a setting of [defaults]"#,
+            r#""histroy" is not a table of this file"#,
+            r#"content_index_mode = "freq" is not a known value and reads as the default"#,
+            r#"symlink_policy = "everywhere" is not a known value and reads as the default"#,
         ]
     );
-    assert!(unknown_choices("[defaults]\ncontent_index_mode = \"basic\"\n").is_empty());
-    // A folder does not read this key, so its value is no choice the service
-    // took as the default.
-    let per_folder = "[[source]]\npath = \"/mnt/disk\"\ncontent_index_mode = \"freq\"\n";
-    assert!(unknown_choices(per_folder).is_empty());
+    let sound = "[origin]\nenabled = false\n\n[[source]]\npath = \"/mnt/disk\"\nname = \"Disk\"\n\
+                 content = true\nmetadata = true\nfollow_symlinks = true\n\
+                 symlink_policy = \"local-exact\"\nremovable = true\nnetwork = true\n";
+    assert_eq!(faults(sound), Vec::<String>::new());
+}
+
+/// A dotfiles disk that is away leaves a link with no target: what it says is
+/// unknown, so nothing is written over it and nothing reads as "no file".
+#[test]
+fn dangling_link_is_an_error() {
+    let dir = scratch("dangling");
+    let link = dir.join("config.toml");
+    std::os::unix::fs::symlink(dir.join("away.toml"), &link).unwrap();
+    assert!(text_at(&link).is_err());
+    let edit = edit_file(&link, |lines| {
+        set_in_table(lines, "[defaults]", &[("content", "false")]);
+        Ok(())
+    });
+    assert!(edit.is_err());
+    seed(&link, "seeded").unwrap();
+    assert!(link.is_symlink() && !link.exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn seed_keeps_existing_file() {
+    let dir = scratch("seed");
+    let file = dir.join("big-search/config.toml");
+    seed(&file, "template").unwrap();
+    seed(&file, "another").unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "template");
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// A setting is changed where the service reads it or not at all; a header

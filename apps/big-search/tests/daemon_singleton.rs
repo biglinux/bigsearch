@@ -15,8 +15,10 @@
 mod daemon;
 mod scratch;
 
+use big_indexd_client::{Client, ClientError, ErrorCode};
 use daemon::{KillOnDrop, send_daemon_request, wait_socket};
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Child, ExitStatus};
 use std::thread::sleep;
@@ -151,4 +153,39 @@ fn listening_daemon_excludes_despite_lock() {
     let stderr = String::from_utf8_lossy(&reindex.stderr);
     assert!(stderr.contains("service is running"), "{stderr}");
     assert!(!data.join("big-search/index").exists());
+}
+
+/// A client past the limit learns the service is busy, not that it is gone, and
+/// is served once another leaves.
+#[test]
+fn client_past_limit_told_busy() {
+    let base = scratch::scratch_dir("bs-busy");
+    let (home, data, run) = (base.join("home"), base.join("data"), base.join("run"));
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&run).unwrap();
+    let sock = run.join("biglinux/indexd.sock");
+    let _daemon = KillOnDrop(daemon(&home, &data, &run));
+    assert!(wait_socket(&sock), "the daemon never bound its socket");
+
+    let client = Client::new(&sock);
+    let mut held: Vec<UnixStream> = (0..16)
+        .map(|_| UnixStream::connect(&sock).unwrap())
+        .collect();
+    let refused = client.status();
+    assert!(
+        matches!(
+            refused,
+            Err(ClientError::Daemon {
+                code: ErrorCode::Busy,
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+    held.pop();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while client.status().is_err() {
+        assert!(Instant::now() < deadline, "the place was never freed");
+        sleep(Duration::from_millis(20));
+    }
 }

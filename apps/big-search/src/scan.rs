@@ -10,6 +10,7 @@ use std::sync::PoisonError;
 use tantivy::{IndexWriter, TantivyDocument, Term};
 
 mod scope;
+pub(crate) use scope::is_hidden;
 pub(crate) use scope::work_tree_root;
 pub use scope::{Scope, repo_ignored, seed_user_ignore, write_effective_ignore};
 
@@ -954,7 +955,7 @@ mod tests {
 
         let path = crate::config::user_ignore();
         assert!(!path.exists());
-        seed_user_ignore();
+        seed_user_ignore().unwrap();
         assert!(path.exists(), "template seeded on first run");
         assert!(
             std::fs::read_to_string(&path)
@@ -965,7 +966,7 @@ mod tests {
 
         // A second run must not clobber the user's edits.
         std::fs::write(&path, "github/\n").unwrap();
-        seed_user_ignore();
+        seed_user_ignore().unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "github/\n");
     }
 
@@ -974,7 +975,7 @@ mod tests {
         let _lock = env_lock();
         let base = scratch_dir("lsearch-ignore-examples");
         let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.to_str().unwrap());
-        seed_user_ignore();
+        seed_user_ignore().unwrap();
         let path = crate::config::user_ignore();
         let seeded = std::fs::read_to_string(&path).unwrap();
         std::fs::write(

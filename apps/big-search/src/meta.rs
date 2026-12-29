@@ -1,65 +1,17 @@
-//! Optional metadata enrichment: content-based file kind plus media/image
-//! metadata, indexed as searchable `body` text (no schema change, no new wire
-//! fields). Every metadata parser is pure safe Rust (`symphonia` is
-//! `#![forbid(unsafe)]`, `file-format`/`imagesize` are pure Rust), so a malicious
-//! media file cannot trigger the C memory-corruption class that forces other
-//! indexers to sandbox gstreamer. The one exception is an extension-less document
-//! found by sniffing: when its source indexes content, its text comes from
-//! [`crate::extract`], which runs `pdftotext` for a PDF. Work is still bounded
-//! (max file size) and runs only in the throttled background pass. Each feature is individually switchable by env so
-//! the daemon can be tuned (and a parser disabled instantly if a CVE lands).
+//! What a file says about itself besides its text, indexed as words of its
+//! body: its kind, a video's or a song's length and tags, a picture's size, and
+//! the person's own tags.
 //!
-//! Env (all default on; `0`/`false`/`no`/`off` disables):
-//!   BIG_SEARCH_META            master switch
-//!   BIG_SEARCH_META_SNIFF      file-format content sniff for extension-less files
-//!   BIG_SEARCH_META_AUDIO      audio duration + tags (symphonia)
-//!   BIG_SEARCH_META_VIDEO      mkv/webm/mp4 duration (symphonia)
-//!   BIG_SEARCH_META_IMAGE      image dimensions (imagesize)
-//!   BIG_SEARCH_META_MAX_MB     skip metadata parse above this size (default 64)
+//! `symphonia`, `file-format` and `imagesize` are Rust without `unsafe`, so a
+//! crafted media file cannot corrupt memory here as it could in a C decoder.
+//! The one text read from here is that of a document without an extension,
+//! which goes through [`crate::extract`] like any other.
 use crate::extract::{ext_of, open_regular};
 use std::path::Path;
-use std::sync::OnceLock;
 
-/// Per-feature switches + bounds, read once from the environment.
-#[derive(Clone, Copy, Debug)]
-pub struct MetaConfig {
-    pub sniff_type: bool,
-    pub audio: bool,
-    pub video: bool,
-    pub image: bool,
-    pub max_bytes: u64,
-    /// True if any extraction feature is enabled (fast bail).
-    pub any: bool,
-}
-
-impl MetaConfig {
-    fn from_env() -> Self {
-        let on = |key: &str, default: bool| crate::settings::env_bool(key).unwrap_or(default);
-        let master = on("BIG_SEARCH_META", true);
-        let sniff_type = master && on("BIG_SEARCH_META_SNIFF", true);
-        let audio = master && on("BIG_SEARCH_META_AUDIO", true);
-        let video = master && on("BIG_SEARCH_META_VIDEO", true);
-        let image = master && on("BIG_SEARCH_META_IMAGE", true);
-        let max_mb: u64 = std::env::var("BIG_SEARCH_META_MAX_MB")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(64);
-        Self {
-            sniff_type,
-            audio,
-            video,
-            image,
-            max_bytes: max_mb.saturating_mul(1 << 20),
-            any: sniff_type || audio || video || image,
-        }
-    }
-}
-
-/// Process-wide config (env read once).
-pub fn config() -> &'static MetaConfig {
-    static META_CONFIG: OnceLock<MetaConfig> = OnceLock::new();
-    META_CONFIG.get_or_init(MetaConfig::from_env)
-}
+/// Largest file whose kind, length or size is read; a larger one keeps its
+/// tags alone.
+const MAX_PARSED_BYTES: u64 = 64 << 20;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
@@ -120,14 +72,9 @@ fn kind_from_mime(mime: &str) -> Kind {
     }
 }
 
-/// Whether the background pass should enrich `path` with metadata: known media/
-/// image extensions, or any extension-less file when sniffing is on (the cheap
-/// path that catches e.g. a PDF saved without a `.pdf` suffix).
+/// Whether the background pass should enrich `path` with metadata: a media or
+/// image extension, or none at all, which a PDF saved without its `.pdf` has.
 pub fn is_meta_candidate(path: &Path) -> bool {
-    let metadata_config = config();
-    if !metadata_config.any {
-        return false;
-    }
     // A tagged file is a candidate whatever it is: the tag is the only thing
     // making it findable, and it lives on the file rather than in it.
     if !read_tags(path).is_empty() {
@@ -138,7 +85,7 @@ pub fn is_meta_candidate(path: &Path) -> bool {
             kind_from_ext(ext),
             Some(Kind::Audio | Kind::Video | Kind::Image)
         ),
-        None => metadata_config.sniff_type,
+        None => true,
     }
 }
 
@@ -225,21 +172,16 @@ pub fn normalize_tag(tag: &str) -> String {
 /// found by sniffing; one with an extension [`crate::extract::content`] takes
 /// had its text read there.
 pub fn metadata_text(path: &Path, with_text: bool) -> Option<String> {
-    let metadata_config = config();
-    if !metadata_config.any {
-        return None;
-    }
     // The tags come first and are kept whatever the file turns out to be: a
     // tagged file with no readable metadata is still findable by its tag.
     let tags = tag_text(path);
-    if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) > metadata_config.max_bytes {
+    if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) > MAX_PARSED_BYTES {
         return tags;
     }
     let ext = ext_of(path);
     let mut kind = ext.as_deref().and_then(kind_from_ext);
     let mut sniffed_mime: Option<String> = None;
     if kind.is_none()
-        && metadata_config.sniff_type
         && let Some(file) = open_regular(path)
         && let Ok(fmt) = file_format::FileFormat::from_reader(file)
     {
@@ -257,9 +199,8 @@ pub fn metadata_text(path: &Path, with_text: bool) -> Option<String> {
     let mut parts: Vec<String> = tags.into_iter().collect();
     parts.push(kind_word(kind).to_string());
     match kind {
-        Kind::Audio if metadata_config.audio => parts.extend(media_text(path)),
-        Kind::Video if metadata_config.video => parts.extend(media_text(path)),
-        Kind::Image if metadata_config.image => parts.extend(image_text(path)),
+        Kind::Audio | Kind::Video => parts.extend(media_text(path)),
+        Kind::Image => parts.extend(image_text(path)),
         // Document found by sniffing → extract its text so it is searchable
         // like a normally-suffixed file would be.
         Kind::Document if with_text && !crate::extract::is_content_path(path) => {
@@ -485,7 +426,7 @@ mod tests {
         let dir = crate::test_env::scratch_dir("bsmeta-large-tagged");
         let path = dir.join("viagem.mp4");
         let file = std::fs::File::create(&path).unwrap();
-        file.set_len(config().max_bytes + 1).unwrap();
+        file.set_len(MAX_PARSED_BYTES + 1).unwrap();
         if !tag_tests::write_xattr(&path, TAGS_XATTR, b"ferias") {
             eprintln!("skipped: no user attributes on this filesystem");
             return;

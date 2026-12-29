@@ -25,17 +25,13 @@ use names::{count_names, indexed_mime};
 
 // Wire types (Hit/Filter/Page/QueryOutcome) live in the shared `big-indexd-client`
 // crate so the daemon and its GUI clients cannot drift; the daemon adds the engine.
-pub use big_indexd_client::{EntryKind, Filter, Hit, MatchKind, Page, QueryOutcome};
+pub use big_indexd_client::{EntryKind, Filter, Hit, MatchKind, Mode, Page, QueryOutcome};
 
 /// Ceiling on candidates pulled from the index before filtering/paging. Bounds the
 /// daemon's work (and `stat` count) per request regardless of how broad the query is.
 /// Shared with clients: it caps `QueryOutcome::total`, so they can tell an exact
 /// count from a floor.
-use big_indexd_client::CANDIDATE_CEILING;
-
-/// Longest query read, in characters; the rest is ignored. The query comes
-/// from any same-user client, and every word becomes terms to look up.
-const MAX_QUERY_CHARS: usize = 256;
+use big_indexd_client::{CANDIDATE_CEILING, MAX_QUERY_CHARS};
 
 pub struct QueryIndexes<'a> {
     pub name: &'a IndexReader,
@@ -68,6 +64,21 @@ fn catalogue_page(
     Ok((hits, total, limit))
 }
 
+/// The part of `q` that is searched for: whole words within
+/// [`MAX_QUERY_CHARS`]. Every word becomes terms to look up, and a word cut in
+/// two would be found nowhere; one word longer than that is cut.
+fn searched_words(q: &str) -> &str {
+    let Some((end, next)) = q.char_indices().nth(MAX_QUERY_CHARS) else {
+        return q;
+    };
+    let head = &q[..end];
+    if next.is_whitespace() {
+        return head;
+    }
+    head.rsplit_once(char::is_whitespace)
+        .map_or(head, |(words, _)| words)
+}
+
 /// Run a full query: base search → cheap path filters → `stat`-based date/size
 /// filters → page → metadata enrichment. Everything the GUI would otherwise do
 /// (and leak over) happens here, server-side and bounded.
@@ -83,16 +94,13 @@ fn catalogue_page(
 pub fn run_query(
     indexes: QueryIndexes<'_>,
     q: &str,
-    mode: &str,
+    mode: Mode,
     filter: &Filter,
     page: &Page,
     include_origin: bool,
     origin_reader: Option<&crate::origin::OriginReader>,
 ) -> Result<QueryOutcome> {
-    let q = match q.char_indices().nth(MAX_QUERY_CHARS) {
-        Some((end, _)) => &q[..end],
-        None => q,
-    };
+    let q = searched_words(q);
     // The name index holds the type of every hit, a content hit's included.
     let names = indexes.name.searcher();
     let name_fields = fields(names.index())?;
@@ -104,9 +112,9 @@ pub fn run_query(
     // tell it, and which entries are folders, so those filters keep the
     // unordered, ceiling-capped index listing.
     let order = match mode {
-        "list" => Some(ListOrder::Newest),
-        "largest" => Some(ListOrder::Largest),
-        _ => None,
+        Mode::List => Some(ListOrder::Newest),
+        Mode::Largest => Some(ListOrder::Largest),
+        Mode::Name | Mode::Content | Mode::Both => None,
     };
     let (mut hits, total, limit, truncated) = if let Some(order) = order
         && filter.mime.is_empty()
@@ -151,7 +159,7 @@ pub fn run_query(
 fn ranked(
     indexes: &QueryIndexes<'_>,
     q: &str,
-    mode: &str,
+    mode: Mode,
     filter: &Filter,
     page: &Page,
     names: &tantivy::Searcher,
@@ -159,8 +167,8 @@ fn ranked(
 ) -> Result<(Vec<Hit>, usize, bool)> {
     let (paged, fetch) = candidates_to_read(mode, filter, page);
     let (base, counted) = search_by_mode(indexes, q, mode, filter, paged, fetch)?;
-    // "both" counts what it merged, from candidates it stopped at the ceiling.
-    let merged = if mode == "both" { counted } else { None };
+    // `Both` counts what it merged, from candidates it stopped at the ceiling.
+    let merged = if mode == Mode::Both { counted } else { None };
     let truncated = merged.unwrap_or(base.len()) >= CANDIDATE_CEILING;
     let mut kept = keep_path_matches(base, filter);
     keep_type_matches(&mut kept, filter, names, name_fields);
@@ -174,7 +182,7 @@ fn ranked(
 fn search_by_mode(
     indexes: &QueryIndexes<'_>,
     q: &str,
-    mode: &str,
+    mode: Mode,
     filter: &Filter,
     paged: bool,
     fetch: usize,
@@ -185,8 +193,8 @@ fn search_by_mode(
             .context("content index required for content search")
     };
     let base = match mode {
-        "content" => search_content(content_reader()?, q, fetch)?,
-        "both" => {
+        Mode::Content => search_content(content_reader()?, q, fetch)?,
+        Mode::Both => {
             let (hits, total) = search_both(
                 indexes.name,
                 content_reader()?,
@@ -201,8 +209,8 @@ fn search_by_mode(
         // filter rather than by words: "every PDF under my home folder" has
         // no text to search for, and the name search finds nothing without a
         // word.
-        "list" | "largest" => list_matching(indexes.name, filter, CANDIDATE_CEILING)?,
-        _ => search(indexes.name, q, filter, fetch)?,
+        Mode::List | Mode::Largest => list_matching(indexes.name, filter, CANDIDATE_CEILING)?,
+        Mode::Name => search(indexes.name, q, filter, fetch)?,
     };
     // The count of a paged query comes from the postings, up to the ceiling,
     // without reading documents. Names are counted before the exact-match
@@ -211,7 +219,7 @@ fn search_by_mode(
     // its own count is exact.
     let counted = if paged && base.len() >= fetch {
         Some(match mode {
-            "content" => count_content(content_reader()?, q, CANDIDATE_CEILING)?,
+            Mode::Content => count_content(content_reader()?, q, CANDIDATE_CEILING)?,
             _ => count_names(indexes.name, q, filter, CANDIDATE_CEILING)?,
         })
     } else {
@@ -224,19 +232,19 @@ fn search_by_mode(
 ///
 /// Only what the page needs is read when the index can answer every filter
 /// itself: the date and size filters need a `stat` of each candidate, and the
-/// content index, which "both" reads too, knows no folder, extension or type.
+/// content index, which `Both` reads too, knows no folder, extension or type.
 /// Otherwise every candidate up to the ceiling is read. Reading every stored
 /// candidate for one page would be most of a query's cost, and on a cold disk
 /// thousands of scattered reads.
-fn candidates_to_read(mode: &str, filter: &Filter, page: &Page) -> (bool, usize) {
+fn candidates_to_read(mode: Mode, filter: &Filter, page: &Page) -> (bool, usize) {
     let stat_filters = filter.mtime.is_some() || filter.size.is_some();
     let path_filters = filter.under.is_some()
         || !filter.ext.is_empty()
         || !filter.mime.is_empty()
         || filter.kind.is_some();
-    let paged = !matches!(mode, "list" | "largest")
+    let paged = !matches!(mode, Mode::List | Mode::Largest)
         && !stat_filters
-        && !(matches!(mode, "content" | "both") && path_filters);
+        && !(matches!(mode, Mode::Content | Mode::Both) && path_filters);
     let fetch = if paged {
         // Room for names the post-filter turns away and files gone since. A
         // page of no hits still counts, and Tantivy refuses to collect none.

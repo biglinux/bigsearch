@@ -44,7 +44,10 @@ fn global_git_ignore_covers_events() {
         settles(|| query_paths(&sock, "name", "visible", &home).0 == 1),
         "the visible file was not indexed"
     );
-    assert_eq!(catalogue_rows(&xdg_storage_home, "name", &repo), 1);
+    assert!(
+        settles(|| catalogue_rows(&xdg_storage_home, "name", &repo) == 1),
+        "the ignored file has a row"
+    );
 }
 
 /// The global git ignore file is anchored at the root of each work tree, as
@@ -244,7 +247,10 @@ fn reindex_evicts_ignored_folder() {
         "the ignored folder is still found"
     );
     assert_eq!(query_paths(&sock, "name", "inner", &home).0, 0);
-    assert_eq!(catalogue_rows(&xdg_storage_home, "name", &generated), 0);
+    assert!(
+        settles(|| catalogue_rows(&xdg_storage_home, "name", &generated) == 0),
+        "the ignored folder keeps rows"
+    );
     // The folder and its ten subfolders, still on disk, lose their watches.
     assert!(
         settles(|| inotify_watches(daemon.0.id()) + 11 <= watches),
@@ -276,6 +282,10 @@ fn rescan_unwatches_ignored_folder() {
             .unwrap(),
     );
     assert!(wait_socket(&sock), "daemon never bound socket");
+    assert!(
+        settles(|| query_paths(&sock, "name", "inner", &home).0 == 1),
+        "the first walk did not index the folder"
+    );
     assert!(
         settles(|| catalogue_rows(&xdg_storage_home, "watch", &generated) == 10),
         "the first walk did not list the subfolders"
