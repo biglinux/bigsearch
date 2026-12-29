@@ -95,8 +95,7 @@ impl Watches {
         }
     }
 
-    /// Watch a folder a walk or an event reached, and list it, also when this user
-    /// cannot read it (see [`Self::unreadable`]).
+    /// Watch and list a folder; one this user cannot read is only listed.
     pub(super) fn watch(&mut self, dir: &Path) -> bool {
         use std::os::unix::fs::MetadataExt;
         let placed = self.place(dir);
@@ -208,7 +207,6 @@ impl Watches {
         Ok(walked)
     }
 
-    /// Drop the watch on `dir`, if it still has one.
     pub(super) fn unwatch(&mut self, dir: &Path) {
         if let Err(error) = self.watcher.unwatch(dir)
             && !matches!(error.kind, notify::ErrorKind::WatchNotFound)

@@ -67,8 +67,7 @@ struct ReconcilePass<'a> {
     f: &'a Fields,
     scope: &'a scan::Scope,
     watched: Option<&'a HashSet<PathBuf>>,
-    /// Judge each path as new; its record then only says that there is something to
-    /// evict.
+    /// Judge each path as new; its record then only tells whether to evict.
     forced: bool,
     outcome: scan::ReconcileOutcome,
     offline_sources: Option<crate::query::OfflineSources>,
@@ -117,7 +116,7 @@ impl ReconcilePass<'_> {
             {
                 self.outcome.removed();
             }
-            return Ok(()); // out of scope and never catalogued: nothing to do
+            return Ok(());
         }
         // An excluded path is evicted like a vanished one: rules that changed must
         // take out what was indexed before they covered it.
@@ -171,11 +170,9 @@ impl ReconcilePass<'_> {
         // A folder made readable (chmod, chown) only moved its change time.
         let reopened = metadata.is_dir() && watches.unreadable.contains(path);
         if recorded == Some((mtime, size)) && !reopened {
-            return Ok(()); // metadata-only event (e.g. ATTRIB): nothing to reindex
+            return Ok(());
         }
         if scan::name_doc_stale(recorded, mtime) {
-            // A file rewritten the same day keeps its name document; its content is
-            // scheduled through the state change below.
             scan::upsert_path(self.writer, self.f, path, Some(metadata))?;
             self.outcome.index_changed = true;
         }
@@ -224,8 +221,7 @@ pub(super) fn evict(
     gone: bool,
     offline_sources: &mut Option<crate::query::OfflineSources>,
 ) -> bool {
-    // An unplugged removable or network source keeps its rows: its files are
-    // shown as offline.
+    // An unplugged removable or network source keeps its rows.
     if gone
         && offline_sources
             .get_or_insert_with(crate::query::OfflineSources::default)

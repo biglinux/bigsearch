@@ -74,8 +74,7 @@ pub(super) fn watch_initial_dirs(
     catch_up
 }
 
-/// Watch the saved folders that are still the folders saved, and count the
-/// watches placed.
+/// Watch the saved folders that are still the ones saved; returns how many.
 ///
 /// A folder stays only as a directory under a kept folder or as a root: inotify
 /// follows a link, the walk never does. The list puts a parent before its
@@ -137,8 +136,8 @@ impl CatchUp {
     }
 }
 
-/// Whether `dir` is still the folder listed with `saved_inode`, or any directory
-/// for a root. An error when it cannot be read now.
+/// Whether `dir` is still the folder listed with `saved_inode`, or, for a root, any
+/// folder. An error when it cannot be read now.
 fn still_listed(dir: &Path, saved_inode: u64, is_root: bool) -> std::io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
     match std::fs::symlink_metadata(dir) {

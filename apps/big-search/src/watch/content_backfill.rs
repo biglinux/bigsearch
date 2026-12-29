@@ -53,12 +53,11 @@ pub(super) struct ContentBackfill {
     /// content search. A deadline, since the events and searches that arrive
     /// meanwhile would keep pushing a delay back.
     pub(super) next_batch_at: Option<Instant>,
-    /// Files this pass left unread, over all its batches: one an early batch left
-    /// keeps the pass pending too.
+    /// Files their cooldown put off in this pass, over all its batches.
     pass_deferred: usize,
     pass_busy: usize,
-    /// The files counted in `pass_deferred` and `pass_busy`, for the next pass to
-    /// list; `None` past [`MAX_LISTED`], when it compares the whole catalogue.
+    /// Those files, for the next pass to list; `None` past [`MAX_LISTED`], when it
+    /// compares the whole catalogue.
     pass_unread: Option<BTreeSet<String>>,
     /// This pass read or refused at least one file instead of finding it busy.
     pass_settled_any: bool,
@@ -67,7 +66,7 @@ pub(super) struct ContentBackfill {
     busy_passes: u32,
     /// When the earliest file this pass deferred leaves its cooldown.
     pass_retry_at: Option<Instant>,
-    /// Told how many files wait, so a search says its matches may be incomplete.
+    /// Told how many files wait, so a search can say it may be incomplete.
     status: Arc<DaemonStatus>,
     /// A deletion went unlisted (a whole folder, or too many files): the next pass
     /// compares every content row with the catalogue.
@@ -105,8 +104,7 @@ impl ContentBackfill {
         }
     }
 
-    /// Try a failed batch again later, waiting longer after each failure in a row.
-    /// A file change in between asks for one at the normal pace.
+    /// Each failure in a row doubles the wait, which a file change cuts short.
     pub(super) fn retry_after_failure(&mut self) {
         // The cursor passed the failed batch: read the pass again from its start,
         // which skips the files already read.
@@ -145,8 +143,7 @@ impl ContentBackfill {
         self.request();
     }
 
-    /// List `path` for the next pass, which reads it when its content row differs
-    /// from the catalogue.
+    /// List `path` for the next pass, which reads it if its content row is stale.
     pub(super) fn touch(&mut self, path: &Path) {
         let key = path.to_string_lossy().into_owned();
         self.gone.remove(&key);
@@ -240,8 +237,7 @@ impl ContentBackfill {
         self.full || self.deletion_seen || !self.changed.is_empty() || !self.gone.is_empty()
     }
 
-    /// End a pass: `true` when the backfill is done, `false` when a change arrived
-    /// during the pass and one more must run.
+    /// Whether the backfill is done: a change during the pass asks for another.
     fn finish_pass(&mut self) -> bool {
         self.reset_pass();
         if self.has_fresh_work() {
@@ -297,8 +293,7 @@ impl ContentBackfill {
     }
 }
 
-/// Run one batch, and return `true` when it finished a pass with nothing left to
-/// read.
+/// Run one batch; `true` when it ended a pass with nothing left to read.
 pub(super) fn run_content_backfill_batch(
     content_index: &Index,
     writer: &mut Option<IndexWriter>,

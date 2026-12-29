@@ -26,8 +26,7 @@ const MAX_HISTORY_EVENTS: usize = 16_384;
 const MAX_ORIGIN_PATHS: usize = 256;
 const MAX_DEPARTURES: usize = 16_384;
 
-/// Filled by the inotify thread, one entry per path however often it changes, and
-/// taken whole by the watcher loop.
+/// Filled by the inotify thread and taken whole by the watcher loop.
 pub(super) struct Heard {
     waiting: Mutex<Waiting>,
     /// The sources, which no path collapses above.
@@ -53,7 +52,6 @@ impl Heard {
         }
     }
 
-    /// Add one event, and wake the loop when it is the first since the last take.
     pub(super) fn hear(&self, watcher_result: notify::Result<notify::Event>) {
         self.add(|batch, renaming| match watcher_result {
             Ok(event) => batch.ingest(event, &self.roots, renaming),
@@ -65,8 +63,7 @@ impl Heard {
         });
     }
 
-    /// Have the versions worker offered the catalogue again, after it had no place
-    /// for a file.
+    /// The versions worker had no place for a file: have the catalogue offered again.
     pub(super) fn offer_history_again(&self) {
         self.add(|batch, _| batch.history_overflow = true);
     }
@@ -94,7 +91,6 @@ impl Heard {
     }
 }
 
-/// Why a batch walks the sources.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Rescan {
     /// The kernel's queue overflowed, or reading it failed: events were lost.
@@ -104,11 +100,10 @@ pub(super) enum Rescan {
 
 pub(super) struct WatchBatch {
     pub(super) paths: HashSet<PathBuf>,
-    /// Folders walked whole in place of the paths that passed [`MAX_PATHS`], none
+    /// Walked whole in place of the paths that passed [`MAX_PATHS`]; none lies
     /// below another.
     pub(super) folders: BTreeSet<PathBuf>,
-    /// Set when the sources are walked instead of `paths` and `folders`, which stay
-    /// empty.
+    /// The sources are walked instead, and `paths` and `folders` stay empty.
     pub(super) rescan: Option<Rescan>,
     origin_paths: Vec<PathBuf>,
     origin_overflow: bool,
@@ -121,11 +116,9 @@ pub(super) struct WatchBatch {
     /// The saves in `history_events` that no later move or deletion made stale, so
     /// each is told once. At most [`Self::HISTORY_LIMIT`].
     history_saves: HashSet<PathBuf>,
-    /// Set when a save was left out of `history_events`: the versions worker is
-    /// then offered the catalogue again.
+    /// A save was left out of `history_events`, so the catalogue is offered.
     pub(super) history_overflow: bool,
-    /// Set when a rename or a deletion went unheard or was left out of
-    /// `history_events`.
+    /// A rename or a deletion went unheard or was left out of `history_events`.
     pub(super) history_missed: bool,
 }
 
@@ -182,8 +175,7 @@ impl WatchBatch {
         }
     }
 
-    /// Most files one batch offers the versions worker; the pass over the
-    /// catalogue covers the rest of a large burst.
+    /// Most saves one batch tells; past it the catalogue is offered.
     pub(super) const HISTORY_LIMIT: usize = 512;
 
     /// Note what may have been saved, what left its path, and renames as pairs: the
@@ -255,8 +247,7 @@ impl WatchBatch {
     }
 
     fn remember_save(&mut self, path: &Path) {
-        // Filtered here: most changes are not documents, and each would cost a clone
-        // and a send.
+        // Most changes are not documents, and each would cost a clone and a send.
         if !crate::history::may_be_a_document(path) || self.history_saves.contains(path) {
             return;
         }
@@ -341,7 +332,7 @@ impl WatchBatch {
 }
 
 /// Whether the event tells no more of a rename than its pair, which carries both
-/// names. `renaming` follows the renames from event to event.
+/// names.
 fn repeats_rename(event: &notify::Event, roots: &[PathBuf], renaming: &mut Option<usize>) -> bool {
     let EventKind::Modify(ModifyKind::Name(mode)) = event.kind else {
         return false;

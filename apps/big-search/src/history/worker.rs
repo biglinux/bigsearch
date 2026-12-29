@@ -637,8 +637,7 @@ fn queue_event(history: &SharedHistory, pending: &mut Pending, event: HistoryEve
             }
         }
         HistoryEvent::Missed => sweep_missing(history),
-        // What no event reported: the queue overflowed, the service was paused,
-        // or the save came while it was stopped.
+        // The saves it was not told of (see `watch::send_history_page`).
         HistoryEvent::Catalogued(entries) => {
             let unkept = history.lock().unkept(entries);
             for path in unkept {
