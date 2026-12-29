@@ -27,10 +27,11 @@ static NUMERIC: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})\b").expect("valid"));
 static ISO: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b(\d{4})-(\d{2})-(\d{2})\b").expect("valid"));
-/// "4 de outubro de 2026", "4. Oktober 2026", "4 października 2026", "a 4 de octubre de 2026".
+/// "4 de outubro de 2026", "1.º de maio de 2026", "4. Oktober 2026", "4 października
+/// 2026", "a 4 de octubre de 2026", "4th October 2026".
 static DAY_MONTH_YEAR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"\b(\d{1,2})\s?[.ºo°]?\s+(?:(?i:de|of)\s+)?(\p{L}+)\.?,?\s+(?:(?i:de|del)\s+)?(\d{4})\b",
+        r"\b(\d{1,2})(?:(?i:(st|nd|rd|th))|\s?\.?[ºo°]?)\s+(?:(?i:de|of)\s+)?(\p{L}+)\.?,?\s+(?:(?i:de|del)\s+)?(\d{4})\b",
     )
     .expect("valid")
 });
@@ -310,10 +311,12 @@ fn candidates(text: &str) -> Vec<Found> {
         }
     }
     for c in DAY_MONTH_YEAR.captures_iter(text) {
-        if let Some(m) = month(&c[2])
+        let english_ordinal = c.get(2).is_some();
+        if let Some(m) = month(&c[3])
+            && (!english_ordinal || opens_a_date(&c[3]))
             && !opens_postal_code(text, &c)
         {
-            push_calendar_date(&mut out, &c[3], m, &c[1], span(&c));
+            push_calendar_date(&mut out, &c[4], m, &c[1], span(&c));
         }
     }
     for c in MONTH_DAY_YEAR.captures_iter(text) {
@@ -338,9 +341,9 @@ fn candidates(text: &str) -> Vec<Found> {
     out
 }
 
-/// Whether a date may open with the month `name`, as in English: its names, and
-/// the whole ones of Spanish and Portuguese. Any other there is a word: "iPad
-/// Pro 11 2024".
+/// Whether a date may open with the month `name` or follow it with an English
+/// ordinal: the names of English, and the whole ones of Spanish and Portuguese.
+/// Any other there is a word: "iPad Pro 11 2024", "13th Gen 2023".
 fn opens_a_date(name: &str) -> bool {
     matches!(
         fold_lower(name).as_str(),
@@ -810,6 +813,20 @@ mod tests {
             ("Bogotá, octubre 4, 2026", "2026-10-04"),
             ("Roma, 10 set 2026", "2026-09-10"),
             ("Boston, Sept. 4th 2026", "2026-09-04"),
+        ] {
+            assert_eq!(document_date(text).as_deref(), Some(iso), "{text}");
+        }
+    }
+
+    #[test]
+    fn shipped_day_forms_are_read() {
+        for (text, iso) in [
+            ("Bratislava, 4. októbra 2026", "2026-10-04"),
+            ("Košice, 12. marca 2026", "2026-03-12"),
+            ("Lisboa, 1.º de maio de 2026", "2026-05-01"),
+            ("São Paulo, 1º de maio de 2026", "2026-05-01"),
+            ("London, 4th October 2026", "2026-10-04"),
+            ("London, 2nd of October 2026", "2026-10-02"),
         ] {
             assert_eq!(document_date(text).as_deref(), Some(iso), "{text}");
         }

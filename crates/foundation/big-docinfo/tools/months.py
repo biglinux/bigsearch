@@ -106,9 +106,12 @@ def main():
                 name = fold(name.strip().rstrip("."))
                 if len(name) >= 3 and name.isalpha() and name not in WORDS:
                     meaning[name].add(month)
-                    # Finnish dates take the partitive ("4. lokakuuta"), which glibc lacks.
+                    # The case a date takes, which glibc lacks for two languages:
+                    # "4. lokakuuta" (Finnish), "4. októbra" (Slovak).
                     if locale == "fi_FI" and key == "mon":
                         meaning[name + "ta"].add(month)
+                    if locale == "sk_SK" and key == "mon":
+                        meaning[re.sub(r"e([rc])$", r"\1", name) + "a"].add(month)
     table = sorted(
         (name, months.pop()) for name, months in meaning.items() if len(months) == 1
     )
