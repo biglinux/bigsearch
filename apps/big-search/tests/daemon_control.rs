@@ -1,5 +1,5 @@
-//! Lifecycle commands over the v2 protocol: pause flips the reported state, resume
-//! clears it, rebuild walks the disk again and is refused while paused.
+//! What a client can ask of a running daemon: to pause, resume and rebuild, and
+//! about a path, whatever links lead to it.
 #![cfg(not(miri))]
 #![expect(
     clippy::unwrap_used,
@@ -49,15 +49,13 @@ fn pause_resume_rebuild_cycle() {
     );
     assert!(wait_socket(&sock), "daemon never bound socket");
 
-    // Starts unpaused.
     assert!(
         send_daemon_request(&sock, "{\"v\":2,\"cmd\":\"status\"}").contains("\"paused\":false")
     );
 
     let before = indexed_count(&sock).expect("status reports indexed");
 
-    // Pause → status reports paused, and at once: a rescan sent right after
-    // it is refused.
+    // The pause holds at once: a rescan sent right after it is refused.
     assert!(command_accepted(&sock, "pause"));
     assert!(
         !command_accepted(&sock, "rescan"),
@@ -70,13 +68,12 @@ fn pause_resume_rebuild_cycle() {
             .unwrap();
         assert!(!output.status.success(), "{command} ran on a paused daemon");
     }
-    // README: a pause stops indexing; searches still answer.
+    // A pause stops indexing; searches still answer.
     let search = env_cmd(&["conf"], &home, &xdg_storage_home, &run)
         .output()
         .unwrap();
     assert!(String::from_utf8_lossy(&search.stdout).contains("conf.txt"));
 
-    // A file written while paused is catalogued by the walk of the resume.
     std::fs::write(home.join("docs/added.txt"), "beta").unwrap();
     assert!(command_accepted(&sock, "resume"));
     assert!(await_paused(&sock, false), "daemon did not report resumed");
@@ -89,7 +86,7 @@ fn pause_resume_rebuild_cycle() {
     assert!(await_indexed(&sock, before + 1), "rebuild lost a file");
 }
 
-/// Debug builds only: a release binary ignores the batch size this test sets.
+/// A release build ignores the batch size this test sets.
 #[cfg(debug_assertions)]
 #[test]
 fn content_backfill_continues_past_batch() {
@@ -137,8 +134,6 @@ fn content_backfill_continues_past_batch() {
     );
 }
 
-/// A folder deleted or moved while the daemon runs leaves nothing of its tree
-/// behind: not in the name index, the content index or either catalogue.
 #[test]
 fn departed_tree_leaves_every_index() {
     let base = scratch::scratch_dir("bs-tree-gone");
@@ -172,8 +167,7 @@ fn departed_tree_leaves_every_index() {
         );
     }
 
-    // A folder moved away is one event naming the folder; none name what it
-    // held.
+    // The move away is one event, naming the folder and nothing it held.
     std::fs::remove_dir_all(docs.join("deleted")).unwrap();
     std::fs::rename(docs.join("away"), outside.join("away")).unwrap();
     std::fs::rename(docs.join("moving"), docs.join("moved")).unwrap();
@@ -194,8 +188,7 @@ fn departed_tree_leaves_every_index() {
     );
 }
 
-/// A tree `tree` at `dir`: a file on top and one a folder down, each with a
-/// word of its own.
+/// A file on top and one a folder down, each with a word of its own.
 fn plant_tree(dir: &Path, tree: &str) {
     std::fs::create_dir_all(dir.join("deep")).unwrap();
     std::fs::write(
@@ -210,8 +203,7 @@ fn plant_tree(dir: &Path, tree: &str) {
     .unwrap();
 }
 
-/// With content indexing off, a content search says so instead of an empty
-/// answer; a running daemon's profile decides over the command's own.
+/// A running daemon's profile decides over the command's own.
 #[test]
 fn content_off_named() {
     let base = scratch::scratch_dir("bs-content-off");
@@ -253,13 +245,10 @@ fn content_off_named() {
     assert!(content_search("0"), "names-only daemon");
 }
 
-/// A request naming the file another one came from and the file it made.
 fn pair_cmd(cmd: &str, src: &Path, dst: &Path) -> serde_json::Value {
     serde_json::json!({"v": 2, "cmd": cmd, "src": src, "dst": dst})
 }
 
-/// Guards: security refusal: a client cannot make the daemon read a folder or
-/// copy a file outside the searched folders through a symlink inside one.
 #[test]
 fn client_symlink_out_refused() {
     let base = scratch::scratch_dir("bs-client-link");
@@ -281,8 +270,8 @@ fn client_symlink_out_refused() {
     assert!(wait_socket(&sock), "daemon never bound socket");
     let docs = home.join("docs").display().to_string();
     let spelled = |text: String| PathBuf::from(text);
-    // The message tells the path refusal from a later failure, such as a disk
-    // that keeps no versions.
+    // The text tells this refusal from a later failure, such as a disk that
+    // keeps no versions.
     let not_searched = Some("not in a searched folder");
     assert_answers(
         &sock,
@@ -308,7 +297,6 @@ fn client_symlink_out_refused() {
     );
 }
 
-/// The ids of the versions the daemon lists for `path`.
 fn version_ids(sock: &Path, path: &Path) -> Vec<i64> {
     let reply = ask(sock, &path_cmd("versions", path));
     reply["versions"]
@@ -319,9 +307,8 @@ fn version_ids(sock: &Path, path: &Path) -> Vec<i64> {
         .collect()
 }
 
-/// A daemon searching `docs`, which holds the folders `real`, `old`, `other`,
-/// `gone`, `proj`, `vacated` and `moved` with an `a.txt` each, `alias` linked
-/// to `real` and `out` linked to a folder outside the source.
+/// A daemon whose source holds `docs`: folders with an `a.txt` each, `alias` linked
+/// to `real`, and `out` linked outside the source.
 struct PathMatrix {
     base: PathBuf,
     home: PathBuf,
@@ -336,8 +323,8 @@ struct PathMatrix {
 
 impl PathMatrix {
     fn start(name: &str) -> Self {
-        // A disk that can share blocks: `/tmp` is usually tmpfs, which keeps no
-        // versions. The socket stays there, under the length limit of its path.
+        // `/tmp` is usually tmpfs, which keeps no versions. The socket stays there,
+        // under the length limit of its path.
         let base =
             Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -353,8 +340,7 @@ impl PathMatrix {
         std::fs::write(outside.join("a.txt"), "outside").unwrap();
         std::os::unix::fs::symlink(docs.join("real"), docs.join("alias")).unwrap();
         std::os::unix::fs::symlink(&outside, docs.join("out")).unwrap();
-        // The scratch home lies in the build folder, which the default rules
-        // exclude.
+        // The built-in rules leave out the build folder, where this home lies.
         let rules = xdg_storage_home.join("cfg/big-search/ignore");
         std::fs::create_dir_all(rules.parent().unwrap()).unwrap();
         std::fs::write(&rules, "!target/\n!**/target/**\n").unwrap();
@@ -391,8 +377,7 @@ impl PathMatrix {
         daemon
     }
 
-    /// Stop the daemon as the service manager does, with SIGTERM, and start
-    /// it again.
+    /// Stop the daemon as the service manager does, then start it.
     fn restart(&mut self) {
         let mut daemon = self.daemon.take().unwrap();
         let pid = libc::pid_t::try_from(daemon.0.id()).unwrap();
@@ -425,8 +410,8 @@ impl PathMatrix {
         version_ids(&self.sock, &self.file(folder))
     }
 
-    /// Whether a version of `path` is kept, the state on disk included, which
-    /// the daemon does not list.
+    /// Whether the store keeps a version of `path`, one of its state on disk
+    /// included, which the daemon does not list.
     fn has_version(&self, path: &Path) -> bool {
         rusqlite::Connection::open(self.data.join("big-search/history.sqlite"))
             .and_then(|store| {
@@ -458,9 +443,8 @@ impl PathMatrix {
         false
     }
 
-    /// One version listed for `folder`'s file: the state on disk is never
-    /// listed, and keeping it again leaves any automatic version of it nothing
-    /// new to keep.
+    /// Leave one version of the file listed. Its state on disk is never listed, and
+    /// keeping that too leaves the automatic versions nothing new.
     fn keep_one(&self, folder: &str, edit: &str) {
         let file = self.file(folder);
         assert_eq!(self.reply("save_version", &file)["kind"], "ok", "{file:?}");
@@ -468,10 +452,8 @@ impl PathMatrix {
         assert_eq!(self.reply("save_version", &file)["kind"], "ok", "{file:?}");
     }
 
-    /// `old` replaced by a link to `other`, `gone` removed, `proj` turned into
-    /// a file, `vacated` replaced by a link to an empty folder, `moved` moved
-    /// to `moved-to` with a link in its place, and `dangling` linked to a
-    /// folder that does not exist yet.
+    /// What can happen to a folder while the daemon runs: replaced by a link,
+    /// removed, turned into a file, or moved with a link in its place.
     fn rearrange(&self) {
         let docs = &self.docs;
         std::fs::rename(docs.join("moved"), docs.join("moved-to")).unwrap();
@@ -495,9 +477,8 @@ impl Drop for PathMatrix {
     }
 }
 
-/// Guards: privacy action: a request naming a path answers for the document
-/// it names whatever symlinks, removals or replacements happened on the way,
-/// and nothing outside a source is read.
+/// Every request answers for the document its path names, and nothing outside a
+/// source is read.
 #[test]
 fn client_path_matrix() {
     let matrix = PathMatrix::start("client-path-matrix");
@@ -517,10 +498,8 @@ fn client_path_matrix() {
     source_root_replaced(&matrix, &other);
 }
 
-/// Guards: persisted data: a save heard just before the service manager stops
-/// the daemon leaves the document its versions. Killed with the save not yet
-/// noted, the row recorded the replaced file, and the next start parked it as
-/// a file that arrived while nothing watched.
+/// With the save not noted, the next start would take the file for one that arrived
+/// while nothing watched, and park the versions.
 #[test]
 fn save_before_stop_kept() {
     let mut matrix = PathMatrix::start("save-before-stop");
@@ -553,8 +532,6 @@ fn save_before_stop_kept() {
     assert_eq!(std::fs::read_to_string(object).unwrap(), "real saved");
 }
 
-/// Guards: disk use: a document in a work tree is left to git, and with
-/// `skip_git_repositories = false` only what its `.gitignore` names is.
 #[test]
 fn work_tree_documents_left_to_git() {
     let mut matrix = PathMatrix::start("left-to-git");
@@ -594,9 +571,7 @@ fn work_tree_documents_left_to_git() {
     assert!(!matrix.has_version(&repo.join("draft.txt")));
 }
 
-/// Guards: the person's CPU: the thread reading the sources' inotify
-/// descriptor runs in the indexer's idle class, so a burst of changes costs no
-/// normal-priority CPU, while the main thread keeps a normal program's share.
+/// A burst of changes must cost no CPU time at normal priority.
 #[test]
 fn inotify_reader_runs_idle() {
     let base = scratch::scratch_dir("bs-priority");
@@ -612,9 +587,8 @@ fn inotify_reader_runs_idle() {
             .unwrap(),
     );
     let pid = daemon.0.id();
-    // The main thread binds the socket once the sources' watch and the query
-    // readers' watches on the index folders exist, without waiting on the
-    // indexer's walk.
+    // The socket is bound once every watch of a source and of an index folder
+    // exists, without waiting for the walk.
     assert!(
         wait_socket(&run.join("biglinux/indexd.sock")),
         "the daemon did not bind its socket"
@@ -631,7 +605,7 @@ fn inotify_reader_runs_idle() {
     );
     let data_folder = xdg_storage_home.join("big-search");
     let index_folders = [data_folder.join("index"), data_folder.join("content-index")];
-    // Asked once per try: a thread leaves the list while it handles an event.
+    // A thread leaves the list while it handles an event.
     let policies = || {
         sources_readers(pid, &index_folders)
             .into_iter()
@@ -647,9 +621,9 @@ fn inotify_reader_runs_idle() {
 }
 
 /// The notify threads reading an inotify descriptor that watches none of
-/// `index_folders`, which the query readers watch for commits. Each waits in
-/// epoll_wait, whose first argument its parent can read in `syscall`, on an
-/// epoll descriptor whose `fdinfo` lists the inotify one.
+/// `index_folders`, which the query readers watch. Each waits in `epoll_wait`,
+/// whose first argument, read from `syscall`, is an epoll descriptor whose `fdinfo`
+/// lists the inotify one.
 fn sources_readers(pid: u32, index_folders: &[PathBuf]) -> Vec<u32> {
     use std::os::unix::fs::MetadataExt;
     let index_watches: Vec<String> = index_folders
@@ -696,7 +670,6 @@ fn sources_readers(pid: u32, index_folders: &[PathBuf]) -> Vec<u32> {
         .collect()
 }
 
-/// The threads of `pid` named `name`.
 fn thread_ids(pid: u32, name: &str) -> Vec<u32> {
     std::fs::read_dir(format!("/proc/{pid}/task"))
         .unwrap()
@@ -709,8 +682,7 @@ fn thread_ids(pid: u32, name: &str) -> Vec<u32> {
         .collect()
 }
 
-/// The scheduling policy of thread `tid`, field 41 of its `stat`
-/// (proc_pid_stat(5)).
+/// Field 41 of `stat` (proc_pid_stat(5)).
 fn thread_policy(pid: u32, tid: u32) -> i32 {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/stat")).unwrap();
     // Fields from the third on follow the parenthesized name.
@@ -723,32 +695,29 @@ fn thread_policy(pid: u32, tid: u32) -> i32 {
         .unwrap()
 }
 
-/// The versions listed through each spelling.
 fn versions_by_spelling(matrix: &PathMatrix) {
-    // Alias inside a source: one document under either spelling.
+    // `alias` leads to `real`: one document.
     let real = matrix.ids("real");
     assert_eq!(real.len(), 1, "{real:?}");
     assert_eq!(matrix.ids("alias"), real);
-    // Folder replaced by a link inside the source: the versions kept under the
-    // old folder stay its own, apart from those of the folder linked in. Both
-    // of its states are listed, since neither is on disk any more.
+    // `old` is a link to `other`: its versions stay apart from those of `other`,
+    // and both its states are listed, since neither is on disk any more.
     let old = matrix.ids("old");
     let other = matrix.ids("other");
     assert_eq!((old.len(), other.len()), (2, 1), "{old:?} {other:?}");
     assert!(!old.contains(&other[0]), "{old:?} {other:?}");
-    // A path vanished, a folder turned into a file, and one replaced by a link
-    // to where no such file is: rows keep their key.
+    // Removed, turned into a file, or replaced by a link to an empty folder: the
+    // rows keep their key.
     for folder in ["gone", "proj", "vacated"] {
         assert_eq!(matrix.ids(folder).len(), 2, "{folder}");
     }
-    // Links to outside and to nothing: nothing was kept there.
+    // Links to outside and to nothing.
     assert_eq!(matrix.ids("out"), Vec::<i64>::new());
     assert_eq!(matrix.ids("dangling"), Vec::<i64>::new());
 }
 
-/// A folder moved and a link put in its place while the daemon runs: the
-/// rows follow the folder, so the link's spelling lists them where it leads,
-/// and after an editor's save there a restore through the link proceeds.
+/// The rows follow the folder, so the path through the link lists them where it
+/// leads.
 fn moved_folder_linked(matrix: &PathMatrix) {
     let kept = matrix.ids("moved");
     assert_eq!(kept.len(), 1, "{kept:?}");
@@ -772,10 +741,8 @@ fn moved_folder_linked(matrix: &PathMatrix) {
     assert_eq!(matrix.ids("moved"), listed);
 }
 
-/// Requests that read the disk follow a link and stay inside the source. A
-/// restore through a link put in place of a folder that has versions would
-/// write that folder's file over the one linked in, so it is refused with the
-/// file it leads to named.
+/// A restore through a link put in place of a folder would write that folder's
+/// version over the file linked in, so it is refused, naming the file it leads to.
 fn disk_requests(matrix: &PathMatrix) {
     let docs = &matrix.docs;
     let file = |folder: &str| matrix.file(folder);
@@ -826,8 +793,7 @@ fn disk_requests(matrix: &PathMatrix) {
     }
 }
 
-/// Origins recorded by a client: the file made is keyed inside the source as
-/// [`disk_requests`] keys it, the one it came from may be anywhere.
+/// The file made is keyed inside the source; the one it came from may be anywhere.
 fn origin_requests(matrix: &PathMatrix) {
     let file = |folder: &str| matrix.file(folder);
     let no_source = Some("outside the configured sources");
@@ -863,8 +829,8 @@ fn origin_requests(matrix: &PathMatrix) {
     );
 }
 
-/// Forgetting through a spelling erases every version listed through it or
-/// where it leads; returns those of `other` kept again.
+/// Forgetting erases what is listed through the path given and where it leads.
+/// Returns the versions of `other` kept again.
 fn forget_by_spelling(matrix: &PathMatrix) -> Vec<i64> {
     let forget = |folder: &str| matrix.reply("forget_versions", &matrix.file(folder));
     assert_eq!(forget("old")["kind"], "ok");
@@ -884,8 +850,8 @@ fn forget_by_spelling(matrix: &PathMatrix) -> Vec<i64> {
     other
 }
 
-/// The source root replaced by a link while the daemon runs leads nowhere
-/// new, and the rows kept under it are still found by their spelling.
+/// The home replaced by a link leads nowhere new, and the rows kept under it are
+/// still found.
 fn source_root_replaced(matrix: &PathMatrix, other: &[i64]) {
     std::fs::rename(&matrix.home, matrix.base.join("home.old")).unwrap();
     std::os::unix::fs::symlink(&matrix.outside, &matrix.home).unwrap();
@@ -904,7 +870,7 @@ fn source_root_replaced(matrix: &PathMatrix, other: &[i64]) {
             ),
         ],
     );
-    // Its state on disk is out of reach now, so it is listed too.
+    // Its state on disk is out of reach, so it is listed too.
     let listed = matrix.ids("other");
     assert_eq!(listed.len(), 2, "{listed:?}");
     assert!(listed.contains(&other[0]), "{listed:?}");

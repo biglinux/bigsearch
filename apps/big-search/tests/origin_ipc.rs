@@ -1,5 +1,5 @@
-//! Origin/provenance IPC contract: apps can register a file origin and later ask
-//! for it directly or as an opt-in query enrichment.
+//! Where a file came from, over the socket: a client records it, then asks for it
+//! alone or with the hits of a query.
 #![cfg(not(miri))]
 #![expect(
     clippy::unwrap_used,
@@ -51,7 +51,6 @@ fn reindex(home: &Path, xdg_storage_home: &Path, run: &Path) {
     );
 }
 
-/// Start the daemon and return once it listens on `sock`.
 fn serve(home: &Path, xdg_storage_home: &Path, run: &Path, sock: &Path) -> KillOnDrop {
     let daemon = KillOnDrop(
         env_cmd(&["daemon"], home, xdg_storage_home, run)
@@ -84,8 +83,7 @@ fn register_created_then_query_origin() {
         note_path
     );
     assert!(send_daemon_request(&sock, &register).contains(r#""kind":"ok""#));
-    // A path no source holds is no file of this index, nor one reached
-    // through a symlink inside a source: the origin store refuses both.
+    // No source holds the first path, and the second leads out through a link.
     let outside = base.join("elsewhere/note.txt");
     std::fs::create_dir_all(base.join("elsewhere")).unwrap();
     std::fs::write(&outside, "elsewhere").unwrap();
@@ -171,8 +169,6 @@ fn cli_exposes_origin_commands() {
     );
 }
 
-/// A move keeps where the file came from, whatever is recorded at the name it
-/// takes, also after a rename nobody registered.
 #[test]
 fn registered_move_keeps_download_origin() {
     let base = scratch::scratch_dir("bs-origin-move");
@@ -209,7 +205,7 @@ fn registered_move_keeps_download_origin() {
         copied.display()
     );
     request("register_copy", &fields);
-    // As a download is recorded, which replaces no record of another kind.
+    // No request records a download, so the store is told it is one.
     let changed = rusqlite::Connection::open(data.join("big-search/origin.sqlite"))
         .unwrap()
         .execute(
@@ -234,9 +230,7 @@ fn registered_move_keeps_download_origin() {
     assert!(origin(&last).contains("web_download"), "{}", origin(&last));
 }
 
-/// Guards: privacy: what is recorded of where a file came from goes with the
-/// file: a new file under a deleted one's name has no origin, and a renamed
-/// file takes its own along. A save that deletes the original first keeps it.
+/// A new file under a deleted one's name must not show where the other came from.
 #[test]
 fn origin_leaves_with_its_file() {
     let base = scratch::scratch_dir("bs-origin-departures");
@@ -273,7 +267,7 @@ fn origin_leaves_with_its_file() {
         )
     };
     let has_origin = |name: &str| ask("origin", name).contains("app_created");
-    // The watches are placed once a change is indexed.
+    // The watches are in place once a change is indexed.
     std::fs::write(docs.join("watched.zip"), "").unwrap();
     assert!(daemon::settles(|| {
         !daemon::query_paths(&sock, "name", "watched", &home)

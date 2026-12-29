@@ -1,5 +1,5 @@
-//! A daemon that starts again: the saved folder list watched instead of a
-//! walk, and what changed while it was stopped caught up.
+//! A daemon that starts again: it watches the saved folders without a walk, and
+//! catches up with what changed while it was stopped.
 #![cfg(not(miri))]
 #![expect(
     clippy::unwrap_used,
@@ -18,9 +18,7 @@ use daemon::*;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// A restart watches the saved folders without walking: a file rewritten in
-/// place while the daemon was stopped changes no folder and waits for
-/// `rescan`.
+/// A file rewritten in place changes no folder, so it waits for `rescan`.
 #[test]
 fn restart_watches_without_walking() {
     let sandbox = Sandbox::new("bs-restart");
@@ -51,7 +49,6 @@ fn restart_watches_without_walking() {
     let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
-/// A folder created while the daemon was stopped is watched after a restart.
 #[test]
 fn folder_made_while_stopped_is_watched() {
     let sandbox = Sandbox::new("bs-new-folder");
@@ -69,9 +66,7 @@ fn folder_made_while_stopped_is_watched() {
     let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
-/// A file added while the daemon was stopped is found at the restart even
-/// when its folder's modification time was set back, as `cp -a` and
-/// `rsync -a` do.
+/// `cp -a` and `rsync -a` set the folder's modification time back.
 #[test]
 fn folder_time_set_back_caught_up() {
     let sandbox = Sandbox::new("bs-time-set-back");
@@ -90,8 +85,7 @@ fn folder_time_set_back_caught_up() {
     let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
-/// A saved folder replaced by a symlink is not watched through it, nor are the
-/// saved folders below it, and what the catalogue held under it leaves.
+/// inotify follows a link; the walk never does.
 #[test]
 fn symlinked_folder_left_alone() {
     let sandbox = Sandbox::new("bs-symlinked-folder");
@@ -122,8 +116,6 @@ fn symlinked_folder_left_alone() {
     let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
-/// A folder this user cannot read does not keep the next start walking, and
-/// once made readable it is indexed by the next start.
 #[test]
 fn unreadable_folder_keeps_the_record() {
     if scratch::runs_as_root() {
@@ -150,8 +142,7 @@ fn unreadable_folder_keeps_the_record() {
     let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
-/// A content index left empty at start, as a new analyzer leaves it, is filled
-/// again on a start that watches the saved folders.
+/// A new analyzer leaves the content index empty at a start.
 #[test]
 fn emptied_content_index_refilled() {
     let sandbox = Sandbox::new("bs-content-refilled");
@@ -186,8 +177,7 @@ fn emptied_content_index_refilled() {
     let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
-/// A folder renamed over a listed one with the same time and size (two empty
-/// folders) is watched and listed with its own inode.
+/// Two empty folders can have the same time and size, so the inode tells them apart.
 #[test]
 fn renamed_over_folder_relisted() {
     use std::os::unix::fs::MetadataExt;
@@ -228,8 +218,7 @@ fn renamed_over_folder_relisted() {
     let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
-/// A saved folder that cannot be read keeps its entries, at the next start and
-/// through a rescan: a failed lookup is no evidence that its files are gone.
+/// A failed lookup does not show that the files are gone.
 #[test]
 fn unreadable_saved_folder_keeps_entries() {
     if scratch::runs_as_root() {
@@ -255,8 +244,8 @@ fn unreadable_saved_folder_keeps_entries() {
     let daemon = sandbox.start();
     assert!(sandbox.await_idle(), "the start never finished");
     let recorded_while_unread = sandbox.run_recorded();
-    // A rescan cannot read it either: what it held stays, and a folder only
-    // this user cannot read does not keep the run from being recorded.
+    // A folder only this user cannot read does not keep the rescan's run from
+    // being recorded.
     assert!(command_accepted(&sandbox.sock, "rescan"));
     sandbox.await_docs_watched();
     let kept = sandbox.catalogued_size(&inside);
@@ -275,7 +264,6 @@ fn unreadable_saved_folder_keeps_entries() {
     );
     assert!(recorded_after_rescan, "the rescan did not record its run");
 
-    // Readable again: the folders below it are still watched.
     let _daemon = sandbox.start();
     assert!(sandbox.await_idle(), "the start never finished");
     std::fs::write(deep.join("arrived.txt"), "beta").unwrap();
@@ -296,7 +284,6 @@ impl Drop for Readable<'_> {
     }
 }
 
-/// A folder made readable while the daemon runs is watched and indexed.
 #[test]
 fn folder_made_readable_is_indexed() {
     if scratch::runs_as_root() {
@@ -324,8 +311,7 @@ fn folder_made_readable_is_indexed() {
     let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
-/// A removable source is walked at every start: it may have changed on
-/// another machine without moving its folder times.
+/// Another machine may have changed it without moving its folder times.
 #[test]
 fn removable_source_walks_at_start() {
     let sandbox = Sandbox::new("bs-removable");
@@ -357,8 +343,7 @@ fn removable_source_walks_at_start() {
     let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
-/// Guards: persisted data: a rebuild keeps what is recorded of an unplugged
-/// source, which no walk can read again until it is back.
+/// No walk can read the unplugged source until it is back.
 #[test]
 fn rebuild_keeps_unplugged_source() {
     let sandbox = Sandbox::new("bs-rebuild-unplugged");
@@ -409,8 +394,6 @@ fn rebuild_keeps_unplugged_source() {
     assert_eq!(content_hits("zebra"), 1);
 }
 
-/// A source removed from the settings leaves the index and the saved folder
-/// list at the next start.
 #[test]
 fn removed_source_leaves_on_restart() {
     let sandbox = Sandbox::new("bs-removed-source");
@@ -446,8 +429,7 @@ fn removed_source_leaves_on_restart() {
     let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
-/// The catch-up compares the direct entries of a changed folder; a watched
-/// folder among them is not walked, since it has a pass of its own.
+/// A watched folder has a pass of its own, so its parent's does not walk it.
 #[test]
 fn catch_up_skips_watched_subtrees() {
     let sandbox = Sandbox::new("bs-catch-up-depth");
@@ -474,16 +456,13 @@ fn catch_up_skips_watched_subtrees() {
     let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
-/// A folder another one took the place of while the daemon was stopped leaves
-/// no entry of the old one behind.
 #[test]
 fn swapped_folder_leaves_no_ghosts() {
     let sandbox = Sandbox::new("bs-swapped-folder");
     let proj = sandbox.docs.join("proj");
     std::fs::create_dir_all(proj.join("sub")).unwrap();
     std::fs::write(proj.join("sub/ghost.txt"), "alpha").unwrap();
-    // Older than the first start, like a restored tree: only the renamed
-    // folder's own time moves.
+    // Older than the first start: only the renamed folder's own time moves.
     let fresh = sandbox.docs.join("proj.new");
     std::fs::create_dir_all(fresh.join("sub")).unwrap();
     std::fs::write(fresh.join("sub/fresh.txt"), "beta").unwrap();
@@ -508,8 +487,7 @@ fn swapped_folder_leaves_no_ghosts() {
     let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
-/// A source inside a dot-folder keeps its files across a restart: only what
-/// is hidden below the source is out of scope.
+/// Only what is hidden below the source is out of scope.
 #[test]
 fn hidden_source_keeps_its_files() {
     let sandbox = Sandbox::new("bs-hidden-source");
@@ -537,8 +515,6 @@ fn hidden_source_keeps_its_files() {
     let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
-/// A change to the global git ignore file makes the next start walk, and the
-/// start's catch-up honors it as the walk does.
 #[test]
 fn global_git_ignore_change_walks() {
     let sandbox = Sandbox::new("bs-git-excludes");
@@ -566,8 +542,6 @@ fn global_git_ignore_change_walks() {
     let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
-/// A saved folder replaced by a file while the daemon was stopped leaves with
-/// what it held, and the file is indexed.
 #[test]
 fn folder_turned_file_leaves_no_ghosts() {
     let sandbox = Sandbox::new("bs-folder-to-file");
@@ -595,8 +569,7 @@ fn folder_turned_file_leaves_no_ghosts() {
     let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
-/// A source folder made anew while the daemon was stopped is walked: nothing
-/// of the old one stays, and the root itself is never a catalogue entry.
+/// The root itself is never a catalogue entry.
 #[test]
 fn recreated_root_leaves_no_ghosts() {
     let sandbox = Sandbox::new("bs-recreated-root");
@@ -620,8 +593,7 @@ fn recreated_root_leaves_no_ghosts() {
     let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
-/// A folder listed but not catalogued, as a kill between the two saves leaves
-/// it, is walked whole by the next start's catch-up.
+/// A kill between the two saves leaves a folder listed but not catalogued.
 #[test]
 fn listed_uncataloged_folder_is_walked() {
     let sandbox = Sandbox::new("bs-listed-only");
@@ -647,8 +619,6 @@ fn listed_uncataloged_folder_is_walked() {
     let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
-/// Guards: privacy refusal: a start reads the browsers' download lists only
-/// once `[origin] browser_history` is on in the configuration file.
 #[test]
 fn browser_downloads_read_when_allowed() {
     let sandbox = Sandbox::new("bs-browser-history");
@@ -697,9 +667,7 @@ fn browser_downloads_read_when_allowed() {
     let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
-/// Guards: recovery: a state database that cannot be opened, as on a full disk,
-/// costs the start and not the name index, which would answer nothing until a
-/// walk filled it again.
+/// A database that cannot be opened, as on a full disk, must not cost the names.
 #[test]
 fn unopenable_catalogue_keeps_names() {
     let sandbox = Sandbox::new("bs-restart-unopenable");
@@ -726,8 +694,6 @@ fn unopenable_catalogue_keeps_names() {
     assert_eq!(sandbox.name_hits("first"), 1);
 }
 
-/// The start replaces the database, and the run it records in the new one
-/// spares the next start the walk.
 #[test]
 fn damaged_catalogue_rebuilds_names() {
     use std::os::unix::fs::FileExt;
@@ -746,7 +712,7 @@ fn damaged_catalogue_rebuilds_names() {
                 |row| row.get(0),
             )
             .unwrap();
-        // The last connection leaves no log behind.
+        // Closed last, a connection leaves no log behind.
         connection.close().unwrap();
         let page = if damage == "header" {
             0
@@ -760,7 +726,7 @@ fn damaged_catalogue_rebuilds_names() {
             .write_all_at(&[b'x'; 4096], u64::from(page) * 4096)
             .unwrap();
         if damage == "rows" {
-            // Met by the walk, which ends this run; the next start checks.
+            // The walk meets the damage and ends this run; the next start checks.
             let failed = sandbox
                 .command(&["daemon"])
                 .env("BIG_SEARCH_FAILURE_WAIT_MS", "0")
@@ -779,8 +745,7 @@ fn damaged_catalogue_rebuilds_names() {
     }
 }
 
-/// After a downgrade the versions and origins a later release wrote are left
-/// as they are, and the commands that read them say why they show none.
+/// As a downgrade finds the stores of a later release.
 #[test]
 fn newer_stores_left_untouched() {
     let sandbox = Sandbox::new("bs-restart-newer");

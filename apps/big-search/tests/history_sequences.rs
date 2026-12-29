@@ -1,17 +1,11 @@
-//! Random sequences of what happens to documents (saves the service hears or
-//! misses, moves of documents and folders, links left in a folder's place or
-//! to a document, deletions, forgets, restores), with the service running or
-//! stopped between steps and its pass over the catalogue taking documents in
-//! any order, checked after each step against what the versions store
-//! promises: a forget leaves nothing seen through the path, no object
-//! outlives its version, a parked row never gets a path back, the versions
-//! listed for a document were taken of it or of a document that is gone, a
-//! living document keeps a version once it had one until it is forgotten,
-//! and one whose every change was heard keeps them all at its path.
+//! Random saves, moves, links, deletions, forgets and restores, with the service
+//! running or stopped, checked after each step against what the versions store
+//! promises: a forget leaves nothing behind, no object outlives its version, a
+//! parked row never gets a path back, a document lists versions of itself or of
+//! one that is gone, and a living document keeps a version once it had one.
 //!
-//! `HISTORY_SEQUENCES_SEED=N` runs only sequence N, as a failure names it.
-//! Its own process, for the reasons `history_store.rs` gives, and like it,
-//! unsupported on a disk that cannot share blocks.
+//! `HISTORY_SEQUENCES_SEED=N` runs only sequence N, as a failure names it. It needs
+//! a process of its own and a disk that shares blocks, as `history_store.rs` does.
 #![cfg(not(miri))]
 
 use std::collections::hash_map::Entry;
@@ -61,11 +55,10 @@ impl Rng {
 struct Tree {
     documents: Vec<PathBuf>,
     folders: Vec<PathBuf>,
-    /// Each link to a folder, with the folder it leads to.
+    /// The link, then the folder it leads to.
     links: Vec<(PathBuf, PathBuf)>,
-    /// Each link to a document, with the document it leads to.
+    /// The link, then the document it leads to.
     document_links: Vec<(PathBuf, PathBuf)>,
-    /// Links that lead nowhere.
     dangling: Vec<PathBuf>,
 }
 
@@ -93,8 +86,8 @@ fn survey(folder: &Path, tree: &mut Tree) {
     }
 }
 
-/// `(fs, ino, born)` as the store records a file: the filesystem is its
-/// `f_fsid` (`statvfs(3)`), or the device number where it reports none.
+/// `(fs, ino, born)` as the store records a file: `fs` is its `f_fsid`
+/// (statvfs(3)), or the device number where that is zero.
 #[expect(
     clippy::disallowed_methods,
     reason = "an oracle apart from the store's own identity"
@@ -123,7 +116,6 @@ fn identity(path: &Path) -> (i64, i64, Option<i64>) {
     )
 }
 
-/// The ids of the rows recorded for the file with this identity.
 fn rows_of(conn: &Connection, (fs, ino, born): (i64, i64, Option<i64>)) -> Vec<i64> {
     conn.prepare(
         "SELECT id FROM files
@@ -136,7 +128,6 @@ fn rows_of(conn: &Connection, (fs, ino, born): (i64, i64, Option<i64>)) -> Vec<i
     .collect()
 }
 
-/// The ids of the parked rows taken from `path`.
 fn parked_from(conn: &Connection, path: &Path) -> Vec<i64> {
     conn.prepare("SELECT id FROM files WHERE parked_from = ?1")
         .expect("prepare")
@@ -162,7 +153,7 @@ fn has_row(conn: &Connection, id: i64) -> bool {
         .is_ok()
 }
 
-/// The objects of every version, or of row `id`'s.
+/// The objects of row `id`, or of every version.
 fn objects(conn: &Connection, id: Option<i64>) -> Vec<String> {
     conn.prepare("SELECT object FROM versions WHERE ?1 IS NULL OR file_id = ?1")
         .expect("prepare")
@@ -172,7 +163,7 @@ fn objects(conn: &Connection, id: Option<i64>) -> Vec<String> {
         .collect()
 }
 
-/// Every key the store holds.
+/// Every path the store keys a row by.
 fn keys(conn: &Connection) -> Vec<PathBuf> {
     conn.prepare("SELECT current_path FROM files WHERE current_path IS NOT NULL")
         .expect("prepare")
@@ -182,7 +173,6 @@ fn keys(conn: &Connection) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The ids of the parked rows.
 fn parked(conn: &Connection) -> Vec<i64> {
     conn.prepare("SELECT id FROM files WHERE current_path IS NULL")
         .expect("prepare")
@@ -192,8 +182,7 @@ fn parked(conn: &Connection) -> Vec<i64> {
         .collect()
 }
 
-/// The service as it starts: its store opened and the paths it keeps
-/// checked before anything it hears.
+/// The service as it starts: it checks the paths it keeps before it hears anything.
 fn started() -> SharedHistory {
     let history = SharedHistory::new(History::open(&big_search_config::FileHistory::default()));
     check_kept_paths(&history).expect("check the kept paths");
@@ -208,8 +197,8 @@ struct World {
     rng: Rng,
     trace: String,
     step: usize,
-    /// Each document's lineage, by its path: a number given when it is
-    /// created, kept through saves, restores and moves.
+    /// The lineage of the document at each path: a number given when it is
+    /// created and kept through saves, restores and moves.
     lineage: HashMap<PathBuf, u32>,
     lineages: u32,
     /// The lineage of the document each object was taken of.
@@ -221,11 +210,11 @@ struct World {
     scattered: HashSet<u32>,
     /// Rows seen parked, which no step may key again.
     parked: HashSet<i64>,
-    /// Writes so far, which sets each write's length: no two states of
-    /// different writes look alike to the catalogue's `(mtime, size)`.
+    /// Sets the length of each write, so no two states look alike to the
+    /// catalogue, which compares time and size.
     writes: usize,
-    /// Documents the pass after a start has yet to reach. Requests are
-    /// served meanwhile, as the service serves them.
+    /// Documents the pass after a start has yet to reach; requests are served
+    /// meanwhile.
     catch_up: Vec<PathBuf>,
 }
 
@@ -262,8 +251,7 @@ impl World {
         }
     }
 
-    /// Start a sequence from an empty store and a documents folder holding
-    /// one kept document.
+    /// Start a sequence with an empty store and one kept document.
     fn reset(&mut self, seed: u64) {
         self.history = None;
         std::fs::remove_dir_all(&self.docs).expect("empty the documents folder");
@@ -302,8 +290,8 @@ impl World {
         self.lineage.values().any(|&living| living == lineage)
     }
 
-    /// Give the lineage of `from` and everything below it to `to`.
-    /// Unheard while the service is stopped, so the lineages moved scatter.
+    /// Move the lineages at and below `from` to `to`. A stopped service does not
+    /// hear the move, so they scatter.
     fn carry(&mut self, from: &Path, to: &Path) {
         let moved: Vec<PathBuf> = self
             .lineage
@@ -325,8 +313,8 @@ impl World {
         self.lineage.retain(|path, _| !path.starts_with(folder));
     }
 
-    /// A path the person could use for `document`: its own, one through a
-    /// link that leads to a folder above it, or a link to it.
+    /// A path a person could use for `document`: its own, one through a linked
+    /// folder, or a link to it.
     fn spelling(&mut self, tree: &Tree, document: &Path) -> PathBuf {
         let mut spellings = vec![document.to_path_buf()];
         for (link, target) in &tree.links {
@@ -344,8 +332,7 @@ impl World {
             .expect("at least the document itself")
     }
 
-    /// A folder something can be created in: the documents folder, or one
-    /// below it, at most two deep.
+    /// The documents folder or one below it, at most two deep.
     fn parent(&mut self, tree: &Tree) -> PathBuf {
         let mut parents = vec![self.docs.clone()];
         parents.extend(
@@ -364,16 +351,16 @@ impl World {
 
     fn write(&mut self, path: &Path) {
         self.writes += 1;
-        // What document editors do: a temporary file renamed over the
-        // original, so every save is a new inode.
+        // As document editors save: a temporary file renamed over the original, so
+        // every save is a new inode.
         let temporary = path.with_extension("tmp-save");
         let contents = format!("write {} {}", self.writes, ".".repeat(self.writes));
         std::fs::write(&temporary, contents).expect("write the temporary file");
         std::fs::rename(&temporary, path).expect("rename over the document");
     }
 
-    /// Note the objects kept since the last call as taken of the document
-    /// at `path`.
+    /// Record the objects kept since the last call as taken of the document at
+    /// `path`.
     fn attribute(&mut self, path: &Path) {
         let lineage = *self.lineage.get(path).expect("a living document");
         for object in objects(&self.store, None) {
@@ -384,7 +371,7 @@ impl World {
         }
     }
 
-    /// The lineages some version in the store was taken of.
+    /// The lineages with a version in the store.
     fn lineages_kept(&self) -> HashSet<u32> {
         objects(&self.store, None)
             .iter()
@@ -392,8 +379,7 @@ impl World {
             .collect()
     }
 
-    /// What the watcher's save leads to while the service runs: the row at
-    /// the path settled at once, the version kept once the file is quiet.
+    /// A save, which the service hears only while it runs.
     fn saved(&mut self, path: &Path) {
         if let Some(history) = &self.history {
             history.note_change(path).expect("note the change");
@@ -404,7 +390,7 @@ impl World {
         }
     }
 
-    /// A deletion the watcher hears while the service runs.
+    /// A deletion, which the service hears only while it runs.
     fn deleted(&mut self, path: &Path) {
         if let Some(history) = &self.history {
             history
@@ -458,8 +444,8 @@ impl World {
         }
     }
 
-    /// A path for a document: half the time one the store keeps rows under,
-    /// where an arriving document meets them.
+    /// Half the time a path the store keys a row by, where an arriving document
+    /// meets that row.
     fn document_path(&mut self, tree: &Tree) -> PathBuf {
         let kept: Vec<PathBuf> = keys(&self.store)
             .into_iter()
@@ -490,7 +476,6 @@ impl World {
         self.saved(&path);
     }
 
-    /// A save of a document, heard by the service or not.
     fn save(&mut self, tree: &Tree, heard: bool) {
         let Some(document) = self.rng.pick(&tree.documents) else {
             return;
@@ -580,7 +565,6 @@ impl World {
         std::os::unix::fs::symlink(&target, &replaced).expect("link in its place");
     }
 
-    /// A link to a document, under a document's name.
     fn link_document(&mut self, tree: &Tree) {
         let Some(target) = self.rng.pick(&tree.documents) else {
             return;
@@ -595,8 +579,6 @@ impl World {
         std::os::unix::fs::symlink(&target, &link).expect("link a document");
     }
 
-    /// `mv` of a document, over another one or not, within its folder or
-    /// to another.
     fn rename_document(&mut self, tree: &Tree) {
         let Some(from) = self.rng.pick(&tree.documents) else {
             return;
@@ -605,8 +587,8 @@ impl World {
         self.rename(&from, &to);
     }
 
-    /// Two documents trading names through a third, as a person swaps them:
-    /// each lands where the other's rows are.
+    /// Two documents trade names through a third, so each lands where the
+    /// other's rows are.
     fn swap_documents(&mut self, tree: &Tree) {
         let (Some(first), Some(second)) = (
             self.rng.pick(&tree.documents),
@@ -624,14 +606,14 @@ impl World {
         }
     }
 
-    /// `mv from to` of a document, onto a document or not; whether it moved.
+    /// Rename a document, onto another or not; whether it moved.
     fn rename(&mut self, from: &Path, to: &Path) -> bool {
         if to == from || std::fs::symlink_metadata(to).is_ok_and(|metadata| !metadata.is_file()) {
             return false;
         }
         self.note(&format!("mv {} {}", from.display(), to.display()));
-        // With nothing there, the row at the destination is a deleted
-        // document's, which no other document with a row takes over.
+        // With nothing there, the row at the destination is a deleted document's,
+        // which no document with a row of its own takes over.
         let left = row_at(&self.store, to).filter(|_| {
             self.history.is_some()
                 && std::fs::symlink_metadata(to).is_err()
@@ -658,10 +640,8 @@ impl World {
         true
     }
 
-    /// A forget request, as the service answers it, through a living
-    /// document's spelling, a key the store holds or a dangling link: every
-    /// row kept under the path as spelled or where it leads, parked from
-    /// either, or recorded for the file where it leads.
+    /// A forget erases every row kept under the path as spelled or where it leads,
+    /// parked from either, or recorded for the file it leads to.
     fn forget(&mut self, tree: &Tree) {
         if self.history.is_none() {
             return;
@@ -728,8 +708,8 @@ impl World {
         }
     }
 
-    /// What a forget names: a living document as the person could spell it,
-    /// a key the store holds, or a dangling link.
+    /// A living document as a person could spell it, a path the store keys a row
+    /// by, or a dangling link.
     fn forget_target(&mut self, tree: &Tree) -> Option<PathBuf> {
         let mut targets: Vec<PathBuf> = tree
             .documents
@@ -749,8 +729,8 @@ impl World {
         Some(normalized_client_path(&spelled).expect("absolute"))
     }
 
-    /// The file manager's restore: keep the state now through the spelling it
-    /// was given, write the oldest version back, and the watcher's save.
+    /// As the file manager restores: keep the state through the spelling it was
+    /// given, write the oldest version back, and have that save heard.
     fn restore(&mut self, tree: &Tree) {
         let Some(document) = self.rng.pick(&tree.documents) else {
             return;
@@ -781,12 +761,11 @@ impl World {
         }
     }
 
-    /// Stop the service, or start it with the pass over the catalogue that
-    /// keeps what changed while it was stopped, in no particular order and
-    /// with requests served meanwhile.
+    /// Stop the service, or start it with its pass over the catalogue, which
+    /// reaches the documents in any order.
     fn stop_or_start(&mut self, tree: &Tree) {
         if self.history.is_some() {
-            // The pass takes seconds; nobody stops the service that soon.
+            // The pass takes seconds, so in use it ends before a stop.
             self.catch_up_on(usize::MAX);
             self.check();
             self.history = None;
@@ -799,8 +778,8 @@ impl World {
         self.history = Some(started());
     }
 
-    /// Up to `documents` more of the pass after a start: each document still
-    /// there whose newest version is not its state now is saved.
+    /// Take up to `documents` more of the pass after a start, which saves each
+    /// document whose state no version holds.
     fn catch_up_on(&mut self, documents: usize) {
         for _ in 0..documents {
             let Some(document) = self.catch_up.pop() else {
@@ -834,8 +813,8 @@ impl World {
         self.check_parked();
     }
 
-    /// The model tracks the documents on disk, and the objects on disk are
-    /// those versions name.
+    /// The model tracks the documents on disk, and the versions name the objects
+    /// on disk.
     fn check_store(&self, documents: &[PathBuf]) {
         let conn = &self.store;
         let mut modeled: Vec<&PathBuf> = self.lineage.keys().collect();
@@ -863,9 +842,8 @@ impl World {
         }
     }
 
-    /// Each living document that had a version since its last forget still
-    /// has one in the store, and one whose every change was heard has each
-    /// of its versions in the row at its path.
+    /// A living document keeps a version until a forget, and one whose every
+    /// change was heard keeps all of them in the row at its path.
     fn check_preserved(&self, documents: &[PathBuf]) {
         let in_store = self.lineages_kept();
         for document in documents {
@@ -891,8 +869,8 @@ impl World {
         }
     }
 
-    /// No row seen parked has a path again. An erased row's id may be
-    /// given to a new row, and a forget erases in a step of its own.
+    /// No parked row has a path again. An erased row's id may go to a new row, so
+    /// the ids that left the store are dropped first.
     fn check_parked(&mut self) {
         let now: HashSet<i64> = parked(&self.store).into_iter().collect();
         self.parked.retain(|id| has_row(&self.store, *id));
@@ -902,8 +880,7 @@ impl World {
         self.parked.extend(now);
     }
 
-    /// The versions listed for each document were taken of it, or of a
-    /// document that is gone.
+    /// A document lists versions of itself, or of one that is gone.
     fn check_lineage(&self, documents: &[PathBuf]) {
         let Some(history) = &self.history else {
             return;
