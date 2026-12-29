@@ -290,7 +290,14 @@ impl Connection {
         // system calls for one reply on a bare socket.
         let mut out = std::io::BufWriter::new(stream);
         let mut line = Vec::new();
-        while read_capped_line(&mut reader, &mut line)? > 0 {
+        loop {
+            match read_capped_line(&mut reader, &mut line) {
+                Ok(0) => break,
+                Ok(_) => {}
+                // The client stayed idle for the whole read timeout.
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock && line.is_empty() => break,
+                Err(error) => return Err(error.into()),
+            }
             let request_text = String::from_utf8_lossy(&line);
             let request_text = request_text.trim();
             if request_text.is_empty() {
@@ -314,7 +321,10 @@ impl Connection {
         match body {
             RequestBody::Query(request) => self.query(&request),
             RequestBody::Origin(request) => {
-                match self.origins.provenance_of(Path::new(&request.path)) {
+                let Some(path) = sources::normalized_client_path(Path::new(&request.path)) else {
+                    return outside_sources(&request.path, "is relative or holds ..");
+                };
+                match self.origins.provenance_of(&path) {
                     Ok(origin) => Reply::Origin {
                         v: PROTOCOL_VERSION,
                         origin,
@@ -451,7 +461,7 @@ fn versions_reply(history: &SharedHistory, request: PathRequest) -> Reply {
         Ok(versions) => versions,
         Err(e) => return failure(format!("versions: {e:#}")),
     };
-    let versions = versions
+    let versions: Vec<FileVersion> = versions
         .into_iter()
         .map(|version| FileVersion {
             id: version.id,
@@ -462,14 +472,20 @@ fn versions_reply(history: &SharedHistory, request: PathRequest) -> Reply {
             was_named: version.was_named,
         })
         .collect();
+    // Read before the lock: a `stat` on a network mount that stopped answering would
+    // hold it.
+    let file = spellings
+        .get(1)
+        .and_then(|resolved| std::fs::symlink_metadata(resolved).ok());
     let store = history.lock();
+    // Clients show the reason in place of the list.
+    let unavailable = store
+        .unavailable_for(file.as_ref())
+        .filter(|_| versions.is_empty());
     Reply::Versions {
         v: PROTOCOL_VERSION,
         versions,
-        unavailable: match store.support() {
-            crate::history::Support::Unavailable(reason) => reason.as_str().to_string(),
-            _ => String::new(),
-        },
+        unavailable: unavailable.map_or_else(String::new, |reason| reason.as_str().to_string()),
         paused_for_space: store.is_paused_for_space(),
     }
 }
@@ -570,6 +586,9 @@ fn daemon_capabilities(content_index: &IndexReader) -> Vec<String> {
 fn register_origin(f: impl FnOnce(&origin::OriginWriter) -> Result<()>) -> Reply {
     match origin::OriginWriter::open(paths::origin_db_path()).and_then(|writer| f(&writer)) {
         Ok(()) => ok(),
+        Err(e) if e.is::<sources::OutsideSources>() => {
+            refusal(ErrorCode::OutsideSources, e.to_string())
+        }
         Err(e) => failure(format!("origin registration failed: {e:#}")),
     }
 }

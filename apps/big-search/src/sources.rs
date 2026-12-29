@@ -125,6 +125,22 @@ impl Sources {
     }
 }
 
+/// The refusal of a client's path that is relative, holds `..` or must be in a source and
+/// is in none.
+#[derive(Debug)]
+pub(crate) struct OutsideSources {
+    pub(crate) path: PathBuf,
+    pub(crate) why: &'static str,
+}
+
+impl std::fmt::Display for OutsideSources {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}", self.path.display(), self.why)
+    }
+}
+
+impl std::error::Error for OutsideSources {}
+
 /// The sources, resolved once per process.
 pub fn configured() -> &'static Sources {
     static SOURCES: OnceLock<Sources> = OnceLock::new();

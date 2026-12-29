@@ -256,8 +256,8 @@ fn spawn_history_worker(
     Option<Sender<crate::history::HistoryEvent>>,
     Option<std::thread::JoinHandle<()>>,
 ) {
-    let support = history.lock().support();
-    if let crate::history::Support::Unavailable(reason) = support {
+    let unavailable = history.lock().unavailable();
+    if let Some(reason) = unavailable {
         if reason != crate::history::Unavailable::Disabled {
             // allow-noisy-log: once per start, why versions are not kept
             log::info!("earlier versions are not kept here: {}", reason.as_str());

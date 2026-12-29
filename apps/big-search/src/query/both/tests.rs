@@ -66,7 +66,7 @@ fn both_keeps_relevance_inside_each_band() {
     let tier = |hit: &Hit| match hit.match_kind {
         MatchKind::Both => 0,
         MatchKind::Name => 1,
-        MatchKind::Body => 2,
+        MatchKind::Body | MatchKind::Unknown => 2,
     };
     let tiers: Vec<u8> = hits.iter().map(tier).collect();
     assert!(

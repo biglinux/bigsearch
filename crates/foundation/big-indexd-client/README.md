@@ -86,6 +86,8 @@ What a daemon answers beyond the first `v` 2 is in the `capabilities` of
   line when unset, and the daemon names it in `capabilities`: an older daemon
   ignores the field (`filter.kind`, `KIND_FILTER`), so a client asks only a
   daemon that lists it.
+- A new value of `match_kind` or `unavailable`, or a new error `code`, keeps `v`:
+  an older client reads the first two as `Unknown` and the code as `Failed`.
 - Anything else (a field renamed, removed or given another meaning) raises `v`.
 
 ### What the client promises the daemon

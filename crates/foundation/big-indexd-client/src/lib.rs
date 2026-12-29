@@ -115,6 +115,9 @@ pub enum MatchKind {
     Body,
     /// The name and the content.
     Both,
+    /// One this client does not know, from a newer daemon.
+    #[serde(other)]
+    Unknown,
 }
 
 /// One search result, with the metadata a client would otherwise read from the disk.
@@ -481,8 +484,8 @@ pub enum Reply {
         v: u32,
         /// The versions kept, newest first.
         versions: Vec<FileVersion>,
-        /// Why this machine keeps no versions, a word of [`Unavailable::as_str`]; empty
-        /// when it keeps them.
+        /// Why none is kept of this document, a word of [`Unavailable::as_str`]; empty
+        /// when they are kept, and beside any version.
         #[serde(default)]
         unavailable: String,
         /// The disk is too full, so new versions are not kept.
@@ -512,12 +515,13 @@ pub enum ErrorCode {
     Failed,
 }
 
-/// Why a machine keeps no earlier versions of documents.
+/// Why no earlier versions of a document are kept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unavailable {
     /// The person turned it off.
     Disabled,
-    /// The filesystem cannot share blocks: ext4, FAT, a network folder.
+    /// The filesystem cannot share blocks (ext4, FAT, a network folder), or is another
+    /// than the one that holds the versions.
     NoReflink,
     /// The kernel does not share blocks across mount points, as Linux does from 5.18:
     /// the service sees the home folder and its own data folder as two mounts.
@@ -570,7 +574,7 @@ impl Unavailable {
 pub struct VersionsAnswer {
     /// The versions kept, newest first.
     pub versions: Vec<FileVersion>,
-    /// Why nothing is kept on this machine. `None` when versions are kept.
+    /// Why none is kept. `None` when they are kept, and beside any version.
     pub unavailable: Option<Unavailable>,
     /// The disk is too full, so new versions are not kept.
     pub paused_for_space: bool,
@@ -821,6 +825,7 @@ mod tests {
             ("name", MatchKind::Name),
             ("body", MatchKind::Body),
             ("both", MatchKind::Both),
+            ("from_a_later_daemon", MatchKind::Unknown),
         ] {
             let hit = format!(r#"{{"path":"/a/b.txt","name":"b.txt","match_kind":"{wire}"}}"#);
             assert_eq!(

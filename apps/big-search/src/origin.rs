@@ -6,6 +6,7 @@
 //! the records of files renamed or deleted. The browsers' own lists are read in
 //! `browser_downloads`.
 use crate::epoch::now_secs;
+use crate::sources::OutsideSources;
 use crate::sqlite;
 use anyhow::{Context, Result};
 use big_indexd_client::{Hit, OriginProvenance, OriginSummary};
@@ -412,7 +413,13 @@ impl OriginReader {
         if !settings().enabled {
             return Ok(None);
         }
-        let record = self.with_connection(|conn| select_record(conn, &path_key(path)))?;
+        // The file is looked at only inside a source. Elsewhere its record, of a source
+        // that is gone, is found by name.
+        let resolved = crate::sources::configured().resolved_client_path(path);
+        let record = self.with_connection(|conn| match resolved {
+            Some(path) => select_record(conn, &path_key(&path)),
+            None => select_by_path(conn, &path_key(path)),
+        })?;
         Ok(record.flatten().map(OriginRecord::into_provenance))
     }
 
@@ -697,14 +704,18 @@ const RECORD_COLUMNS: &str = "path, fs, ino, kind, confidence, source_app, \
      source_path, source_device_id, source_device_label, source_domain, \
      first_seen_at, updated_at, born";
 
+fn select_by_path(conn: &Connection, path: &str) -> Result<Option<OriginRecord>> {
+    conn.query_row(
+        &format!("SELECT {RECORD_COLUMNS} FROM file_origin WHERE path = ?1"),
+        params![path],
+        row_to_record,
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
 fn select_record(conn: &Connection, path: &str) -> Result<Option<OriginRecord>> {
-    let by_path = conn
-        .query_row(
-            &format!("SELECT {RECORD_COLUMNS} FROM file_origin WHERE path = ?1"),
-            params![path],
-            row_to_record,
-        )
-        .optional()?;
+    let by_path = select_by_path(conn, path)?;
     if by_path.is_some() {
         return Ok(by_path);
     }
@@ -844,14 +855,12 @@ fn parse_confidence(confidence: u8) -> OriginConfidence {
 
 /// The path as the catalogue keys it, symlinks resolved; refused outside the
 /// sources.
-fn key_under_source(path: &Path) -> Result<PathBuf> {
+fn key_under_source(path: &Path) -> Result<PathBuf, OutsideSources> {
     crate::sources::configured()
         .resolved_client_path(path)
-        .with_context(|| {
-            format!(
-                "origin path is relative, holds .. or is outside the configured sources: {}",
-                path.display()
-            )
+        .ok_or_else(|| OutsideSources {
+            path: path.to_path_buf(),
+            why: "is not in a searched folder",
         })
 }
 
@@ -871,10 +880,13 @@ fn web_download(path: &Path, domain: &str, downloaded_at: i64) -> Result<OriginR
 
 /// The key of the file another one came from, which may be outside the sources;
 /// spelled as its row would be, so a move finds it.
-fn spelled_source(path: &Path) -> Result<PathBuf> {
+fn spelled_source(path: &Path) -> Result<PathBuf, OutsideSources> {
     crate::sources::configured()
         .client_row_key(path)
-        .with_context(|| format!("origin source is relative or holds ..: {}", path.display()))
+        .ok_or_else(|| OutsideSources {
+            path: path.to_path_buf(),
+            why: "is relative or holds ..",
+        })
 }
 
 fn app_label(app_id: Option<&str>) -> String {

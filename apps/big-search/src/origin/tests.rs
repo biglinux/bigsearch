@@ -1,12 +1,9 @@
 use super::*;
 
-fn temporary_origin_path(label: &str) -> PathBuf {
-    let dir = crate::test_env::scratch_dir(&format!(
-        "bs-origin-{label}-{}-{}",
-        std::process::id(),
-        now_secs()
-    ));
-    dir.join("origin.sqlite")
+fn temporary_origin_path(label: &str) -> (crate::test_env::ScratchDir, PathBuf) {
+    let dir = crate::test_env::scratch_dir(&format!("bs-origin-{label}"));
+    let db = dir.join("origin.sqlite");
+    (dir, db)
 }
 
 fn set_format(conn: &Connection, version: &str) {
@@ -19,7 +16,7 @@ fn set_format(conn: &Connection, version: &str) {
 
 #[test]
 fn newer_format_left_untouched() {
-    let db = temporary_origin_path("newer");
+    let (_dir, db) = temporary_origin_path("newer");
     let conn = open_writer(&db).unwrap();
     set_format(&conn, "99");
     drop(conn);
@@ -35,13 +32,12 @@ fn newer_format_left_untouched() {
         assert!(reason.contains("format 99"), "{reason}");
     }
     assert_eq!(std::fs::read(&db).unwrap(), before);
-    let _ = std::fs::remove_dir_all(db.parent().unwrap());
 }
 
 /// The watcher can lose the CPU in the middle of a transaction.
 #[test]
 fn writer_waits_for_open_transaction() {
-    let db = temporary_origin_path("busy");
+    let (_dir, db) = temporary_origin_path("busy");
     drop(OriginWriter::open(db.clone()).unwrap());
     let holder = open_writer(&db).unwrap();
     holder.execute_batch("BEGIN IMMEDIATE").unwrap();
@@ -52,14 +48,13 @@ fn writer_waits_for_open_transaction() {
     let writer = open_writer(&db).unwrap();
     record(&writer, Path::new("/waited"), 1, "waited", 0);
     release.join().unwrap();
-    let _ = std::fs::remove_dir_all(db.parent().unwrap());
 }
 
 /// The first release ran `ANALYZE` on a small store; the statistics must go for a
 /// connection already open too.
 #[test]
 fn upgrade_drops_statistics() {
-    let db = temporary_origin_path("statistics");
+    let (_dir, db) = temporary_origin_path("statistics");
     let insert = "INSERT INTO file_origin(path, fs, ino, kind, confidence, label,
                                           first_seen_at, updated_at)
                   VALUES (?1, 1, ?2, 'downloaded', 1, 'x', 0, 0)";
@@ -95,12 +90,11 @@ fn upgrade_drops_statistics() {
         let plan = plan(conn);
         assert!(plan.contains("idx_file_origin_fs_ino"), "{plan}");
     }
-    let _ = std::fs::remove_dir_all(db.parent().unwrap());
 }
 
 #[test]
 fn forget_all_empties_the_database() {
-    let db = temporary_origin_path("forget");
+    let (_dir, db) = temporary_origin_path("forget");
     let conn = open_writer(&db).unwrap();
     conn.execute(
         "INSERT INTO file_origin(path, kind, confidence, label, first_seen_at, updated_at)
@@ -113,12 +107,11 @@ fn forget_all_empties_the_database() {
         .query_row("SELECT count(*) FROM file_origin", [], |row| row.get(0))
         .unwrap();
     assert_eq!(left, 0);
-    let _ = std::fs::remove_dir_all(db.parent().unwrap());
 }
 
 #[test]
 fn fresh_store_has_no_origin() {
-    let db = temporary_origin_path("schema");
+    let (_dir, db) = temporary_origin_path("schema");
     let _writer = OriginWriter::open(db.clone()).unwrap();
     assert!(
         OriginReader::new(db.clone())
@@ -127,14 +120,13 @@ fn fresh_store_has_no_origin() {
             .is_none()
     );
     assert!(db.exists());
-    let _ = std::fs::remove_dir_all(db.parent().unwrap());
 }
 
 /// The browser's list names a path, not a file: another file may have taken a
 /// deleted download's name.
 #[test]
 fn a_download_never_replaces_another_origin() {
-    let db = temporary_origin_path("kinds");
+    let (_dir, db) = temporary_origin_path("kinds");
     let conn = open_writer(&db).unwrap();
     let record = |kind, domain: Option<&str>| OriginRecord {
         path: "/d/report.pdf".to_string(),
@@ -160,12 +152,11 @@ fn a_download_never_replaces_another_origin() {
     upsert_record(&conn, &record(OriginKind::WebDownload, Some("c.example"))).unwrap();
     assert_eq!(stored().kind, OriginKind::AppCreated);
     assert_eq!(stored().source_domain, None);
-    let _ = std::fs::remove_dir_all(db.parent().unwrap());
 }
 
 #[test]
 fn label_built_on_read() {
-    let db = temporary_origin_path("label");
+    let (_dir, db) = temporary_origin_path("label");
     let conn = open_writer(&db).unwrap();
     let record = OriginRecord {
         path: "/d/copy.pdf".to_string(),
@@ -189,13 +180,12 @@ fn label_built_on_read() {
     assert_eq!(stored, "");
     let read = select_record(&conn, "/d/copy.pdf").unwrap().unwrap();
     assert_eq!(read.label(), "Copied from the removable drive KINGSTON");
-    let _ = std::fs::remove_dir_all(db.parent().unwrap());
 }
 
 /// A file given a deleted one's inode number, born later, is another file.
 #[test]
 fn renamed_file_found_by_identity() {
-    let db = temporary_origin_path("identity");
+    let (_dir, db) = temporary_origin_path("identity");
     let folder = db.parent().unwrap().to_path_buf();
     std::fs::create_dir_all(&folder).unwrap();
     let (before, after) = (folder.join("report.pdf"), folder.join("renamed.pdf"));
@@ -218,13 +208,12 @@ fn renamed_file_found_by_identity() {
         .unwrap();
     assert!(by_name(&conn).is_none());
     assert!(in_listing(&conn).is_empty());
-    let _ = std::fs::remove_dir_all(&folder);
 }
 
 /// The connection left open stands for the watcher's.
 #[test]
 fn forgotten_origins_leave_the_files() {
-    let db = temporary_origin_path("forgotten");
+    let (_dir, db) = temporary_origin_path("forgotten");
     let watcher = open_writer(&db).unwrap();
     let arrived = OriginRecord::arrived(
         Path::new("/home/me/segredo.pdf"),
@@ -297,7 +286,7 @@ fn origin_index_names(conn: &Connection) -> Vec<String> {
     reason = "writes the st_dev an older build recorded"
 )]
 fn store_recording_devices_migrated() {
-    let db = temporary_origin_path("migrate");
+    let (_dir, db) = temporary_origin_path("migrate");
     let folder = db.parent().unwrap().to_path_buf();
     std::fs::create_dir_all(&folder).unwrap();
     let file = folder.join("kept.pdf");
@@ -344,7 +333,6 @@ fn store_recording_devices_migrated() {
         )
         .unwrap();
     assert_eq!(rows, 1);
-    let _ = std::fs::remove_dir_all(&folder);
 }
 
 /// Records an origin labeled `label` at `updated_at` for the file at `path`. Every
@@ -362,7 +350,7 @@ fn record(conn: &Connection, path: &Path, born: i64, label: &str, updated_at: i6
 /// new name since, and a file deleted twice.
 #[test]
 fn departures_settle_by_what_followed() {
-    let db = temporary_origin_path("departures");
+    let (_dir, db) = temporary_origin_path("departures");
     let folder = db.parent().unwrap().to_path_buf();
     let at = |name: &str| folder.join(name);
     let writer = OriginWriter::open(db.clone()).unwrap();
@@ -423,5 +411,4 @@ fn departures_settle_by_what_followed() {
             (key("other"), "second".to_string()),
         ]
     );
-    let _ = std::fs::remove_dir_all(folder);
 }

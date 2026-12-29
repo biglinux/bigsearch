@@ -380,3 +380,6 @@ pub(super) fn object_name() -> Result<String> {
     let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
     Ok(format!("{}/{}", &hex[..2], &hex[2..]))
 }
+
+#[cfg(test)]
+mod tests;

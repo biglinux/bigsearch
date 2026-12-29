@@ -42,7 +42,10 @@ pub(super) fn shortfall(available: u64, store_bytes: u64) -> u64 {
 
 /// Why a clone was refused, by what the refusal is about.
 pub(crate) enum Refusal {
-    Device(Unavailable),
+    /// No document can be cloned into this store.
+    Store(Unavailable),
+    /// The document is on another disk than the store.
+    Device,
     File,
     /// Another program holds this file, or no descriptor or memory is free: a
     /// later try may clone it.
@@ -194,14 +197,11 @@ fn clones_across_mounts() -> bool {
 
 fn classify(error: &io::Error) -> Refusal {
     match error.raw_os_error() {
-        Some(libc::EOPNOTSUPP) | Some(libc::ENOTTY) => Refusal::Device(Unavailable::NoReflink),
+        Some(libc::EOPNOTSUPP) | Some(libc::ENOTTY) => Refusal::Store(Unavailable::NoReflink),
         // Two filesystems or, before Linux 5.18, two mounts of one: the unit's
         // sandbox mounts the data folder apart from the sources.
-        Some(libc::EXDEV) => Refusal::Device(if clones_across_mounts() {
-            Unavailable::NoReflink
-        } else {
-            Unavailable::OldKernel
-        }),
+        Some(libc::EXDEV) if clones_across_mounts() => Refusal::Device,
+        Some(libc::EXDEV) => Refusal::Store(Unavailable::OldKernel),
         Some(libc::ENOSPC) | Some(libc::EDQUOT) => Refusal::OutOfSpace,
         Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM) => Refusal::Busy,
         // `EINVAL` is the answer for a file with copy-on-write turned off.
@@ -221,12 +221,9 @@ mod tests {
         let of = |code| classify(&io::Error::from_raw_os_error(code));
         assert!(matches!(
             of(libc::EOPNOTSUPP),
-            Refusal::Device(Unavailable::NoReflink)
+            Refusal::Store(Unavailable::NoReflink)
         ));
-        assert!(matches!(
-            of(libc::EXDEV),
-            Refusal::Device(Unavailable::NoReflink)
-        ));
+        assert!(matches!(of(libc::EXDEV), Refusal::Device));
         assert!(matches!(of(libc::ENOSPC), Refusal::OutOfSpace));
         assert!(matches!(of(libc::EDQUOT), Refusal::OutOfSpace));
         assert!(matches!(of(libc::EMFILE), Refusal::Busy));
@@ -268,7 +265,7 @@ mod tests {
         let probe = dir.join("probe.odt");
         std::fs::write(&probe, "probe").unwrap();
         let judged = std::fs::symlink_metadata(&probe).unwrap();
-        if let Err(Refusal::Device(_)) = clone_file(&probe, &judged, &dir.join("probe")) {
+        if let Err(Refusal::Store(_)) = clone_file(&probe, &judged, &dir.join("probe")) {
             let _ = std::fs::remove_dir_all(&dir);
             assert!(
                 std::env::var_os("HISTORY_TESTS_REQUIRED").is_none(),

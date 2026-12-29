@@ -87,15 +87,6 @@ pub enum SaveOutcome {
 
 pub use big_indexd_client::Unavailable;
 
-/// Whether versions can be kept here, as far as the store has tried.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Support {
-    /// No eligible document has turned up yet.
-    Untested,
-    Ready,
-    Unavailable(Unavailable),
-}
-
 #[derive(Clone, Debug)]
 pub struct Version {
     pub id: i64,
@@ -174,9 +165,10 @@ impl GitPolicy {
 pub struct History {
     conn: Option<Connection>,
     objects: PathBuf,
-    support: Support,
-    /// Devices known not to share blocks: trying again costs an `open` per file,
-    /// slow on a network folder.
+    /// Why this store can keep nothing, once known.
+    unavailable: Option<Unavailable>,
+    /// Devices that share no blocks with the store: trying again costs an `open` per
+    /// file, slow on a network folder.
     hopeless_devices: Vec<u64>,
     budget_bytes: u64,
     keep_versions: u32,
@@ -205,10 +197,10 @@ impl History {
     /// disabled, so the service runs without versions.
     pub fn open(settings: &big_search_config::FileHistory) -> Self {
         let objects = crate::paths::history_dir().join("objects");
-        let store = |conn, support, budget_bytes| Self {
+        let store = |conn, unavailable, budget_bytes| Self {
             conn,
             objects: objects.clone(),
-            support,
+            unavailable,
             hopeless_devices: Vec::new(),
             budget_bytes,
             keep_versions: settings.keep_versions,
@@ -224,7 +216,7 @@ impl History {
             restored: HashMap::new(),
             copying: HashMap::new(),
         };
-        let disabled = |reason| store(None, Support::Unavailable(reason), 0);
+        let disabled = |reason| store(None, Some(reason), 0);
         if !settings.enabled {
             return disabled(Unavailable::Disabled);
         }
@@ -251,13 +243,23 @@ impl History {
             .unwrap_or(0);
         store(
             Some(conn),
-            Support::Untested,
+            None,
             big_search_config::history_budget_bytes(settings.max_total_gib, disk),
         )
     }
 
-    pub const fn support(&self) -> Support {
-        self.support
+    /// Why no document can have versions here, as far as the store has tried.
+    pub const fn unavailable(&self) -> Option<Unavailable> {
+        self.unavailable
+    }
+
+    /// [`Self::unavailable`], or that `file` is on a disk that shares no blocks with
+    /// the store.
+    pub(crate) fn unavailable_for(&self, file: Option<&std::fs::Metadata>) -> Option<Unavailable> {
+        self.unavailable.or_else(|| {
+            file.is_some_and(|file| self.hopeless_devices.contains(&device(file)))
+                .then_some(Unavailable::NoReflink)
+        })
     }
 
     pub(crate) const fn is_paused_for_space(&self) -> bool {
@@ -408,7 +410,7 @@ impl History {
         if self.conn.is_none() {
             return Some("versions are turned off");
         }
-        if self.hopeless_devices.contains(&device(metadata)) {
+        if self.unavailable_for(Some(metadata)).is_some() {
             return Some("this disk cannot share blocks");
         }
         // A baseline shares the live file's blocks, so it is kept even when space
@@ -462,7 +464,7 @@ impl History {
         if let Err(refusal) = copied {
             let (outcome, why) = match refusal {
                 Refusal::Busy => (SaveOutcome::Busy, "it is busy, try again later"),
-                Refusal::Device(_) | Refusal::File | Refusal::OutOfSpace => {
+                Refusal::Store(_) | Refusal::Device | Refusal::File | Refusal::OutOfSpace => {
                     (SaveOutcome::NotKept, "the copy was refused")
                 }
             };
@@ -473,8 +475,6 @@ impl History {
                 Ok(outcome)
             };
         }
-        // Replaces an earlier refusal, which was about another filesystem.
-        self.support = Support::Ready;
         let recorded = match judged_for {
             Some(judged_for) => self.record_copy(&version, judged_for),
             None => Ok(false),
@@ -657,13 +657,11 @@ impl History {
 
     fn note_refusal(&mut self, metadata: &std::fs::Metadata, refusal: Refusal) {
         match refusal {
-            Refusal::Device(reason) => {
-                self.hopeless_devices.push(device(metadata));
-                if self.support == Support::Untested {
-                    self.support = Support::Unavailable(reason);
-                    log::info!("file history is not available here: {}", reason.as_str());
-                }
+            Refusal::Store(reason) => {
+                self.unavailable = Some(reason);
+                log::info!("earlier versions are not kept here: {}", reason.as_str());
             }
+            Refusal::Device => self.hopeless_devices.push(device(metadata)),
             // This file cannot be cloned (`nodatacow`, an immutable flag, a file
             // being executed), or not now; others on the device can.
             Refusal::File | Refusal::Busy => {}

@@ -83,7 +83,9 @@ fn watch_free_space(history: &SharedHistory) -> Result<()> {
         return Ok(());
     }
     history.lock().paused_for_space = true;
-    log::info!("little disk space left: giving kept versions back");
+    if !paused {
+        log::info!("little disk space left: giving kept versions back");
+    }
     if give_space_back(history, capacity.available_bytes, cost)? {
         history.lock().paused_for_space = false;
     }
