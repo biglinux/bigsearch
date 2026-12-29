@@ -1,4 +1,4 @@
-//! What the `status` request tells of the running daemon, kept by its threads.
+//! What the `status` request reports, kept by the threads of the service.
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,7 +20,7 @@ impl Activity {
 #[derive(Default)]
 pub struct DaemonStatus {
     paused: AtomicBool,
-    /// A place in [`Activity::ALL`].
+    /// An index into [`Activity::ALL`].
     activity: AtomicU8,
     /// Files whose text is still to be read, as far as is known.
     pub(crate) pending_content: AtomicU64,
@@ -29,7 +29,7 @@ pub struct DaemonStatus {
 }
 
 impl DaemonStatus {
-    /// The status of a daemon whose first walk is still to come.
+    /// Indexing, since the first walk is still to come.
     pub fn starting() -> Self {
         let status = Self::default();
         status.set_activity(Activity::Indexing);
@@ -52,7 +52,7 @@ impl DaemonStatus {
         self.activity.store(activity as u8, Ordering::Relaxed);
     }
 
-    /// What the daemon is doing, as the protocol names it.
+    /// The activity as the protocol names it. A failure shows even while paused.
     pub(crate) fn label(&self) -> &'static str {
         match self.activity() {
             Activity::Failed => "failed",

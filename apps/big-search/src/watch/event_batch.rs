@@ -1,8 +1,7 @@
-//! What the inotify thread heard and the watcher loop in `watch.rs` has not
-//! taken yet: the paths to reconcile, the downloads worth an origin lookup,
-//! and what the versions worker follows documents by. Held in memory only: of what a
-//! stop loses, the next start's catch-up finds what moved a folder, and a file
-//! saved in place waits for `big-search rescan` or its next save.
+//! What the inotify thread heard and the watcher loop has not taken yet: the
+//! paths to reconcile, the downloads worth an origin lookup, and the events the
+//! versions worker follows documents by. It is held in memory only; a stop
+//! drains it before the daemon ends.
 use super::WatchMessage;
 use crate::history::HistoryEvent;
 use crate::origin;
@@ -15,11 +14,10 @@ use std::sync::mpsc::Sender;
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
-/// Paths a batch holds before they collapse into their folders: a backup or a
-/// recursive copy must not hold its whole tree in memory.
+/// Paths a batch holds before they collapse into their folders: a recursive copy
+/// must not hold its whole tree in memory.
 pub(super) const MAX_PATHS: usize = 16_384;
-/// Folders a batch holds before it gives them up for a walk of the sources:
-/// each one is walked whole.
+/// Folders a batch walks whole before it gives them up for a walk of the sources.
 pub(super) const MAX_FOLDERS: usize = 256;
 /// Events a batch keeps for the versions worker; past it a renamed document's
 /// versions stay under its old path.
@@ -28,8 +26,7 @@ const MAX_HISTORY_EVENTS: usize = 16_384;
 const MAX_ORIGIN_PATHS: usize = 256;
 const MAX_DEPARTURES: usize = 16_384;
 
-/// Filled by the inotify thread, one entry per path however often it
-/// changes, and taken whole by the watcher loop.
+/// Filled by the inotify thread and taken whole by the watcher loop.
 pub(super) struct Heard {
     waiting: Mutex<Waiting>,
     /// The sources, which no path collapses above.
@@ -41,8 +38,8 @@ pub(super) struct Heard {
 struct Waiting {
     /// `None` once taken: the next event wakes the loop again.
     batch: Option<WatchBatch>,
-    /// The cookie of the last rename whose source name was heard, until the
-    /// pair is. A batch may be taken in between.
+    /// The cookie of the last rename whose source name was heard, until the pair
+    /// is. A batch may be taken in between.
     renaming: Option<usize>,
 }
 
@@ -55,8 +52,6 @@ impl Heard {
         }
     }
 
-    /// Add one event, and wake the loop when it is the first since the loop
-    /// last took the batch.
     pub(super) fn hear(&self, watcher_result: notify::Result<notify::Event>) {
         self.add(|batch, renaming| match watcher_result {
             Ok(event) => batch.ingest(event, &self.roots, renaming),
@@ -68,8 +63,7 @@ impl Heard {
         });
     }
 
-    /// Have the versions worker offered the catalogue again: it had no place
-    /// for a file.
+    /// The versions worker had no place for a file: have the catalogue offered again.
     pub(super) fn offer_history_again(&self) {
         self.add(|batch, _| batch.history_overflow = true);
     }
@@ -88,7 +82,6 @@ impl Heard {
         }
     }
 
-    /// What was heard since the last take, if anything.
     pub(super) fn take(&self) -> Option<WatchBatch> {
         self.waiting
             .lock()
@@ -98,39 +91,34 @@ impl Heard {
     }
 }
 
-/// Why a batch walks the sources.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Rescan {
     /// The kernel's queue overflowed, or reading it failed: events were lost.
     Overflowed,
-    /// The folders passed [`MAX_FOLDERS`].
     Collapsed,
 }
 
 pub(super) struct WatchBatch {
     pub(super) paths: HashSet<PathBuf>,
-    /// Folders walked whole in place of the paths that passed [`MAX_PATHS`],
-    /// none below another.
+    /// Walked whole in place of the paths that passed [`MAX_PATHS`]; none lies
+    /// below another.
     pub(super) folders: BTreeSet<PathBuf>,
-    /// Set when the sources are walked instead of `paths` and `folders`,
-    /// which stay empty.
+    /// The sources are walked instead, and `paths` and `folders` stay empty.
     pub(super) rescan: Option<Rescan>,
     origin_paths: Vec<PathBuf>,
     origin_overflow: bool,
-    /// What left its path, for the origin store, in the order heard. Bounded by
-    /// [`MAX_DEPARTURES`]; past it a record outlives its file.
+    /// What left its path, in the order heard, at most [`MAX_DEPARTURES`]: past it a
+    /// record outlives its file.
     pub(super) origin_departures: Vec<origin::Departure>,
-    /// Saves, renames and deletions for the versions worker, in the order
-    /// heard: which document a name belongs to depends on it.
+    /// Saves, renames and deletions in the order heard, which decides the document a
+    /// name belongs to.
     pub(super) history_events: Vec<HistoryEvent>,
-    /// The saves in `history_events` that no later move or deletion made
-    /// stale: each is told once. Bounded by [`Self::HISTORY_LIMIT`].
+    /// The saves in `history_events` that no later move or deletion made stale, so
+    /// each is told once. At most [`Self::HISTORY_LIMIT`].
     history_saves: HashSet<PathBuf>,
-    /// Set when a save was left out of `history_events`: the versions worker is
-    /// then offered the catalogue again.
+    /// A save was left out of `history_events`, so the catalogue is offered.
     pub(super) history_overflow: bool,
-    /// Set when a rename or a deletion went unheard or was left out of
-    /// `history_events`.
+    /// A rename or a deletion went unheard or was left out of `history_events`.
     pub(super) history_missed: bool,
 }
 
@@ -187,19 +175,18 @@ impl WatchBatch {
         }
     }
 
-    /// Most files one batch offers the versions worker; the catalogue pass
-    /// covers the rest of a large burst (e.g. an unpacked archive).
+    /// Most saves one batch tells; past it the catalogue is offered.
     pub(super) const HISTORY_LIMIT: usize = 512;
 
-    /// Note what may have been saved, what left its path, and the renames as
-    /// pairs: the save that usually follows a rename replaces the inode, so
-    /// the destination alone would lose the document's past.
+    /// Note what may have been saved, what left its path, and renames as pairs: the
+    /// save that usually follows a rename replaces the inode, and only the source
+    /// name then leads to the document's versions.
     fn add_history(&mut self, kind: EventKind, paths: &[PathBuf]) {
         if let EventKind::Modify(ModifyKind::Name(RenameMode::Both)) = kind
             && let (Some(from), Some(to)) = (paths.first(), paths.get(1))
         {
-            // The pair repeats its source name. Another event may stand between
-            // the two: `History::note_rename` allows for that.
+            // The pair repeats its source name. Another event may stand between the two,
+            // which `History::note_rename` allows for.
             self.history_events
                 .pop_if(|last| matches!(last, HistoryEvent::Gone(path, _) if path == from));
             self.history_saves.clear();
@@ -235,9 +222,8 @@ impl WatchBatch {
             }
             _ => {}
         }
-        // A close after writing is the strongest signal a save finished. Create
-        // and rename-to cover the file that arrives already written (from a
-        // download, from another folder) and never sees a close at all.
+        // A close after writing ends a save. Create and rename-to cover a file that
+        // arrives already written, which is never closed here.
         let worth_a_version = matches!(
             kind,
             EventKind::Access(AccessKind::Close(AccessMode::Write))
@@ -261,8 +247,7 @@ impl WatchBatch {
     }
 
     fn remember_save(&mut self, path: &Path) {
-        // Filtered here: most changes are not documents, and each would cost a
-        // clone and a channel send to reject in the worker.
+        // Most changes are not documents, and each would cost a clone and a send.
         if !crate::history::may_be_a_document(path) || self.history_saves.contains(path) {
             return;
         }
@@ -292,7 +277,7 @@ impl WatchBatch {
     }
 
     fn add_path(&mut self, path: PathBuf, roots: &[PathBuf]) {
-        // Most batches hold no folder: no event pays the walk up its path.
+        // Most batches hold no folder, so most events skip the walk up their path.
         let in_folder = !self.folders.is_empty()
             && path.ancestors().any(|folder| self.folders.contains(folder));
         if self.rescan.is_some() || in_folder {
@@ -303,8 +288,8 @@ impl WatchBatch {
             return;
         }
         for path in std::mem::take(&mut self.paths) {
-            // The walk of a folder reads what changed in it; a source itself
-            // has no folder to stand for it.
+            // The walk of a folder reads what changed in it. A source has no folder to
+            // stand for it.
             let folder = match path.parent() {
                 Some(parent)
                     if !roots.contains(&path)
@@ -346,23 +331,22 @@ impl WatchBatch {
     }
 }
 
-/// Whether the event tells no more of a rename than its pair, which carries
-/// both names. `renaming` follows the renames from event to event.
+/// Whether the event tells no more of a rename than its pair, which carries both
+/// names.
 fn repeats_rename(event: &notify::Event, roots: &[PathBuf], renaming: &mut Option<usize>) -> bool {
     let EventKind::Modify(ModifyKind::Name(mode)) = event.kind else {
         return false;
     };
     match (mode, event.tracker()) {
-        // A watched folder that moved, told after the pair and under the name
-        // it left, where it may be back by then. A source has no parent
-        // watched to tell its move.
+        // A watched folder that moved, told after the pair under the name it left,
+        // where it may be back by then. A source has no parent watched to tell it.
         (RenameMode::From, None) => !event.paths.iter().any(|path| roots.contains(path)),
         (RenameMode::From, cookie) => {
             *renaming = cookie;
             false
         }
-        // The pair follows at once: heard first as a save, a deleted document's
-        // row at this name would pass to the one that arrived.
+        // The pair follows at once: heard first as a save, a deleted document's row
+        // at this name would pass to the one that arrived.
         (RenameMode::To, cookie) => cookie.is_some() && cookie == *renaming,
         (RenameMode::Both, _) => {
             *renaming = None;

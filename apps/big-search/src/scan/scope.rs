@@ -1,5 +1,6 @@
-//! What lies outside the index: hidden paths, the built-in and personal ignore
-//! rules every source shares, and the ignore files of each folder.
+//! What lies outside the index: hidden names, the built-in and personal ignore
+//! rules every source shares, and the ignore files of each folder. The walk, the
+//! watcher and a reindex of one path all ask here, so they agree.
 
 use crate::regular_file::{self, OnLease};
 use anyhow::{Context, Result};
@@ -10,12 +11,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-/// Built-in excludes (build artifacts, vendored deps, generated/lock files) applied
-/// regardless of whether a dir is a git repo. Users extend/override these in
-/// `~/.config/big-search/ignore` (gitignore syntax; `!pattern` re-includes).
-/// A folder is named once, without a `**/name/**` line: nothing inside a folder
-/// left out is ever asked about, and a `!name/` line of the user's then brings
-/// back what it holds too.
+/// Left out in a git repository or not. A folder takes one line, with no
+/// `**/name/**` beside it: the walk never enters it, and one `!name/` of the
+/// person's then brings back what it holds too.
 pub(super) const DEFAULT_IGNORE: &str = "\
 # big-search default ignores: edit ~/.config/big-search/ignore to customize.
 # Also left out: the src/ and pkg/ folders of a makepkg build, beside a PKGBUILD.
@@ -54,9 +52,7 @@ pnpm-lock.yaml
 *.rs.html
 ";
 
-/// Documented per-user ignore file, seeded once at `~/.config/big-search/ignore`
-/// so the customization point is discoverable and self-explaining. Commented out
-/// by default, so it adds no excludes until the user opts in.
+/// The personal ignore file as first written, every rule in it commented out.
 const USER_IGNORE_TEMPLATE: &str = "\
 # big-search: your personal ignore list (gitignore syntax).
 #
@@ -89,26 +85,23 @@ const USER_IGNORE_TEMPLATE: &str = "\
 #   big-search config set follow-symlinks true # index top-level symlinked dirs
 ";
 
-/// Seed `USER_IGNORE_TEMPLATE` at the user ignore path if nothing is there yet.
-/// Called from the CLI only: the service never writes under `$XDG_CONFIG_HOME`.
+/// Write the personal ignore file if there is none. Only the command line calls
+/// it: the service never writes under `$XDG_CONFIG_HOME`.
 pub fn seed_user_ignore() -> std::io::Result<()> {
     big_search_config::seed(&crate::paths::user_ignore(), USER_IGNORE_TEMPLATE)
 }
 
-/// Whether a file or folder of this name is hidden, and so never indexed.
 pub(crate) fn is_hidden(name: &OsStr) -> bool {
     name.as_bytes().starts_with(b".")
 }
 
-/// Write the effective ignore file: built-in defaults followed by the user's
-/// overrides (so user lines win), and return what it wrote. Call once before
-/// walking.
+/// Write the built-in rules, then the personal ones, which win, to the file
+/// [`Scope::compile`] reads, and return the text.
 ///
 /// # Errors
 ///
-/// Returns an error when the file or its folder cannot be written, and when
-/// the user's file exists but cannot be read: the rules written before, if any,
-/// stay.
+/// Returns an error when the file cannot be written, or when the personal file
+/// exists but cannot be read; the rules written before stay.
 pub fn write_effective_ignore() -> Result<String> {
     let path = crate::paths::effective_ignore();
     if let Some(parent) = path.parent() {
@@ -123,8 +116,8 @@ pub fn write_effective_ignore() -> Result<String> {
             // A byte that is not UTF-8 spoils its own line, not the others.
             content.push_str(String::from_utf8_lossy(&rules).trim_prefix('\u{feff}'));
         }
-        // A link whose target is away, such as a dotfiles disk, still says the
-        // user has rules.
+        // A link whose target is away, such as a dotfiles disk, still says there are
+        // rules.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && !user.is_symlink() => {}
         Err(error) => return Err(error).with_context(|| format!("read {}", user.display())),
     }
@@ -132,25 +125,18 @@ pub fn write_effective_ignore() -> Result<String> {
     Ok(content)
 }
 
-/// The scope rules, compiled once: what every pass asks about a path.
-///
-/// One decision serves every pass: the walk asks it about each entry, with the
-/// ignore files of each folder read once on the way down, and the watcher and
-/// a forced reindex ask it about each folder from below the source holding a
-/// path down to the path, as the walk would have come to it. A source itself is
-/// always in scope, and nothing above it is tested: the walk starts there.
+/// The rules that decide what is indexed. A source itself is always in scope, and
+/// nothing above it is asked about.
 ///
 /// An entry is out of scope when its name is hidden, when the effective rules
-/// leave it out, matched below the source holding it, or when the first ignore
-/// file with an opinion on it ignores it: the `.ignore` files of the folders
-/// above it, nearest first, then git's (`.gitignore` up to the root of the
-/// work tree, its `info/exclude`, the global excludes file). The effective
-/// rules come first, so no folder's file brings back what they leave out. The
-/// `src` and `pkg` folders of a makepkg build are out too, unless the
-/// effective rules re-include them.
+/// leave it out, or when the first ignore file with an opinion ignores it: the
+/// `.ignore` files above it, nearest first, then git's (`.gitignore` up to the
+/// root of the work tree, `info/exclude`, the global excludes). No folder's file
+/// brings back what the effective rules leave out. The `src` and `pkg` folders of
+/// a makepkg build are out unless the effective rules re-include them.
 #[derive(Clone)]
 pub struct Scope {
-    /// The effective rules, compiled at `.` and matched below the source.
+    /// Compiled at `.` and matched below the source.
     rules: Arc<Gitignore>,
 }
 
@@ -171,9 +157,8 @@ impl Scope {
         }
     }
 
-    /// Whether `path` is out of scope by its name and the folders' names
-    /// alone: hidden or left out by the effective rules. Reads nothing from
-    /// disk, so it answers for a gone path too.
+    /// Whether the names alone put `path` out of scope. It reads nothing from disk, so it
+    /// also answers for a path that is gone.
     pub fn excluded(&self, path: &Path, is_dir: bool) -> bool {
         walk_down(
             path,
@@ -185,10 +170,8 @@ impl Scope {
         )
     }
 
-    /// Whether the walk from the source holding `path` leaves it out: what
-    /// [`Self::excluded`] says, or an ignore file in a folder above it. Reads
-    /// those files, so the watcher asks it only about paths new to the
-    /// catalogue.
+    /// [`Self::excluded`], or left out by an ignore file above `path`. It reads those
+    /// files, so the watcher asks it only about paths new to the catalogue.
     pub(crate) fn walk_skips(&self, path: &Path, is_dir: bool) -> bool {
         walk_down(
             path,
@@ -200,7 +183,6 @@ impl Scope {
         )
     }
 
-    /// The decision as one walk from `root` takes it, entry by entry.
     pub(super) fn walk_filter(&self, root: &Path) -> WalkFilter {
         let nested_sources = crate::sources::configured()
             .all()
@@ -218,8 +200,8 @@ impl Scope {
         }
     }
 
-    /// Whether the walk leaves out `path`, its folders let in: `files` speak
-    /// for its folder, and the path below its source starts at `source_len`.
+    /// Whether `path` itself is left out, its folders being in scope: `files` are its
+    /// folder's, and its path below the source starts at `source_len`.
     fn leaves_out(
         &self,
         files: &FolderFiles,
@@ -236,13 +218,13 @@ impl Scope {
     }
 }
 
-/// [`Scope`] as one walk applies it. The walk goes depth first, so the folders
-/// above an entry are the last ones entered, each read once.
+/// [`Scope`] for one walk. It goes depth first, so the folders above an entry are
+/// the last ones entered, and each is read once.
 pub(super) struct WalkFilter {
     scope: Scope,
-    /// Sources below the walk's root: the rules anchor at each one inside it.
+    /// Sources below the walk's root, where the rules anchor again.
     nested_sources: Vec<PathBuf>,
-    /// The folders from the root down to the last entry's, by depth.
+    /// From the root down to the last entry's folder.
     folders: Vec<Folder>,
 }
 
@@ -252,12 +234,11 @@ struct Folder {
 }
 
 impl WalkFilter {
-    /// Whether the walk keeps `path`, found `depth` folders below its root.
     pub(super) fn keeps(&mut self, path: &Path, depth: usize, is_dir: bool) -> bool {
         if depth == 0 {
             return true;
         }
-        // What lies past `depth` belongs to the folders of an earlier entry.
+        // Deeper ones belong to an earlier entry.
         self.folders.truncate(depth);
         if is_dir && self.nested_sources.iter().any(|source| source == path) {
             return true;
@@ -286,20 +267,15 @@ impl WalkFilter {
     }
 }
 
-/// Whether git ignores `path`, as the walk from the source holding it would
-/// have read git's files on the way: the nearest `.gitignore` with an opinion,
-/// up to the root of the work tree, then its `info/exclude`, then the global
-/// excludes file. Nothing re-includes what lies in an ignored folder, which
-/// the walk never enters.
+/// Whether git ignores `path` or a folder between its source and it.
 pub(crate) fn repo_ignored(path: &Path, is_dir: bool) -> bool {
     walk_down(path, is_dir, true, |files, _, entry, entry_is_dir| {
         files.git_opinion(entry, entry_is_dir) == Some(true)
     })
 }
 
-/// Whether `leaves_out` leaves out `path` or a folder between it and the
-/// source holding it, each asked with the files of the folder holding it
-/// (none unless `read_files`) and where its path below the source starts.
+/// Whether `leaves_out` holds for `path` or a folder between its source and it.
+/// Each is asked with the ignore files of its folder, none unless `read_files`.
 fn walk_down(
     path: &Path,
     is_dir: bool,
@@ -308,8 +284,7 @@ fn walk_down(
 ) -> bool {
     let source = rules_root(path);
     let source_len = below_offset(source);
-    // The ancestors of a path below the source that are longer than the
-    // source lie below it too.
+    // Of the ancestors, only those below the source are longer than it.
     let mut entries: Vec<&Path> = path
         .ancestors()
         .take_while(|entry| entry.as_os_str().len() > source.as_os_str().len())
@@ -334,24 +309,21 @@ fn walk_down(
     leaves_out(&files, source_len, last, is_dir)
 }
 
-/// The ignore files that speak for the entries of one folder, the nearest
-/// folder's first.
+/// The ignore files that apply in one folder, the nearest first.
 #[derive(Clone, Default)]
 struct FolderFiles {
     dot_ignores: Vec<Arc<IgnoreFile>>,
     /// The `.gitignore` files up to the root of the work tree, then its
-    /// `info/exclude`; empty outside a work tree, as git reads them.
+    /// `info/exclude`; empty outside a work tree, as for git.
     gitignores: Vec<Arc<IgnoreFile>>,
-    /// Where a path below the work tree's root starts, for the global
-    /// excludes; `None` outside a work tree.
+    /// Where a path below the work tree's root starts; `None` outside one.
     work_tree_len: Option<usize>,
-    /// Read from disk; false for [`Scope::excluded`], which decides by names.
+    /// False for [`Scope::excluded`], which decides by names.
     on_disk: bool,
 }
 
 impl FolderFiles {
-    /// The files that speak for the entries of `dir`: those of every folder
-    /// from `/` down to it.
+    /// Those of `dir`, read from `/` down to it.
     fn above(dir: &Path) -> Self {
         let folders: Vec<&Path> = dir.ancestors().collect();
         let mut files = Self {
@@ -366,8 +338,7 @@ impl FolderFiles {
         files
     }
 
-    /// The files that speak for the entries of `dir`, a folder these speak
-    /// for; `None` when its own add nothing.
+    /// Those of `dir`, a folder inside this one; `None` when it adds nothing.
     fn enter(&self, dir: &Path) -> Option<Self> {
         let root = work_tree_root(dir);
         let work_tree_root = root.is_some();
@@ -415,19 +386,15 @@ impl FolderFiles {
         Some(files)
     }
 
-    /// Whether the first file with an opinion on `path`, the `.ignore` files
-    /// before git's, ignores it.
     fn ignore(&self, path: &Path, is_dir: bool) -> bool {
         first_opinion(&self.dot_ignores, path, is_dir)
             .or_else(|| self.git_opinion(path, is_dir))
             .unwrap_or(false)
     }
 
-    /// Whether `path` is the `src` or `pkg` folder of a makepkg build: both
-    /// beside a `PKGBUILD`, holding the extracted sources and the staged
-    /// package, copies of what lies elsewhere (three kernel builds were half of
-    /// one home's entries). A project keeping its own code in `src/` beside a
-    /// `PKGBUILD` has no `pkg/`, and stays in.
+    /// Whether `path` is the `src` or `pkg` folder of a makepkg build, copies of what
+    /// lies elsewhere. Both must stand beside a `PKGBUILD`: a project that keeps its
+    /// own code in `src/` has no `pkg/`.
     fn makepkg_build_dir(&self, path: &Path, is_dir: bool) -> bool {
         let sibling = match path.file_name() {
             Some(name) if name == "src" => "pkg",
@@ -440,7 +407,6 @@ impl FolderFiles {
             && path.with_file_name(sibling).is_dir()
     }
 
-    /// Whether git ignores `path`, if any of its files has an opinion.
     fn git_opinion(&self, path: &Path, is_dir: bool) -> Option<bool> {
         let work_tree_len = self.work_tree_len?;
         first_opinion(&self.gitignores, path, is_dir).or_else(|| {
@@ -458,20 +424,19 @@ fn first_opinion(files: &[Arc<IgnoreFile>], path: &Path, is_dir: bool) -> Option
         .map(|matched| matched.is_ignore())
 }
 
-/// Most bytes of ignore files that speak for one folder, its own and those of
-/// the folders above. Compiled rules take many times the memory of their text,
-/// each name is matched against all of them, and any folder scanned may hold
-/// such files.
+/// Most bytes of ignore files read for one folder, those above it included. Any
+/// folder scanned may hold them, and compiled rules take many times the memory of
+/// their text.
 const MAX_IGNORE_BYTES: usize = 256 * 1024;
 
-/// The rules of one ignore file and the bytes they were read from.
+/// Rules, and how much of [`MAX_IGNORE_BYTES`] their text took.
 struct IgnoreFile {
     rules: Gitignore,
     bytes: usize,
 }
 
-/// The rules of an ignore file, opened with `flags` and matched below `dir`;
-/// `None` when there is no such file or its first `limit` bytes hold no rule.
+/// The rules of an ignore file, matched below `dir`; `None` when its first `limit`
+/// bytes hold none.
 fn read_ignore_file(
     dir: &Path,
     file: &Path,
@@ -479,7 +444,7 @@ fn read_ignore_file(
     limit: usize,
 ) -> Option<Arc<IgnoreFile>> {
     let mut bytes = Vec::new();
-    // Taken as absent, a file another process holds would let in what it leaves out.
+    // Taken as absent, a file another process leases would let in what it leaves out.
     let read = regular_file::open_with(file, flags, OnLease::Wait)
         .ok()?
         .take(limit as u64 + 1)
@@ -495,11 +460,10 @@ fn read_ignore_file(
         // The line the limit cuts would be another rule.
         bytes.truncate(memchr::memrchr(b'\n', &bytes).unwrap_or(0));
     }
-    // A byte that is not UTF-8 spoils its own line, not the others.
+    // A line that is not UTF-8 or does not parse leaves the others in force.
     let rules = String::from_utf8_lossy(&bytes);
     let mut builder = GitignoreBuilder::new(dir);
     for line in rules.trim_prefix('\u{feff}').lines() {
-        // A line that does not parse leaves the others in force.
         let _ = builder.add_line(None, line);
     }
     let rules = builder.build().ok().filter(|rules| !rules.is_empty())?;
@@ -509,26 +473,22 @@ fn read_ignore_file(
     }))
 }
 
-/// The global git excludes file, compiled at `.` and matched below the root of
-/// each work tree, as git anchors it. Read once: like the effective rules, a
+/// The global git excludes, matched below the root of each work tree. Read once: a
 /// change applies from the next start, whose fingerprint covers this file.
 fn global_excludes() -> &'static Gitignore {
     static GLOBAL: OnceLock<Gitignore> = OnceLock::new();
     GLOBAL.get_or_init(|| GitignoreBuilder::new(".").build_global().0)
 }
 
-/// What makes a folder the root of a work tree.
 #[derive(Clone, Copy)]
 pub(crate) enum WorkTreeRoot {
-    /// A `.git` folder in an ordinary clone, a `.git` file in a linked
-    /// worktree or a submodule.
+    /// `.git` is a file in a linked worktree or a submodule.
     Git { dot_git_is_file: bool },
-    /// A Jujutsu repository not colocated with git: its `.gitignore` files and
-    /// the global excludes apply, with no exclude file.
+    /// Not colocated with git: its `.gitignore` files and the global excludes
+    /// apply, with no exclude file.
     Jujutsu,
 }
 
-/// Whether `dir` is the root of a work tree, and of which kind.
 pub(crate) fn work_tree_root(dir: &Path) -> Option<WorkTreeRoot> {
     if let Ok(dot_git) = std::fs::symlink_metadata(dir.join(".git")) {
         return Some(WorkTreeRoot::Git {
@@ -540,9 +500,8 @@ pub(crate) fn work_tree_root(dir: &Path) -> Option<WorkTreeRoot> {
         .then_some(WorkTreeRoot::Jujutsu)
 }
 
-/// Where a work tree's repository keeps the files its worktrees share:
-/// `.git` itself, or, when `.git` is a file (a linked worktree or a submodule),
-/// the common folder of the git folder it names.
+/// The git folder a work tree shares with its linked worktrees, which holds
+/// `info/exclude`. A `.git` file names the way to it.
 fn git_common_dir(work_tree: &Path, dot_git_is_file: bool) -> PathBuf {
     let dot_git = work_tree.join(".git");
     if !dot_git_is_file {
@@ -562,11 +521,11 @@ fn git_common_dir(work_tree: &Path, dot_git_is_file: bool) -> PathBuf {
     }
 }
 
-/// Longest `.git` or `commondir` file read: one path and its `gitdir:` label.
+/// Most bytes read of a `.git` or `commondir` file, which holds one path.
 const MAX_GIT_POINTER_BYTES: u64 = 8 * 1024;
 
-/// The text of a file by which git names a folder. Any folder scanned may hold
-/// one, and it may name any path.
+/// The text of a `.git` or `commondir` file. Any folder scanned may hold one, so it
+/// may be a FIFO or name any path.
 fn read_git_pointer(file: &Path) -> Option<String> {
     let mut text = String::new();
     regular_file::open_with(file, 0, OnLease::Wait)
@@ -577,9 +536,8 @@ fn read_git_pointer(file: &Path) -> Option<String> {
     Some(text)
 }
 
-/// Where the ignore rules are anchored for `path`: the source holding it, so a
-/// source inside a folder the rules name (`/home/build`, `~/out/docs`) is still
-/// indexed. `/` for a path no source holds.
+/// Where the rules anchor for `path`: the source holding it, so that a source
+/// inside a folder they name (`/home/build`) is still indexed. `/` without one.
 fn rules_root(path: &Path) -> &'static Path {
     crate::sources::configured()
         .owner(path)
@@ -592,8 +550,7 @@ fn below_offset(folder: &Path) -> usize {
     bytes.len() + usize::from(!bytes.ends_with(b"/"))
 }
 
-/// `path` from `offset` on: below the folder [`below_offset`] measured, which
-/// holds it. Slices bytes, since the walk asks this about every entry.
+/// `path` from `offset` on. It slices bytes, since the walk asks this about every entry.
 fn below(path: &Path, offset: usize) -> &Path {
     let bytes = path.as_os_str().as_bytes();
     Path::new(OsStr::from_bytes(bytes.get(offset..).unwrap_or(bytes)))
@@ -603,8 +560,7 @@ fn below(path: &Path, offset: usize) -> &Path {
 mod tests {
     use super::*;
 
-    /// The walk's rules anchor at each source it enters, whatever folder it
-    /// read before: a sibling read deeper first leaves no level behind.
+    /// `docs/Archive`, read deeper first, must leave no level behind.
     #[test]
     fn walk_anchors_at_nested_source() {
         let base = crate::test_env::scratch_dir("lsearch-walk-anchor");
@@ -619,7 +575,7 @@ mod tests {
                 source_len: below_offset(home),
             }],
         };
-        // Depth-first order, as the walk reports it.
+        // Entry, depth, whether a folder, whether kept; depth first, as the walk goes.
         let walk = [
             ("Archive", 1, true, false),
             ("docs", 1, true, true),

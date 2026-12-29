@@ -1,6 +1,5 @@
-//! The reconcile of a batch of paths an event, a start's catch-up or a
-//! forced reindex names: each is compared with the catalogue by existence and
-//! scope, and a folder new to it is walked.
+//! Compares the paths an event, a start's catch-up or a forced reindex names
+//! with the catalogue, by existence and scope; a folder new to it is walked.
 
 use super::Watches;
 use crate::catalogue::{self, State};
@@ -11,10 +10,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use tantivy::IndexWriter;
 
-/// Apply one coalesced batch. The outcome says whether the name index needs a
-/// commit and whether state/content work happened. A changed catalogued
-/// folder among `watched`, which has a pass of its own, only gets its row
-/// refreshed; any other is walked whole.
+/// Reconcile one batch. A changed catalogued folder in `watched`, which has a
+/// pass of its own, only gets its row refreshed; any other is walked whole.
 pub(super) fn reconcile_batch(
     writer: &mut IndexWriter,
     f: &Fields,
@@ -41,7 +38,7 @@ pub(super) fn reconcile_batch(
     Ok(pass.outcome)
 }
 
-/// Reconcile one path judged as new: the one a forced reindex names, or a
+/// Reconcile one path as if it were new: the one a forced reindex names, or a
 /// folder walked whole for the paths a batch could not hold.
 pub(super) fn reconcile_forced(
     writer: &mut IndexWriter,
@@ -65,14 +62,12 @@ pub(super) fn reconcile_forced(
     Ok(pass.outcome)
 }
 
-/// One batch's reconcile: what stays the same from path to path.
 struct ReconcilePass<'a> {
     writer: &'a mut IndexWriter,
     f: &'a Fields,
     scope: &'a scan::Scope,
     watched: Option<&'a HashSet<PathBuf>>,
-    /// Each path is judged as new, which is what a forced reindex asks; its
-    /// record then only says that there is something to evict.
+    /// Judge each path as new; its record then only tells whether to evict.
     forced: bool,
     outcome: scan::ReconcileOutcome,
     offline_sources: Option<crate::query::OfflineSources>,
@@ -80,15 +75,14 @@ struct ReconcilePass<'a> {
 
 impl ReconcilePass<'_> {
     fn path(&mut self, watches: &mut Watches, state: &mut State, path: &Path) -> Result<()> {
-        // Catalogue keys are text: a name with invalid bytes shares its key
-        // with others, and acting on it would touch theirs.
+        // Catalogue keys are text: a name with invalid bytes shares its key with
+        // others, whose rows it would touch.
         if path.to_str().is_none() {
             return Ok(());
         }
         let stat = std::fs::symlink_metadata(path);
         let gone = matches!(&stat, Err(error) if error.kind() == std::io::ErrorKind::NotFound);
-        // A lookup that failed otherwise leaves the path unread, and what the
-        // catalogue holds for it stays.
+        // A lookup that failed otherwise leaves the path unread, and its rows stay.
         self.outcome.unread |= matches!(&stat, Err(error) if !matches!(
             error.kind(),
             std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
@@ -103,8 +97,8 @@ impl ReconcilePass<'_> {
             self.scope.excluded(path, is_dir)
         };
         if out_of_scope && recorded.is_none() {
-            // makepkg extracts `src/` before it makes `pkg/`: the folder that
-            // makes the pair a build takes out the sources indexed meanwhile.
+            // makepkg extracts `src/` before it makes `pkg/`: the second folder makes
+            // the pair a build, whose sources were indexed meanwhile.
             let sources = path.with_file_name("src");
             if is_dir
                 && path.file_name().is_some_and(|name| name == "pkg")
@@ -122,11 +116,10 @@ impl ReconcilePass<'_> {
             {
                 self.outcome.removed();
             }
-            return Ok(()); // out of scope and never catalogued: nothing to do
+            return Ok(());
         }
-        // Below this line an excluded path is treated exactly like a vanished
-        // one, so the rules also evict what an earlier version indexed before
-        // they covered it. Skipping it instead would strand those documents.
+        // An excluded path is evicted like a vanished one: rules that changed must
+        // take out what was indexed before they covered it.
         if let Some(metadata) = metadata.filter(|_| !out_of_scope) {
             return self.present(watches, state, path, &metadata, judged);
         }
@@ -144,12 +137,11 @@ impl ReconcilePass<'_> {
         {
             self.outcome.removed();
         }
-        // Otherwise never catalogued, or not readable now (EACCES, EIO on a
-        // disk going away): nothing to drop on that evidence.
+        // Otherwise never catalogued, or not readable now (EACCES, EIO on a disk
+        // going away), which is no evidence to drop its rows on.
         Ok(())
     }
 
-    /// A path that exists and is in scope: index what changed about it.
     fn present(
         &mut self,
         watches: &mut Watches,
@@ -158,9 +150,9 @@ impl ReconcilePass<'_> {
         metadata: &std::fs::Metadata,
         mut recorded: Option<(i64, u64)>,
     ) -> Result<()> {
-        // A folder renamed over a listed one can match its time and size (a
-        // small ext4 folder is one block): the inode tells them apart, and the
-        // old folder's rows leave before the new one is read.
+        // A folder renamed over a listed one can match its time and size, since a
+        // small ext4 folder is one block: the inode tells them apart, and the old
+        // folder's rows leave before the new one is read.
         if recorded.is_some() && watches.listed_as_other(path, metadata)? {
             evict(
                 self.writer,
@@ -175,16 +167,12 @@ impl ReconcilePass<'_> {
             recorded = None;
         }
         let (mtime, size) = catalogue::meta_pair(metadata);
-        // A listed folder this user could not read may have been made
-        // readable (chmod, chown): only its change time moved.
+        // A folder made readable (chmod, chown) only moved its change time.
         let reopened = metadata.is_dir() && watches.unreadable.contains(path);
         if recorded == Some((mtime, size)) && !reopened {
-            return Ok(()); // metadata-only event (e.g. ATTRIB): nothing to reindex
+            return Ok(());
         }
         if scan::name_doc_stale(recorded, mtime) {
-            // A new path, or one changed on another day: (re)index its name.
-            // A file rewritten the same day keeps its name doc (content work
-            // is scheduled through the state change below).
             scan::upsert_path(self.writer, self.f, path, Some(metadata))?;
             self.outcome.index_changed = true;
         }
@@ -199,10 +187,9 @@ impl ReconcilePass<'_> {
         Ok(())
     }
 
-    /// A new or moved-in folder: watched before it is read, and each subfolder
-    /// as the walk reaches it, so an entry created during the walk is either
-    /// read or reported. A forced one is judged whole again: what the walk no
-    /// longer reaches leaves the folder list with its rows and its watch.
+    /// Walk a new or moved-in folder. Each folder is watched before it is read, so an
+    /// entry created during the walk is either read or reported. A forced walk unlists
+    /// the folders it does not reach.
     fn walk_folder(
         &mut self,
         watches: &mut Watches,
@@ -223,7 +210,7 @@ impl ReconcilePass<'_> {
     }
 }
 
-/// Drop a catalogued path that vanished or left the scope, with its tree.
+/// Drop a catalogued path that vanished or left the scope, with its tree. Returns
 /// `false` when it is kept: a vanished path on an unplugged source.
 pub(super) fn evict(
     writer: &IndexWriter,
@@ -234,8 +221,7 @@ pub(super) fn evict(
     gone: bool,
     offline_sources: &mut Option<crate::query::OfflineSources>,
 ) -> bool {
-    // An unplugged removable or network source keeps its catalogue;
-    // its files are reported as offline, not deleted.
+    // An unplugged removable or network source keeps its rows.
     if gone
         && offline_sources
             .get_or_insert_with(crate::query::OfflineSources::default)
@@ -243,11 +229,11 @@ pub(super) fn evict(
     {
         return false;
     }
-    // A folder moved away, to the trash included, is one event naming
-    // the folder and none for what it held: its whole tree goes.
+    // A folder moved away, to the trash included, is one event naming the
+    // folder and none for what it held: its whole tree goes.
     scan::delete_tree(writer, f, path);
     state.remove_tree(path);
-    // The watcher drops the watches of a deleted or moved folder itself.
+    // notify drops the watches of a deleted or moved folder itself.
     if gone {
         watches.dirs.remove_tree(path);
     } else {

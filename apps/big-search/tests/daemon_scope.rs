@@ -1,6 +1,6 @@
-//! What the daemon leaves out of the index, and how each pass agrees on it:
-//! the start's walk, a rescan, the watcher and a forced reindex apply the same
-//! ignore rules, anchored at the same source, and evict what leaves them.
+//! What the daemon leaves out of the index: the start's walk, a rescan, the
+//! watcher and a forced reindex must apply the same ignore rules, anchored at the
+//! same source, and drop what leaves them.
 #![cfg(not(miri))]
 #![expect(
     clippy::unwrap_used,
@@ -17,8 +17,6 @@ mod scratch;
 
 use daemon::*;
 
-/// A file that appears in a repository while the daemon runs is left out when
-/// the global git ignore file excludes it, as the walk leaves it out.
 #[test]
 fn global_git_ignore_covers_events() {
     let base = scratch::scratch_dir("bs-git-events");
@@ -50,9 +48,7 @@ fn global_git_ignore_covers_events() {
     );
 }
 
-/// The global git ignore file is anchored at the root of each work tree, as
-/// git reads it (gitignore(5)): its `/rootnote.md` leaves out the file at the
-/// root of the repository and not one in a folder below it.
+/// gitignore(5): the global file is anchored at the root of each work tree.
 #[test]
 fn global_ignore_anchors_at_work_tree() {
     let base = scratch::scratch_dir("bs-git-anchor");
@@ -84,8 +80,7 @@ fn global_ignore_anchors_at_work_tree() {
     assert!(paths[0].ends_with("/repo/sub/rootnote.md"), "{paths:?}");
 }
 
-/// A source inside a dot-folder indexes the files that appear in it: only what
-/// is hidden below the source is out of scope.
+/// Only what is hidden below the source is out of scope.
 #[test]
 fn hidden_source_indexes_new_files() {
     let base = scratch::scratch_dir("bs-hidden-events");
@@ -117,9 +112,7 @@ fn hidden_source_indexes_new_files() {
     );
 }
 
-/// The ignore rules apply below the source: a home inside a folder named
-/// `build` is indexed by the scan and the watcher, and a `build` folder inside
-/// it is still left out.
+/// The ignore rules apply below the source only.
 #[test]
 fn source_under_excluded_name_indexed() {
     let base = scratch::scratch_dir("bs-excluded-ancestor");
@@ -151,10 +144,7 @@ fn source_under_excluded_name_indexed() {
     assert_eq!(query_paths(&sock, "name", "artifact", &home).0, 0);
 }
 
-/// An ignore file above a source speaks only for what lies below it, as the
-/// walk reads it: a home kept as a dotfiles repository that ignores all but
-/// `.bashrc` leaves a source inside it whole, in the walk, the watcher and a
-/// forced reindex alike.
+/// Such as a home kept as a dotfiles repository that ignores all but `.bashrc`.
 #[test]
 fn ignore_file_above_source_spares_it() {
     let base = scratch::scratch_dir("bs-rules-above");
@@ -206,8 +196,7 @@ fn ignore_file_above_source_spares_it() {
     assert_eq!(found("second"), 1, "the reindex evicted the folder");
 }
 
-/// A forced reindex judges the path as new: a catalogued folder its repository
-/// came to ignore leaves with what it holds, as a new one would never enter.
+/// A forced reindex judges the path as new.
 #[test]
 fn reindex_evicts_ignored_folder() {
     let base = scratch::scratch_dir("bs-reindex-ignored");
@@ -258,8 +247,6 @@ fn reindex_evicts_ignored_folder() {
     );
 }
 
-/// A rescan judges the folder list as the walk does: a folder its repository
-/// came to ignore leaves the list and loses its watch, with its subfolders.
 #[test]
 fn rescan_unwatches_ignored_folder() {
     let base = scratch::scratch_dir("bs-rescan-ignored");
@@ -308,9 +295,7 @@ fn rescan_unwatches_ignored_folder() {
     );
 }
 
-/// A forced reindex of a folder compares its whole tree with the catalogue: a
-/// subfolder its repository came to ignore leaves every index and the folder
-/// list.
+/// A forced reindex of a folder compares its whole tree with the catalogue.
 #[test]
 fn reindex_of_parent_evicts_ignored_subtree() {
     let base = scratch::scratch_dir("bs-reindex-parent");
@@ -340,8 +325,8 @@ fn reindex_of_parent_evicts_ignored_subtree() {
         await_content_result(&home, &xdg_storage_home, &run, "innerworddeep", "inner.txt"),
         "the first walk did not index the subfolder"
     );
-    // The watcher's first content pass sweeps orphans whatever happened: let
-    // it run, so only the reindex's own deletion can ask for the next sweep.
+    // The watcher's first content pass sweeps orphans in any case: once it has
+    // run, only the reindex's own deletion asks for another sweep.
     std::fs::write(repo.join("settled.txt"), "settledwordpass").unwrap();
     assert!(
         await_content_result(
@@ -364,16 +349,13 @@ fn reindex_of_parent_evicts_ignored_subtree() {
     assert_tree_gone(&sock, &xdg_storage_home, &generated, "inner");
     assert_eq!(query_paths(&sock, "name", "generated", &home).0, 0);
     assert_eq!(catalogue_rows(&xdg_storage_home, "watch", &generated), 0);
-    // The twelve folders the reindex leaves out, still on disk, lose their
-    // watches.
+    // The twelve folders left out, still on disk, lose their watches.
     assert!(
         settles(|| inotify_watches(daemon.0.id()) + 12 <= watches),
         "the ignored folders are still watched"
     );
 }
 
-/// A forced reindex of a file its repository came to ignore takes its text out
-/// of the content index too, not only its name.
 #[test]
 fn reindex_evicts_ignored_file_content() {
     let base = scratch::scratch_dir("bs-reindex-content");
@@ -420,9 +402,7 @@ fn reindex_evicts_ignored_file_content() {
     );
 }
 
-/// A source inside another applies the ignore rules below itself, in the
-/// walk as in the watcher: an anchored rule leaves out its own folder of that
-/// name and not the outer source's, whichever pass looks.
+/// An anchored rule leaves out the folder at the top of each source, and no other.
 #[test]
 fn nested_source_anchors_its_rules() {
     let base = scratch::scratch_dir("bs-nested-anchor");
@@ -475,8 +455,6 @@ fn nested_source_anchors_its_rules() {
     assert_eq!(found("old"), 0, "the rescan indexed the excluded folder");
 }
 
-/// A `.ignore` file leaves its folders out of a forced reindex and of the
-/// watcher, as it leaves them out of the walk.
 #[test]
 fn dot_ignore_applies_to_every_pass() {
     let base = scratch::scratch_dir("bs-dot-ignore");
@@ -515,9 +493,7 @@ fn dot_ignore_applies_to_every_pass() {
     assert_eq!(found("created"), 0, "the watcher entered an ignored folder");
 }
 
-/// The effective ignore rules come before a repository's own: a `.gitignore`
-/// that brings back a folder the built-in rules leave out does not put it in
-/// the walk, as it does not in the watcher.
+/// A repository cannot bring back what the built-in rules leave out.
 #[test]
 fn effective_rules_precede_gitignore() {
     let base = scratch::scratch_dir("bs-rules-precede");
@@ -567,10 +543,9 @@ fn kernel_has_landlock() -> bool {
     version > 0
 }
 
-/// Guards: security refusal: a PDF reader taken over by the file it reads
-/// cannot write in the folders the daemon indexes, a disk mounted later
-/// included. Passes without running on a kernel that has no Landlock, unless
-/// `LANDLOCK_TESTS_REQUIRED` is set.
+/// A PDF reader taken over by the file it reads must not write in the folders the
+/// daemon indexes. On a kernel without Landlock the test passes without running,
+/// unless `LANDLOCK_TESTS_REQUIRED` is set.
 #[test]
 fn extractor_cannot_write_sources() {
     use std::os::unix::fs::PermissionsExt;

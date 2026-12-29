@@ -1,14 +1,11 @@
-//! Which mount holds a path, read from `/proc/self/mountinfo`.
-//!
-//! The kernel's own table instead of a `findmnt` child per question: no
-//! process to spawn, nothing to hang when a network mount is gone, and the
-//! answer is the mount namespace this service actually runs in.
+//! Which mount holds a path, read from `/proc/self/mountinfo`, the kernel's table
+//! for this process's own mount namespace; and what a change in it means for the
+//! sources.
 
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
-/// The mount a path lives on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Mount {
     pub fstype: String,
@@ -23,14 +20,13 @@ pub(crate) fn mount_for(path: &Path) -> Option<Mount> {
     innermost(&table, &path)
 }
 
-/// The deepest mount point above `path`. Among equal points the last wins:
-/// that is the mount stacked on top, the one a lookup actually reaches.
+/// The deepest mount point above `path`; among equal points the last, which is
+/// stacked on top.
 fn innermost(table: &[u8], path: &Path) -> Option<Mount> {
     innermost_entry(table, path).map(|(_, mount)| mount)
 }
 
 fn innermost_entry(table: &[u8], path: &Path) -> Option<(PathBuf, Mount)> {
-    // The later of two mounts at one depth is the one on top.
     let mut best: Option<(usize, PathBuf, Mount)> = None;
     for line in table.split(|&byte| byte == b'\n') {
         let Some((point, mount)) = parse_line(line) else {
@@ -50,11 +46,10 @@ fn innermost_entry(table: &[u8], path: &Path) -> Option<(PathBuf, Mount)> {
     best.map(|(_, point, mount)| (point, mount))
 }
 
-/// Whether the tree at `root` may change where this machine does not see it,
-/// so its folder times prove nothing: it lives on, or holds, a disk that comes
-/// and goes or another machine's folder. A disk mounted in a folder the walk
-/// leaves out, a hidden or ignored one, holds nothing the index shows. `true`
-/// when the mount table cannot be read.
+/// Whether the tree at `root` may change where this machine does not see it, so
+/// its folder times prove nothing: it is on, or holds, a disk that comes and goes
+/// or another machine's folder. A mount in a folder the walk leaves out does not
+/// count. `true` when the mount table cannot be read.
 pub fn detachable(root: &Path, scope: &crate::scan::Scope) -> bool {
     let (Ok(root), Ok(table)) = (
         std::fs::canonicalize(root),
@@ -77,9 +72,8 @@ fn detachable_in(table: &[u8], root: &Path, scope: &crate::scan::Scope) -> bool 
             })
 }
 
-/// FAT and exFAT, written by other systems, keep no folder times worth
-/// trusting nor stable inode numbers; the other paths are where the system
-/// mounts disks that come and go.
+/// FAT and exFAT keep no folder times worth trusting nor stable inode numbers.
+/// The paths are where the system mounts disks that come and go.
 fn detachable_mount(point: &Path, mount: &Mount) -> bool {
     matches!(mount.fstype.as_str(), "vfat" | "exfat" | "msdos")
         || crate::scan_roots::classify_fstype(&mount.fstype)
@@ -121,8 +115,8 @@ impl MountTable {
         Ok(mounts)
     }
 
-    /// Block until something is mounted or unmounted: the kernel raises
-    /// `POLLPRI` on the table, so the wait costs nothing.
+    /// Block until something is mounted or unmounted: the kernel raises `POLLPRI`
+    /// on the table.
     pub fn wait(&self) -> std::io::Result<()> {
         use std::os::fd::AsRawFd;
         let mut table = libc::pollfd {
@@ -143,12 +137,11 @@ impl MountTable {
     }
 }
 
-/// Whether a mount in only one of two sorted tables lies inside a root, where
-/// the walk would enter it, or holds one: a disk mounted above a source
-/// replaces what the source shows. A disk mounted in a folder the walk leaves
-/// out, a hidden or ignored one, changes nothing the index shows. The mount
-/// id tells apart a disk mounted over another at the same point. `scope` is
-/// dereferenced only for a mount that changed inside a root.
+/// Whether a mount in only one of two sorted tables is above a root, where it
+/// replaces what the source shows, or inside one, where the walk would enter it.
+///
+/// The mount id tells apart a disk mounted over another at the same point. `scope`
+/// is dereferenced only for a mount that changed inside a root.
 #[must_use]
 pub fn source_mounts_changed(
     before: &[(PathBuf, u64)],
@@ -187,8 +180,8 @@ fn parse_line(line: &[u8]) -> Option<(PathBuf, Mount)> {
     ))
 }
 
-/// The kernel writes space, tab, newline and backslash in mount fields as
-/// `\ooo` octal escapes.
+/// The kernel writes space, tab, newline and backslash in mount fields as `\ooo`
+/// octal escapes.
 fn unescape_octal(field: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(field.len());
     let mut rest = field;
@@ -211,9 +204,8 @@ fn unescape_octal(field: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Filesystem UUID and label of a block device, from the names udev gives it
-/// under `/dev/disk/by-uuid` and `/dev/disk/by-label`. `None` for either when
-/// the source is not a device node or udev has no such name for it.
+/// Filesystem UUID and label of a block device, from the links udev makes under
+/// `/dev/disk`; `None` for one it has no link for.
 pub(crate) fn uuid_label(source: &str) -> (Option<String>, Option<String>) {
     let Ok(device) = std::fs::canonicalize(source) else {
         return (None, None);
@@ -256,8 +248,8 @@ mod tests {
     use crate::test_env::{EnvVarGuard, env_lock, scratch_dir};
     use std::os::unix::ffi::OsStrExt;
 
-    /// The walk's scope with `build/` in the effective rules, and the guards
-    /// that hold its environment until the test ends.
+    /// The walk's scope with `build/` in the effective rules, and the guards that hold
+    /// its environment until the test ends.
     fn scope_leaving_out_build() -> (
         std::sync::MutexGuard<'static, ()>,
         [EnvVarGuard; 2],
@@ -275,8 +267,6 @@ mod tests {
         (lock, env, crate::scan::Scope::compile())
     }
 
-    /// Guards: performance: only a mount the walk would enter, or one above a
-    /// source, asks for a walk.
     #[test]
     fn mount_in_or_above_source() {
         let (_lock, _env, scope) = scope_leaving_out_build();
@@ -348,8 +338,6 @@ mod tests {
         assert!(detachable(Path::new("/nonexistent/source"), &scope));
     }
 
-    /// Guards: performance: a share mounted in a hidden or ignored folder
-    /// leaves the source's saved folder list trusted, so a start does not walk.
     #[test]
     fn detachable_mounts_are_found() {
         let (_lock, _env, scope) = scope_leaving_out_build();
@@ -373,8 +361,8 @@ mod tests {
         );
     }
 
-    /// Guards: regression: a mount point that is not UTF-8 (a FAT label in
-    /// Latin-1) is read, and every other line of the table with it.
+    /// A FAT label in Latin-1 makes a mount point that is not UTF-8; the other lines
+    /// must still be read.
     #[test]
     fn non_utf8_mount_point_reads() {
         let (_lock, _env, scope) = scope_leaving_out_build();
