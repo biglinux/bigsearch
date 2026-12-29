@@ -209,9 +209,9 @@ fn edits_follow_parsed_folders() {
 
 #[test]
 fn faults_name_unknown_settings() {
-    let text = "[defaults]\ncontnt = false\ncontent_index_mode = \"freq\"\n\
+    let text = "[defaults]\ncontents = false\ncontent_index_mode = \"freq\"\n\
                 symlink_policy = \"local-exact\"\nextract_max_mb = 8\n\n\
-                [histroy]\nenabled = false\n\n\
+                [versions]\nenabled = false\n\n\
                 [[source]]\npath = \"/mnt/disk\"\nsymlink_policy = \"everywhere\"\n\
                 content_index_mode = \"basic\"\n";
     let mut found = faults(text);
@@ -220,8 +220,8 @@ fn faults_name_unknown_settings() {
         found,
         [
             r#""content_index_mode" is not a setting of [[source]]"#,
-            r#""contnt" is not a setting of [defaults]"#,
-            r#""histroy" is not a table of this file"#,
+            r#""contents" is not a setting of [defaults]"#,
+            r#""versions" is not a table of this file"#,
             r#"content_index_mode = "freq" is not a known value and reads as the default"#,
             r#"symlink_policy = "everywhere" is not a known value and reads as the default"#,
         ]

@@ -34,7 +34,7 @@ Usage:
   big-search content <query>           search inside the indexed files
   big-search both <query>              names and contents, without duplicates
   big-search config show               the settings in force
-  big-search config preset low-memory  the profile for a weak machine
+  big-search config preset low-memory  settings for a machine with little memory
   big-search reindex                   rebuild the index of the searched folders
   big-search reindex ROOT...           an index of only these folders, until the
                                        next reindex or service start
@@ -42,12 +42,12 @@ Usage:
 Commands:
   count           count catalogued entries; takes --under DIR
   list            list paths; takes --under DIR, -n N and -0
-  daemon          the service: local server and change watcher; run it from
-                  big-search.service, which restarts it when a source comes or goes
+  daemon          the service itself; run it from big-search.service, which starts
+                  it again when a disk it indexes comes or goes
   status          what the service is doing
   pause/resume    pause or resume background indexing
   rescan          look for changes made while the service was stopped
-  rebuild         ask the service to rebuild
+  rebuild         read every folder again, with the settings in force
   origin          where a file came from
   versions        the earlier versions kept of a file
   forget-versions forget the versions kept of a file
@@ -565,7 +565,7 @@ fn print_search_notes(words: &str, outcome: &big_indexd_client::QueryOutcome, co
     }
     if content_off {
         print_note(
-            "content search is off in this profile; `big-search config preset balanced` turns it on",
+            "the settings leave contents unread; `big-search config preset balanced` reads them",
         );
     }
     if outcome.truncated {

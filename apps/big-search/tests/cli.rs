@@ -188,10 +188,10 @@ fn config_show_matches_documented_file() {
     );
     assert_eq!(settings(&shown), documented);
 
-    fs::write(file.trim(), "[defaults]\ncontnt = false\n").unwrap();
+    fs::write(file.trim(), "[defaults]\ncontents = false\n").unwrap();
     let shown = run(&home, &xdg_storage_home, &["config", "show"]);
     assert!(
-        shown.contains(r#""contnt" is not a setting of [defaults]"#),
+        shown.contains(r#""contents" is not a setting of [defaults]"#),
         "{shown}"
     );
 }
@@ -469,7 +469,7 @@ fn stray_arguments_refused() {
         assert!(output.stdout.is_empty(), "{args:?}");
     }
     assert!(run(&home, &data, &["daemon", "--help"]).contains("Usage"));
-    assert!(run(&home, &data, &["config", "set", "-h"]).contains("Profiles"));
+    assert!(run(&home, &data, &["config", "set", "-h"]).contains("names-only"));
 }
 
 /// An option a command does not know is named, never searched for: a query
