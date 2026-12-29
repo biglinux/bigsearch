@@ -509,6 +509,74 @@ fn failed_index_passes_saves_on() {
     assert_eq!(kept, [during, after]);
 }
 
+/// A start that a full disk refused trusts no saved run at the next one: the
+/// disk refuses to forget it too, until the stop.
+#[test]
+fn failed_start_forgets_saved_run() {
+    let _lock = env_lock();
+    let base = scratch_dir("bs-watch-failed-start");
+    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
+    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let _wait = EnvVarGuard::set("BIG_SEARCH_FAILURE_WAIT_MS", "60000");
+    let roots = [base.join("docs")];
+    std::fs::create_dir_all(&roots[0]).unwrap();
+    let inode = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&roots[0]).unwrap());
+    let state_db = base.join("state.db");
+    let open_state = |namespace| State::open(&state_db, namespace).unwrap();
+    let watch_list = open_state(crate::catalogue::WATCH_NAMESPACE);
+    watch_list.set_meta("watch_fingerprint", Some(1)).unwrap();
+    let state = open_state(crate::catalogue::NAME_NAMESPACE);
+    let disk = crate::sqlite::open_store(&state_db, Duration::ZERO).unwrap();
+    disk.execute_batch(
+        "CREATE TRIGGER full_for_insert BEFORE INSERT ON meta
+         BEGIN SELECT RAISE(ABORT, 'disk full'); END;
+         CREATE TRIGGER full_for_delete BEFORE DELETE ON meta
+         BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+    )
+    .unwrap();
+
+    let activity = Arc::new(AtomicU8::new(ACTIVITY_INDEXING));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let inotify = start_inotify(tx.clone(), roots.to_vec()).unwrap();
+    let seen = Arc::clone(&activity);
+    let stop = std::thread::spawn(move || {
+        while seen.load(Ordering::Relaxed) != ACTIVITY_FAILED {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        disk.execute_batch("DROP TRIGGER full_for_insert; DROP TRIGGER full_for_delete;")
+            .unwrap();
+        tx.send(WatchMessage::Stop(75)).unwrap();
+    });
+    let status = run(
+        crate::index::open_or_create(&base.join("index")).unwrap(),
+        crate::index::create_content_fixture(
+            &base.join("content"),
+            tantivy::schema::IndexRecordOption::Basic,
+        )
+        .unwrap(),
+        WatchScope {
+            roots: &roots,
+            dirs: StartDirs::Saved(vec![(roots[0].clone(), inode)], SystemTime::now()),
+            watch_list,
+            started: SystemTime::now(),
+            fingerprint: Some(1),
+        },
+        state,
+        WatchRuntime::new(Arc::default(), activity, Arc::default(), Arc::default()),
+        inotify,
+        rx,
+        crate::history::SharedHistory::new(crate::history::History::open(
+            &big_search_config::FileHistory {
+                enabled: false,
+                ..Default::default()
+            },
+        )),
+    );
+    assert_eq!(status.unwrap(), 75);
+    stop.join().unwrap();
+    assert!(!run_is_recorded(&open_state(crate::catalogue::WATCH_NAMESPACE)).unwrap());
+}
+
 /// Guards: privacy: a file deleted while the daemon waits after a failure
 /// takes its recorded origin along.
 #[test]
