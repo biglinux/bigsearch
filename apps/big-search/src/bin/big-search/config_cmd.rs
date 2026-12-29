@@ -1,4 +1,4 @@
-//! The `config` subcommand: inspect and edit config.toml from the CLI.
+//! The `config` subcommand: shows and changes `config.toml`.
 
 use crate::arguments::{operands, usage_error};
 use crate::color::{bold, dim, green, yellow};
@@ -32,9 +32,8 @@ Presets:
   balanced       contents, sized for this machine
   complete       contents, with more text per file and better ranking";
 
-/// `config`: inspect and change config.toml without a text editor. Only what
-/// writes a setting or names the file seeds the template: a new file restarts
-/// the service through big-search-config.path.
+/// Only what writes a setting or names the file writes the template: a new file
+/// restarts the service through big-search-config.path.
 pub(crate) fn cmd_config(tokens: &[String]) -> Result<()> {
     match operands(tokens)?.as_slice() {
         [] => crate::color::print_help(USAGE),
@@ -208,9 +207,8 @@ fn print_setting(key: &str, value: impl std::fmt::Display, note: &str) {
     }
 }
 
-/// The posting detail the content index on disk holds, which `auto` keeps
-/// whatever this shell's memory would choose; when there is none to reuse,
-/// the detail a new one would get.
+/// The posting detail of the content index on disk, which `auto` keeps, or the one a
+/// new index would get.
 fn content_index_detail() -> String {
     let dir = paths::content_index_dir();
     if !dir.join("meta.json").exists() {
@@ -306,7 +304,6 @@ fn seed_template() -> Result<()> {
         .with_context(|| format!("write {}", paths::config_file().display()))
 }
 
-/// Write a yes/no key into the `[history]` or `[origin]` table of the file.
 fn set_table_flag(
     write: fn(&[(&str, &str)]) -> std::io::Result<()>,
     key: &str,
@@ -322,8 +319,7 @@ fn set_default_config_value(key: &str, literal: String) -> Result<()> {
     set_default_config_literals(&[(key, literal)])
 }
 
-/// Apply one of the named profiles, defined in `big-search-config` and shared
-/// with the settings window.
+/// The presets are defined in `big-search-config`, for the settings window too.
 fn apply_config_preset(name: &str) -> Result<()> {
     let preset = big_search_config::Preset::parse(name)
         .ok_or_else(|| usage_error(format!("unknown preset: {name}")))?;
@@ -332,12 +328,8 @@ fn apply_config_preset(name: &str) -> Result<()> {
         .with_context(|| format!("write {}", paths::config_file().display()))
 }
 
-/// Write settings into `[defaults]`, keeping the person's comments and layout.
-///
-/// The rewriting itself lives in `big-search-config`, which the desktop's
-/// settings window uses too: one description of the file, so the two ways of
-/// changing it cannot disagree about what a line means. That crate replaces
-/// the file through a rename.
+/// Keeps the person's comments and layout: `big-search-config`, which the settings
+/// window uses too, rewrites the file.
 fn set_default_config_literals(values: &[(&str, String)]) -> Result<()> {
     seed_template()?;
     let pairs: Vec<(&str, &str)> = values

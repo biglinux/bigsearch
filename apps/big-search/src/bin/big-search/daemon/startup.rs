@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 use tantivy::Index;
 
-/// What the startup sync hands to the incremental watcher.
+/// What the startup sync hands to the watcher.
 pub struct StartupSync {
     pub roots: Vec<PathBuf>,
     pub state: catalogue::State,
@@ -16,9 +16,8 @@ pub struct StartupSync {
     pub fingerprint: Option<i64>,
 }
 
-/// Find the folders to watch: the list the last run saved when it still
-/// applies, else a walk that reconciles the catalogue with the disk and prunes
-/// stale content.
+/// Finds the folders to watch: the list the last run saved when it still applies, else
+/// a walk that reconciles the catalogue with the disk and prunes stale content.
 pub fn startup_sync(
     available: &[&sources::Source],
     index: &Index,
@@ -31,20 +30,18 @@ pub fn startup_sync(
     let roots: Vec<PathBuf> = available.iter().map(|s| s.path.clone()).collect();
     log::debug!("scan sources: {roots:?}");
     let fingerprint = run_fingerprint(&roots)?;
-    // A removable disk or a network folder changes on other machines, where
-    // folder times need not move (FAT and exFAT written by Windows). The scope
-    // is compiled after run_fingerprint writes the rules it reads.
+    // A removable disk or a network folder changes on other machines, where folder
+    // times need not move (FAT and exFAT written by Windows). The scope reads the rules
+    // that `run_fingerprint` writes.
     let scope = scan::Scope::compile();
     let detachable = available.iter().any(|s| s.is_detachable(&scope));
     let empty = index::document_count(&index::fixed_reader(index)?) == 0;
     let mut state = startup_name_state(empty, content_index)?;
     let mut watch_list =
         catalogue::State::open(&paths::state_db_path(), catalogue::WATCH_NAMESPACE)?;
-    // The walk reads the metadata of every entry of the sources. An index
-    // whose last run watched every folder, under the same available sources
-    // and ignore rules, watches that list again instead; `big-search rescan`
-    // walks on request. A clock set back since that run makes folder times
-    // useless for the catch-up.
+    // The walk reads the metadata of every entry. When the last run watched every
+    // folder, under the same sources and ignore rules, its list serves instead. A clock
+    // set back since that run makes folder times useless for the catch-up.
     if !empty
         && !detachable
         && let Some((dirs, last_started)) = trusted_saved_list(&watch_list, fingerprint, started)
@@ -59,8 +56,8 @@ pub fn startup_sync(
             fingerprint,
         });
     }
-    // A start cut short during the walk must walk again, so a record that
-    // cannot be dropped must not outlive this start.
+    // A start cut short during the walk must walk again, so a record that cannot be
+    // dropped ends this start.
     watch::forget_saved_run(&watch_list).context("forget the saved folders")?;
     watch_list.clear();
     let walked = walk_at_start(index, content_index, &roots, &mut state)?;
@@ -74,9 +71,9 @@ pub fn startup_sync(
     })
 }
 
-/// The fingerprint a run is recorded under: the sources, the effective ignore
-/// rules and the global git ignore file the walker honors too. `None` when the
-/// rules could not be written, and then the run records nothing.
+/// What a run is recorded under: the sources, the ignore rules in force and git's
+/// global ignore file, which the walker honors too. `None` when the rules cannot be
+/// written or the global file read, and then the run records nothing.
 fn run_fingerprint(roots: &[PathBuf]) -> Result<Option<i64>> {
     let rules = match scan::write_effective_ignore() {
         Ok(rules) => rules,
@@ -101,23 +98,21 @@ fn run_fingerprint(roots: &[PathBuf]) -> Result<Option<i64>> {
     Ok(Some(watch::fingerprint(roots, &rules, &git_excludes)))
 }
 
-/// The startup walk: reconcile the catalogue with the disk and prune stale
-/// content.
 fn walk_at_start(
     index: &Index,
     content_index: &Index,
     roots: &[PathBuf],
     state: &mut catalogue::State,
 ) -> Result<scan::SyncOutcome> {
-    // The index may be missing most of the catalogue: going on from it silently
-    // is worse than a visible failure and a fresh attempt.
+    // The index may be missing most of the catalogue: a visible failure and a fresh
+    // attempt serve better than going on from it.
     let walked = sync_with_retry(index, roots, state).context("sync failed after retries")?;
     prune_content_at_start(content_index);
     Ok(walked)
 }
 
-/// The saved folders and when their run started, when the record matches
-/// `fingerprint` and the clock has not gone back past that start.
+/// The saved folders and when their run started, when the record matches `fingerprint`
+/// and the clock has not gone back past that start.
 fn trusted_saved_list(
     watch_list: &catalogue::State,
     fingerprint: Option<i64>,
@@ -130,8 +125,8 @@ fn trusted_saved_list(
     Some((saved_watch_dirs(watch_list)?, last_started))
 }
 
-/// Every folder of the saved list with its inode, in path order, or None when
-/// the list is empty or unreadable.
+/// Every saved folder with its inode, in path order; `None` when the list is empty or
+/// unreadable.
 fn saved_watch_dirs(watch_list: &catalogue::State) -> Option<Vec<(PathBuf, u64)>> {
     const PAGE: usize = 4096;
     let mut dirs = Vec::new();
@@ -156,14 +151,10 @@ fn saved_watch_dirs(watch_list: &catalogue::State) -> Option<Vec<(PathBuf, u64)>
     (!dirs.is_empty()).then_some(dirs)
 }
 
-/// The name state the startup walk reconciles against.
 fn startup_name_state(empty: bool, content_index: &Index) -> Result<catalogue::State> {
-    // An empty name index is rebuilt from the walk below. The content
-    // index is another matter: its rows are kept unless it is empty too,
-    // the same rule as for a full one: a new name schema (which
-    // recreates the name index) must not re-extract every document,
-    // hours on a slow disk. Rows of files gone by then are pruned after
-    // the walk.
+    // An empty name index is filled again by the walk. The content rows are kept unless
+    // the content index is empty too: reading every document again takes hours on a
+    // slow disk. Rows of files gone by then are pruned after the walk.
     if let Err(e) = recovery::match_content_state(content_index) {
         log::warn!("check content index state: {e:#}");
     }
@@ -177,8 +168,7 @@ fn startup_name_state(empty: bool, content_index: &Index) -> Result<catalogue::S
     Ok(state)
 }
 
-/// Startup reconcile with bounded retries: a transient failure (slow mount,
-/// I/O hiccup) gets two more chances before the daemon gives up and exits.
+/// Gives a transient failure (a slow mount, an I/O error) two more attempts.
 fn sync_with_retry(
     index: &Index,
     roots: &[PathBuf],
@@ -206,11 +196,8 @@ fn sync_with_retry(
 }
 
 fn prune_content_at_start(content_index: &Index) {
-    // The sync just deleted every catalogue row whose file is
-    // gone. Their content documents would otherwise keep
-    // answering searches, so clear them before serving, and
-    // uncapped, because a first start after an upgrade can face
-    // millions of them and the per-pass cap would take days.
+    // The documents of the rows the sync deleted would keep answering searches. No cap:
+    // at the cap of a pass, millions of them would take days.
     match content::prune_orphaned_content(content_index, usize::MAX) {
         Ok((0, _)) => {}
         Ok((removed, _)) => {
@@ -218,9 +205,8 @@ fn prune_content_at_start(content_index: &Index) {
         }
         Err(e) => log::warn!("content prune at start failed: {e:#}"),
     }
-    // Documents no state row references at all, left behind by
-    // every past `clear_content_state`. Only a walk of the index
-    // itself finds them.
+    // Documents left without a row when the rows were cleared: only a walk of the index
+    // finds them.
     match content::prune_unreferenced_content_docs(content_index) {
         Ok(0) => {}
         Ok(removed) => {

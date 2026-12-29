@@ -1,10 +1,10 @@
-//! Who may write the indexes: one reindex, or one daemon.
+//! Who may write the indexes: one reindex, or one service.
 use anyhow::{Context, Result};
 use big_search::paths;
 
-/// Take the lock at [`paths::lock_path`] without waiting: `None` when another
-/// process holds it. Keep the file open for as long as the indexes are used; the
-/// kernel releases the lock with it, also after a crash.
+/// Takes the lock at [`paths::lock_path`] without waiting: `None` when another process
+/// holds it. The kernel releases it with the file, also after a crash, so keep the file
+/// open while the indexes are used.
 pub fn acquire_index_lock() -> Result<Option<std::fs::File>> {
     let path = paths::lock_path();
     let file = std::fs::OpenOptions::new()
@@ -22,10 +22,9 @@ pub fn acquire_index_lock() -> Result<Option<std::fs::File>> {
     }
 }
 
-/// Whether a daemon of this session accepts connections, as the kernel lists
-/// its socket: the unit lets the daemon connect to none. Asked beside the lock,
-/// which a daemon of an earlier version, still running after an upgrade, holds
-/// elsewhere.
+/// Whether a service of this session accepts connections, from the kernel's list of
+/// sockets: the unit lets the service connect to none. Asked beside the lock, since a
+/// service running from before an upgrade may hold another one.
 pub fn daemon_listens() -> bool {
     /// `__SO_ACCEPTCON`, the flags of a socket that listens.
     const LISTENS: &str = "00010000";

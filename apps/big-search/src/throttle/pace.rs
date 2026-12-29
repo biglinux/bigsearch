@@ -1,13 +1,13 @@
-//! How long the indexer waits, and why: the pressure the kernel reports, what
-//! the rest of the machine uses, and the battery.
+//! How long the indexer rests, from the pressure the kernel reports, what the rest of
+//! the machine uses, and the battery.
 
 use super::own_cgroup_dir;
 use std::io::Read;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-// Read on demand, at most once per second across extraction workers. No new
-// monitor thread, timer, or privileged PSI trigger. Never called by queries.
+/// When the pressure was read and the delay it asks for, shared by the extraction
+/// workers.
 static PRESSURE: Mutex<Option<(Instant, Duration)>> = Mutex::new(None);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -57,7 +57,7 @@ fn read_pressure(path: impl AsRef<std::path::Path>) -> Option<Pressure> {
 }
 
 fn pressure_delay(memory: Option<Pressure>, io: Option<Pressure>) -> Duration {
-    // Policy thresholds, not measured optima. Unknown PSI adds no delay.
+    // The thresholds are a policy. Unknown pressure adds no delay.
     if memory.is_some_and(|p| p.full >= 2.0 || p.some >= 20.0) {
         Duration::from_millis(250)
     } else if io.is_some_and(|p| p.full >= 10.0 || p.some >= 50.0) {
@@ -67,7 +67,7 @@ fn pressure_delay(memory: Option<Pressure>, io: Option<Pressure>) -> Duration {
     }
 }
 
-/// How contended the machine is, as far as background extraction should care.
+/// How contended the machine is, for background extraction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Load {
     Calm,
@@ -84,7 +84,7 @@ struct Signals {
     /// I/O stall of everything else: system `some` minus this service's own.
     others_io: f64,
     memory: Option<Pressure>,
-    /// CPU the rest of the machine used, in logical CPUs, since the previous batch.
+    /// CPU the rest of the machine used while the batch ran, in logical CPUs.
     others_cores: f64,
     /// Physical cores this process may run on, and whether some carry two
     /// hardware threads (SMT); see [`topology`].
@@ -95,8 +95,8 @@ struct Signals {
     on_battery: bool,
 }
 
-/// How much this service would be in the way where the unit's CPU weight cannot
-/// see it: an SMT sibling, memory, disk and battery (DESIGN.md section 7).
+/// How much this service would be in the way where the unit's CPU weight cannot see it:
+/// a shared SMT core, memory, disk and battery.
 fn classify_load(signals: Signals) -> Load {
     let Signals {
         own_io,
@@ -123,10 +123,8 @@ fn classify_load(signals: Signals) -> Load {
     }
 }
 
-/// Physical cores and whether any carries two hardware threads, over the CPUs
-/// this process may run on; read once. Hardware threads of one core list each
-/// other in `thread_siblings_list`. A CPU whose topology cannot be read counts
-/// as a core of its own.
+/// Physical cores this process may run on, and whether any carries two hardware
+/// threads; read once. A CPU whose topology cannot be read counts as a core of its own.
 fn topology() -> (f64, bool) {
     static TOPOLOGY: std::sync::OnceLock<(f64, bool)> = std::sync::OnceLock::new();
     *TOPOLOGY.get_or_init(|| {
@@ -163,8 +161,8 @@ fn topology() -> (f64, bool) {
     })
 }
 
-/// Rest after a batch that took `work`: a duty cycle of 80 % on a calm
-/// machine, 50 %, 20 %, and a fixed long rest under real pressure.
+/// The rest after a batch that took `work`: a duty cycle of 80 %, 50 % or 20 %, and a
+/// fixed long rest under real pressure.
 fn pause_after(work: Duration, load: Load) -> Duration {
     match load {
         Load::Calm => (work / 4).max(Duration::from_millis(50)),
@@ -174,14 +172,11 @@ fn pause_after(work: Duration, load: Load) -> Duration {
     }
 }
 
-/// How long the content backfill should rest after a batch that took `work`,
-/// and the load that decided it.
+/// How long to rest after a batch, and the load that decided it.
 ///
-/// The duty cycle is kept on the CPU time the service used in the batch, not
-/// on the batch's wall time: at idle priority on a busy machine most of that
-/// time is spent waiting for a CPU, which harms nobody, and resting four times
-/// as long as that waiting would turn a half-minute batch into a two-minute
-/// pause.
+/// `work` is the wall time of the batch, and the duty cycle counts only the CPU time in
+/// it: at idle priority on a busy machine most of the batch is waiting for a CPU, which
+/// disturbs nobody.
 pub(crate) fn backfill_pace(work: Duration) -> (Load, Duration) {
     let cgroup = own_cgroup_dir();
     let own = |name: &str| {
@@ -208,13 +203,13 @@ pub(crate) fn backfill_pace(work: Duration) -> (Load, Duration) {
     (load, pause_after(used, load))
 }
 
-/// The last `(when, whole-machine busy CPU seconds, this cgroup's CPU seconds)`,
-/// so each backfill cycle measures what the others used during it.
+/// The start of the window [`backfill_pace`] judges, with the busy CPU seconds of the
+/// whole machine and of this cgroup until then.
 static CPU_SAMPLE: Mutex<Option<(Instant, f64, f64)>> = Mutex::new(None);
 
-/// Start the window [`backfill_pace`] judges: what the others use while a batch
-/// runs. Measured from the previous batch, the first batch after a quiet spell
-/// would average minutes of idle machine and run flat out under load.
+/// Starts the window [`backfill_pace`] judges. Measured from the previous batch, the
+/// first one after a quiet spell would average minutes of idle machine and run at full
+/// speed under load.
 pub(crate) fn begin_cpu_window() {
     let own = own_cgroup_dir();
     if let (Some(busy), Some(own)) = (
@@ -227,9 +222,8 @@ pub(crate) fn begin_cpu_window() {
     }
 }
 
-/// Over the window since the previous call: the cores the rest of the machine
-/// kept busy, and the CPU time this service used. Zero cores and no time on
-/// the first call, and whenever a counter cannot be read.
+/// The cores the rest of the machine kept busy during the window, and the CPU time this
+/// service used. Zero cores and no time without a window or a readable counter.
 fn window_usage(cgroup: Option<&std::path::Path>) -> (f64, Option<Duration>) {
     let (Some(busy), Some(own)) = (machine_busy_seconds(), cgroup.and_then(cgroup_cpu_seconds))
     else {
@@ -254,9 +248,8 @@ fn window_usage(cgroup: Option<&std::path::Path>) -> (f64, Option<Duration>) {
     )
 }
 
-/// Busy CPU time of the whole machine, in seconds: the first line of
-/// `/proc/stat`, everything except idle and iowait (guest time is already
-/// inside user and nice).
+/// Busy CPU seconds of the whole machine, from the first line of `/proc/stat`: all but
+/// idle and iowait. Guest time is already inside user and nice.
 fn machine_busy_seconds() -> Option<f64> {
     let text = std::fs::read_to_string("/proc/stat").ok()?;
     let fields: Vec<u64> = text
@@ -286,8 +279,8 @@ fn cgroup_cpu_seconds(cgroup: &std::path::Path) -> Option<f64> {
     Some(usec as f64 / 1e6)
 }
 
-/// Whether the machine has a mains supply and none of them is plugged in.
-/// A desktop with no mains entry at all is never "on battery".
+/// Whether the machine has a mains supply and none is plugged in. A desktop without a
+/// mains entry is never on battery.
 pub(crate) fn on_battery() -> bool {
     let Ok(supplies) = std::fs::read_dir("/sys/class/power_supply") else {
         return false;
@@ -307,9 +300,8 @@ pub(crate) fn on_battery() -> bool {
     has_mains
 }
 
-/// Yield briefly before expensive background extraction when PSI reports
-/// contention. The finite wait preserves forward progress and never changes
-/// the user's preferences or the priority of the query/UI thread.
+/// Waits briefly before an extraction while the kernel reports contention. The wait is
+/// finite, so indexing always advances.
 pub(crate) fn yield_for_pressure() {
     let delay = {
         let mut sample = PRESSURE.lock().unwrap_or_else(|poison| poison.into_inner());
@@ -327,7 +319,7 @@ pub(crate) fn yield_for_pressure() {
         }
         sample.as_ref().map_or(Duration::ZERO, |(_, delay)| *delay)
     };
-    // No lock is held while waiting. This code runs only in extraction workers.
+    // The lock is released before the wait.
     if !delay.is_zero() {
         std::thread::sleep(delay);
     }
@@ -361,7 +353,6 @@ mod tests {
             some: 30.0,
             full: 5.0,
         };
-        // Four SMT cores, two workers: nothing else running.
         let idle = Signals {
             memory: Some(calm),
             cores: 4.0,
@@ -402,8 +393,8 @@ mod tests {
         assert_eq!(classify_load(with(2.5, idle)), Load::Busy);
         // Every core busy: each worker would share one.
         assert_eq!(classify_load(with(4.0, idle)), Load::Heavy);
-        // Without SMT a busy machine is no reason to wait: a worker takes no
-        // more of a program's CPU than the unit's weight gives it.
+        // Without SMT, a worker takes no more of a program's CPU than the unit's weight
+        // gives it.
         let no_smt = Signals { smt: false, ..idle };
         assert_eq!(classify_load(with(4.0, no_smt)), Load::Calm);
         // One SMT core and one worker: background noise already shares it.
@@ -422,7 +413,7 @@ mod tests {
         assert_eq!(pause_after(work, Load::Moderate), work);
         assert_eq!(pause_after(work, Load::Busy), Duration::from_secs(8));
         assert_eq!(pause_after(work, Load::Heavy), Duration::from_secs(30));
-        // A tiny batch still leaves room for the kernel to notice others.
+        // An empty batch still rests, so the kernel notices the other programs.
         assert_eq!(
             pause_after(Duration::ZERO, Load::Calm),
             Duration::from_millis(50)

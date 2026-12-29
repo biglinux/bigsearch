@@ -1,7 +1,10 @@
-//! big-search: lean unprivileged search of file names and contents, kept current by watching the disk.
+//! The `big-search` command, which is also the service.
 //!
-//! `config_cmd` serves `config`, `reindex_cmd` serves `reindex`, `daemon` the service;
-//! `index_lock` keeps the last two from writing at once.
+//! - `arguments`: the grammar of the command line.
+//! - `color`: color in the program's own output.
+//! - `config_cmd`, `reindex_cmd`: the `config` and `reindex` subcommands.
+//! - `daemon`: the service.
+//! - `index_lock`: one writer of the indexes at a time, the service or a reindex.
 mod arguments;
 mod color;
 mod config_cmd;
@@ -93,11 +96,11 @@ bidirectional characters in names print as escapes (\\u{1b}).";
 fn main() -> ExitCode {
     // SAFETY: called before any thread is spawned.
     unsafe {
-        // Rust ignores SIGPIPE, and `big-search x | head` would panic on the
-        // closed pipe instead of ending quietly.
+        // Rust ignores SIGPIPE, and `big-search x | head` would panic on the closed
+        // pipe.
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-        // One malloc arena: the few threads allocate in bursts, and an arena
-        // for each raises the peak memory of a reindex with no gain in time.
+        // One malloc arena: one for each thread raises the peak memory of a reindex
+        // with no gain in time.
         #[cfg(target_env = "gnu")]
         libc::mallopt(libc::M_ARENA_MAX, 1);
     }
@@ -166,9 +169,8 @@ fn prepare_data_dir() {
     )
     .init();
 
-    // Every command may write the data folder, and the shell's umask would
-    // leave it readable by other accounts. The daemon refuses to start on this
-    // error; elsewhere a warning is enough.
+    // Every command may write the data folder, and the shell's umask would leave it
+    // readable by other accounts. Only the service refuses to start on this error.
     if let Err(error) = paths::ensure_private_data_dir() {
         log::warn!("data directory {}: {error}", paths::data_dir().display());
     }
@@ -181,7 +183,6 @@ fn prepare_data_dir() {
     }
 }
 
-/// `count`: how many entries are catalogued, in all or under a folder.
 fn cmd_count(tokens: &[String]) -> Result<()> {
     let search = parse_listing("count", tokens, COUNT_OPTIONS)?;
     let reader = index::fixed_reader(&index::open_read_only(&paths::index_dir())?)?;
@@ -193,7 +194,6 @@ fn cmd_count(tokens: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// `list`: every catalogued path, sorted, with or without the service.
 fn cmd_list(tokens: &[String]) -> Result<()> {
     let search = parse_listing("list", tokens, LIST_OPTIONS)?;
     let reader = index::fixed_reader(&index::open_read_only(&paths::index_dir())?)?;
@@ -202,8 +202,8 @@ fn cmd_list(tokens: &[String]) -> Result<()> {
     print_paths(paths.iter().map(String::as_str), search.null)
 }
 
-/// Print each path on a line for a person, or as it is before a NUL, which no
-/// path holds, for another program.
+/// Prints a path a line, escaped, for a person, or as it is before a NUL, which no path
+/// holds, for another program.
 fn print_paths<'a>(paths: impl Iterator<Item = &'a str>, null: bool) -> Result<()> {
     let mut out = std::io::BufWriter::new(std::io::stdout().lock());
     for path in paths {
@@ -229,18 +229,16 @@ fn parse_listing(command: &str, tokens: &[String], accepted: &[&str]) -> Result<
     )))
 }
 
-/// A client pointed at this session's daemon socket.
-///
-/// Refuses when the session has no runtime directory rather than falling back to
-/// `/tmp`: that directory is world-writable, so another local account could put
-/// a socket there first and answer in the daemon's place.
+/// The client of this session's service. Without a runtime directory there is none:
+/// under `/tmp` another local account could put a socket first and answer in the
+/// service's place.
 fn daemon_client() -> Result<Client> {
     let socket = paths::socket_path()
         .context("this session has no XDG_RUNTIME_DIR, so there is no daemon socket")?;
     Ok(Client::new(socket))
 }
 
-/// What to tell the person when the daemon did not do what a command asked.
+/// What to tell the person when the service did not do what a command asked.
 fn daemon_error(error: ClientError) -> anyhow::Error {
     use std::io::ErrorKind::{ConnectionRefused, NotFound};
     match error {
@@ -256,7 +254,6 @@ fn daemon_error(error: ClientError) -> anyhow::Error {
     }
 }
 
-/// `status`: ask the running daemon for its cataloged count and paused state.
 fn cmd_status() -> Result<()> {
     let status = daemon_client()?.status().map_err(daemon_error)?;
     println!(
@@ -343,7 +340,6 @@ fn cmd_origin(tokens: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// `versions PATH`: the earlier versions kept of a file.
 fn cmd_versions(tokens: &[String]) -> Result<()> {
     let path = one_path("versions", tokens)?;
     let answer = daemon_client()?
@@ -456,8 +452,8 @@ fn cmd_register_pair(
 }
 
 fn print_origin(path: &str, origin: Option<&big_indexd_client::OriginProvenance>) {
-    // Every field but the numbers comes from file names, extended attributes or
-    // other programs' databases.
+    // Every field but the numbers comes from file names, extended attributes or other
+    // programs' databases, so all are escaped.
     let Some(origin) = origin else {
         println!("{}: no origin", terminal_text(path));
         return;
@@ -480,8 +476,8 @@ fn print_origin(path: &str, origin: Option<&big_indexd_client::OriginProvenance>
     }
 }
 
-/// Sends `pause`, `resume`, `rescan` or `rebuild`, which the daemon answers at
-/// once and carries out in the background.
+/// Sends `pause`, `resume`, `rescan` or `rebuild`, which the service answers at once
+/// and carries out in the background.
 fn cmd_control(
     command: &str,
     tokens: &[String],
@@ -493,7 +489,7 @@ fn cmd_control(
     Ok(())
 }
 
-/// Cap on how many results we re-extract for `-p` page numbers (pdftotext per file).
+/// Most hits whose pages `-p` looks up: each one is extracted again.
 const PAGES_SCAN_CAP: usize = 200;
 
 fn cmd_search(tokens: &[String], mode: Mode) -> Result<()> {
@@ -501,7 +497,6 @@ fn cmd_search(tokens: &[String], mode: Mode) -> Result<()> {
     if s.query.is_empty() {
         return Err(usage_error("no words to search for"));
     }
-    // Filters and paging are resolved server-side.
     let filter = query::Filter {
         under: s.under.clone(),
         ext: s.ext.clone(),
@@ -512,8 +507,8 @@ fn cmd_search(tokens: &[String], mode: Mode) -> Result<()> {
         limit: s.limit.unwrap_or(CANDIDATE_CEILING),
     };
 
-    // Prefer the warm daemon; open the index read-only when none is listening,
-    // as in a session without a runtime directory (cron, `su`).
+    // With no service listening, as in a session without a runtime directory (cron,
+    // `su`), the index is read here.
     let client = paths::socket_path().map(Client::new);
     let daemon_query = client.as_ref().map(|client| {
         let outcome = if s.include_origin {
@@ -523,8 +518,8 @@ fn cmd_search(tokens: &[String], mode: Mode) -> Result<()> {
         };
         (client, outcome)
     });
-    // A running daemon searches with the profile it started with, which may
-    // differ from the configuration on disk now.
+    // A running service searches with the settings it started with, which may differ
+    // from the file's.
     let (outcome, content_on) = match daemon_query {
         Some((client, Ok(outcome))) => {
             // A status that fails after the query answered leaves the note out.
@@ -553,9 +548,7 @@ fn cmd_search(tokens: &[String], mode: Mode) -> Result<()> {
     Ok(())
 }
 
-/// What a search left out, on stderr: words past the query's limit, content
-/// search off in this profile, matches past the candidate ceiling, files not yet
-/// extracted.
+/// Says on stderr what a search left out.
 fn print_search_notes(words: &str, outcome: &big_indexd_client::QueryOutcome, content_off: bool) {
     if words.chars().nth(MAX_QUERY_CHARS).is_some() {
         print_note(&format!(
@@ -580,7 +573,7 @@ fn print_search_notes(words: &str, outcome: &big_indexd_client::QueryOutcome, co
     }
 }
 
-/// The same query against the index files, read-only, when no daemon listens.
+/// Runs the query on the index files, read-only.
 fn query_without_daemon(
     s: &Search,
     mode: Mode,
@@ -618,7 +611,7 @@ fn query_without_daemon(
 fn print_hits(s: &Search, outcome: &big_indexd_client::QueryOutcome) {
     let terms: Vec<String> = s.query.split_whitespace().map(String::from).collect();
     for (i, h) in outcome.hits.iter().enumerate() {
-        // `-p`: annotate paginated formats with the page/slide numbers that match.
+        // Only a format with pages or slides gives numbers.
         if s.pages && i < PAGES_SCAN_CAP {
             let pp = extract::pages_with(std::path::Path::new(&h.path), &terms);
             if !pp.is_empty() {
@@ -627,8 +620,7 @@ fn print_hits(s: &Search, outcome: &big_indexd_client::QueryOutcome) {
                 continue;
             }
         }
-        // A hit on an offline removable/network source: still listed, flagged with
-        // the device it lives on.
+        // A hit on an unplugged or unreachable source is listed with the disk it is on.
         if !h.available {
             let location = if h.source.is_empty() {
                 "offline".to_string()

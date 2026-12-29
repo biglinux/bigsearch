@@ -34,8 +34,8 @@ pub(crate) fn metadata_or(configured: bool) -> bool {
     env_bool("BIG_SEARCH_META").unwrap_or(configured)
 }
 
-/// The configuration as this process applies it: the file's, with the
-/// `BIG_SEARCH_*` variables over it.
+/// The configuration this process applies: the file with the `BIG_SEARCH_*` variables
+/// over it.
 pub fn in_force() -> ConfigFile {
     let mut config = read_config().clone();
     let defaults = &mut config.defaults;
@@ -65,7 +65,8 @@ pub fn content_index_enabled() -> bool {
     !names_only()
 }
 
-/// Requested content posting detail. `BIG_SEARCH_CONTENT_INDEX_MODE` overrides config.
+/// The detail asked for in the postings of the content index, before
+/// [`resolved_content_index_mode`] settles `auto`.
 pub fn content_index_mode() -> ContentIndexMode {
     std::env::var("BIG_SEARCH_CONTENT_INDEX_MODE")
         .ok()
@@ -73,7 +74,7 @@ pub fn content_index_mode() -> ContentIndexMode {
         .unwrap_or_else(|| read_config().defaults.content_index_mode)
 }
 
-/// Actual posting detail after resolving `auto` against observed memory capacity.
+/// The detail a new content index gets: `auto` follows the memory this service may use.
 pub fn resolved_content_index_mode() -> ResolvedContentIndexMode {
     match content_index_mode() {
         ContentIndexMode::Basic => ResolvedContentIndexMode::Basic,
@@ -96,7 +97,8 @@ fn low_memory_capacity(bytes: Option<u64>) -> bool {
     bytes.is_none_or(|bytes| bytes < LOW_MEMORY_THRESHOLD_BYTES)
 }
 
-/// Physical memory for presentation, not a budget for the indexer.
+/// The machine's physical memory. The indexer sizes itself by
+/// [`effective_memory_bytes`].
 pub fn total_memory_bytes() -> Option<u64> {
     static TOTAL: OnceLock<Option<u64>> = OnceLock::new();
     *TOTAL.get_or_init(|| {
@@ -105,9 +107,9 @@ pub fn total_memory_bytes() -> Option<u64> {
     })
 }
 
-/// Memory this service may size itself against: physical RAM, or less when
-/// its own cgroup or one above it sets `memory.high` or `memory.max`. `None`
-/// when the cgroup cannot be read, so callers keep their conservative defaults.
+/// The memory this service may size itself against: physical memory, or less when its
+/// cgroup or one above it sets `memory.high` or `memory.max`. `None` when the cgroup
+/// cannot be read.
 pub fn effective_memory_bytes() -> Option<u64> {
     static CAPACITY: OnceLock<Option<u64>> = OnceLock::new();
     *CAPACITY.get_or_init(|| {
@@ -152,7 +154,7 @@ fn cgroup_limit_bytes(text: &str) -> Option<u64> {
     text.trim().parse().ok()
 }
 
-/// Adaptive per-file extracted text cap.
+/// The most text kept of one file.
 pub fn extract_max_bytes() -> usize {
     let configured_mb = configured_extract_max_mb();
     let mb = if configured_mb > 0 {
@@ -163,7 +165,7 @@ pub fn extract_max_bytes() -> usize {
     mb.clamp(1, 128).saturating_mul(MIB) as usize
 }
 
-/// The cap as the daemon's `extract-cap:` capability states it.
+/// The cap as the service's `extract-cap:` capability states it.
 pub(crate) fn extract_max_mb_label() -> String {
     let configured_mb = configured_extract_max_mb();
     if configured_mb > 0 {
@@ -227,17 +229,15 @@ pub fn pdf_timeout_secs() -> u64 {
         .max(1)
 }
 
-/// Address-space cap for one `pdftotext` run. Poppler on a pathological PDF
-/// (huge OCR scans) can balloon to hundreds of MB; under the daemon's cgroup
-/// that becomes swap pressure. Past the cap the subprocess fails and the file
-/// is indexed by name only.
+/// Address-space cap of one `pdftotext` run: large scanned PDFs can take hundreds of
+/// megabytes, which under the service's memory limit becomes swapping.
 pub(crate) fn pdf_memory_limit_bytes() -> u64 {
     let cap_mib: u64 = if low_memory_machine() { 384 } else { 768 };
     cap_mib.saturating_mul(MIB)
 }
 
-/// Quiet period before a changed file's content is (re-)extracted. Bounds the
-/// re-read cost of actively-edited documents; a content search bypasses it.
+/// How long a changed file rests before its text is read again, so a document being
+/// edited is not read at each save. A content search skips the wait.
 pub(crate) fn content_cooldown() -> std::time::Duration {
     let secs = env_u64("BIG_SEARCH_CONTENT_COOLDOWN_SECS")
         .unwrap_or_else(|| read_config().defaults.content_cooldown_secs);
@@ -262,8 +262,8 @@ fn env_u64(name: &str) -> Option<u64> {
         .and_then(|value| value.parse::<u64>().ok())
 }
 
-/// The configuration and what is wrong with its file, read once per process:
-/// the service applies a change when it restarts.
+/// The configuration and what is wrong with its file, read once per process: the
+/// service restarts to apply a change.
 fn configuration() -> &'static (ConfigFile, Vec<String>) {
     static CONFIGURATION: OnceLock<(ConfigFile, Vec<String>)> = OnceLock::new();
     CONFIGURATION.get_or_init(big_search_config::read_reporting)
@@ -278,15 +278,13 @@ pub fn faults() -> &'static [String] {
     &configuration().1
 }
 
-/// Say in the log what is wrong with the configuration file, before work that
-/// lasts depends on it.
+/// Logs what is wrong with the configuration file, before long work depends on it.
 pub fn log_faults() {
     for fault in faults() {
         log::warn!("config.toml: {fault}");
     }
 }
 
-/// `BIG_SEARCH_FOLLOW_LINKS` env wins if set, else the config default.
 pub(crate) fn follow_symlinks(defaults: &Defaults) -> bool {
     env_bool("BIG_SEARCH_FOLLOW_LINKS").unwrap_or(defaults.follow_symlinks)
 }
@@ -388,7 +386,7 @@ symlink_policy = \"personal-local\" # personal-local follows a link only to what
 # respect_gitignore = true     # otherwise skip there what .gitignore excludes
 ";
 
-/// Write the documented `config.toml` unless a file is there.
+/// Writes the documented `config.toml` unless a file is there.
 pub fn seed_config_template() -> std::io::Result<()> {
     big_search_config::seed(&crate::paths::config_file(), CONFIG_TEMPLATE)
 }
@@ -399,7 +397,7 @@ mod tests {
 
     #[test]
     fn cgroup_capacity_sets_low_memory_defaults() {
-        // A large host running a 768 MiB indexer must use the small policy.
+        // A large machine whose service may use 768 MiB.
         let capacity = [64 * GIB, 768 * MIB, GIB].into_iter().min();
         assert!(low_memory_capacity(capacity));
         assert_eq!(adaptive_extract_max_mb_for(capacity), 4);
@@ -438,8 +436,8 @@ mod tests {
 
     #[test]
     fn environment_booleans_accept_on_off() {
-        // A name nothing else reads, so a content test running alongside never
-        // sees extraction turned off.
+        // A name nothing else reads: a content test running beside this one must not
+        // see extraction turned off.
         const NAME: &str = "BIG_SEARCH_TEST_BOOL";
         let _lock = crate::test_env::env_lock();
         for (value, expected) in [

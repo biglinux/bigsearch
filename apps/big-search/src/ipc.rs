@@ -1,7 +1,6 @@
-//! Server side of the big-indexd protocol: accept connections, admit same-UID
-//! peers, parse newline-delimited versioned requests, and reply. The wire types
-//! and the client live in the shared `big-indexd-client` crate; this module
-//! only serves.
+//! The server side of the `big-indexd` protocol: it admits peers of the same user,
+//! reads one JSON request per line and answers each. The wire types and the client are
+//! in the `big-indexd-client` crate.
 use crate::daemon_status::{Activity, DaemonStatus};
 use crate::history::SharedHistory;
 use crate::watch::{WatchControlCommand, WatchMessage};
@@ -21,7 +20,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::Sender;
 use tantivy::IndexReader;
 
-/// What the daemon answers from, shared by every connection.
+/// What the service answers from, shared by every connection.
 pub struct Server {
     pub names: IndexReader,
     pub contents: IndexReader,
@@ -30,27 +29,23 @@ pub struct Server {
     pub status: Arc<DaemonStatus>,
     pub origin_db: PathBuf,
     pub state_db: PathBuf,
-    /// The versions writer's own: only it knows whether reflinks work and
-    /// whether space ran out.
+    /// The one the watcher writes to: only it knows whether reflinks work and whether
+    /// space ran out.
     pub history: SharedHistory,
 }
 
-/// Upper bound on a single request line. A query is a few bytes; this only refuses a
-/// client that streams an endless line (local DoS; the socket is 0600, same-user).
+/// A query is a few bytes: this refuses a client that streams an endless line.
 const MAX_REQUEST_BYTES: u64 = 64 * 1024;
 
-/// Connections served at once. Each costs a thread; the clients are a CLI and a
-/// couple of desktop integrations, so this is generous and still bounds a client
-/// that leaks connections.
+/// Connections served at once, each on a thread: it bounds a client that leaks them.
 const MAX_LIVE_CONNECTIONS: usize = 16;
 
-/// How long a connection may sit silent before we hang up. Clients are allowed to
-/// keep a connection open between a user's keystrokes, so this is minutes rather
-/// than seconds; it only reclaims threads from clients that died without closing.
+/// Silence after which a connection is closed. Clients may keep one open between
+/// keystrokes, so it only has to reclaim the threads of clients that died.
 const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// How long a reply may take to drain. Bounds a client that connects, asks, then
-/// stops reading: without it that client owns its thread forever.
+/// How long a reply may take to drain, against a client that asks and then stops
+/// reading.
 const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 const fn ok() -> Reply {
@@ -73,9 +68,8 @@ fn failure(message: impl Into<String>) -> Reply {
 }
 
 impl Server {
-    /// Serve requests on `sock` until killed. A client may send several
-    /// newline-delimited requests on one connection. Only peers of this user
-    /// are admitted, on top of the socket's 0600.
+    /// Serves requests on `sock` until the process is killed; one connection may send
+    /// several. Only peers of this user are admitted, on top of the socket's 0600 mode.
     pub fn serve(self, sock: &Path) -> Result<()> {
         let listener = bind_private_socket(sock)?;
         // SAFETY: getuid(2) has no arguments and cannot fail.
@@ -86,9 +80,9 @@ impl Server {
                 Ok(stream) => stream,
                 Err(e) => {
                     log::warn!("accept error: {e}");
-                    // Out of descriptors or memory: the pending connection stays
-                    // queued and accept fails again at once, so wait for a
-                    // connection thread to finish instead of spinning.
+                    // Out of descriptors or memory: the pending connection stays queued
+                    // and accept fails again at once, so wait for a connection to end
+                    // instead of spinning.
                     if matches!(
                         e.raw_os_error(),
                         Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
@@ -109,9 +103,8 @@ impl Server {
                 refuse_busy(stream);
                 continue;
             }
-            // One thread per connection: served here, a client holding its
-            // connection open, which the client crate supports, would block every
-            // other client, and a panic would take the whole daemon down.
+            // A thread each: a client that keeps its connection open would block the
+            // others, and a panic would take the service down.
             let connection = Connection::new(server.clone());
             let spawned = std::thread::Builder::new()
                 .name("ipc-conn".into())
@@ -127,8 +120,8 @@ impl Server {
         Ok(())
     }
 
-    /// Queue `command` for the watcher. The reply says it was taken, not that it
-    /// is done.
+    /// Queues `command` for the watcher. The reply says that it was taken, before it is
+    /// done.
     fn command(&self, command: WatchControlCommand) -> Reply {
         if self.status.activity() == Activity::Failed
             && matches!(
@@ -161,21 +154,17 @@ impl Server {
     }
 }
 
-/// Create the folder of the socket, or refuse one that others could change.
+/// Creates the folder of the socket, or refuses one that others could change.
 ///
 /// # Errors
 ///
 /// `dir` cannot be created or made private, is a link, or is another user's.
 pub fn ensure_private_socket_dir(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-    // Must be ours, a real directory, and private: clients do not
-    // authenticate the server, so whoever owns the directory could replace
-    // the socket. The runtime directory comes from the environment, which
-    // the daemon does not control.
-    //
-    // Checked before the chmod, and with `symlink_metadata`: the other order
-    // followed a planted symlink and changed the mode of someone else's
-    // directory on the way to refusing.
+    // Clients do not authenticate the server, so whoever owns the folder could replace
+    // the socket, and its path comes from the environment. Checked without following a
+    // link and before the chmod, which would otherwise change the folder a planted link
+    // points at.
     let entry =
         std::fs::symlink_metadata(dir).with_context(|| format!("stat {}", dir.display()))?;
     if entry.file_type().is_symlink() {
@@ -195,12 +184,11 @@ pub fn ensure_private_socket_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Bind the socket in a runtime directory that only this user can reach.
 fn bind_private_socket(sock: &Path) -> Result<UnixListener> {
     if let Some(dir) = sock.parent() {
         ensure_private_socket_dir(dir)?;
     }
-    // A socket left by a stopped daemon; the bind below reports what stays.
+    // Left by a service that stopped. The bind reports one that cannot be removed.
     let _ = std::fs::remove_file(sock);
     let listener = UnixListener::bind(sock).with_context(|| format!("bind {}", sock.display()))?;
     std::fs::set_permissions(sock, std::fs::Permissions::from_mode(0o600))
@@ -212,8 +200,8 @@ fn bind_private_socket(sock: &Path) -> Result<UnixListener> {
     Ok(listener)
 }
 
-/// Say so instead of closing silently: a bare EOF looks to the client like a
-/// crashed daemon, and the caller cannot tell "busy" from "gone".
+/// Answers before closing: to a client, a bare end of file looks like a crashed
+/// service.
 fn refuse_busy(mut s: UnixStream) {
     log::warn!("refusing connection: {MAX_LIVE_CONNECTIONS} already live");
     let busy = refusal(
@@ -243,8 +231,8 @@ fn peer_uid(stream: &UnixStream) -> Option<libc::uid_t> {
     (rc == 0).then_some(cred.uid)
 }
 
-/// Read one line into `line`, its end included, and return its length: 0 once
-/// the client closed the connection.
+/// Reads one line, its end included, and returns its length: 0 once the client closed
+/// the connection.
 fn read_capped_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<usize> {
     line.clear();
     let read = reader.take(MAX_REQUEST_BYTES + 1).read_until(b'\n', line)?;
@@ -257,8 +245,8 @@ fn read_capped_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result
     Ok(read)
 }
 
-/// The command `text` asks for, or the reply that refuses it. A request in
-/// another version of the protocol need not decode, and is told the version.
+/// The command `text` asks for, or the reply that refuses it. A request in another
+/// version of the protocol need not decode to be told so.
 fn read_request(text: &str) -> std::result::Result<RequestBody, Reply> {
     #[derive(serde::Deserialize)]
     struct Versioned {
@@ -300,11 +288,11 @@ impl Connection {
         }
     }
 
-    /// Answer the requests of `stream` until the client closes it.
+    /// Answers requests until the client closes `stream`.
     fn serve(&self, stream: UnixStream) -> Result<()> {
         let mut reader = BufReader::new(stream.try_clone()?);
-        // `serde_json::to_writer` emits every brace, key and comma as its own
-        // `write`: thousands of system calls for one reply on a bare socket.
+        // `serde_json::to_writer` writes every brace, key and comma apart: thousands of
+        // system calls for one reply on a bare socket.
         let mut out = std::io::BufWriter::new(stream);
         let mut line = Vec::new();
         while read_capped_line(&mut reader, &mut line)? > 0 {
@@ -352,9 +340,8 @@ impl Connection {
                 })
             }
             RequestBody::Status => server.status_reply(),
-            // The watcher applies a command between two batches, so the reply says
-            // it was taken, not that it is done. The flag changes here: a request
-            // right after this one sees the new state.
+            // The watcher applies the command between two batches. The flag changes
+            // here, so a request right after this one sees the new state.
             RequestBody::Pause => {
                 server.status.set_paused(true);
                 server.command(WatchControlCommand::Pause)
@@ -370,18 +357,18 @@ impl Connection {
             RequestBody::Rescan => server.command(WatchControlCommand::Rescan),
             RequestBody::Rebuild => server.command(WatchControlCommand::Rebuild),
             RequestBody::Reindex(request) => reindex_reply(server, request),
-            // Done here so the reply says whether the rows are gone.
+            // Done here, so the reply says whether the rows are gone.
             RequestBody::ClearOrigin => clear_origin_reply(),
             RequestBody::Versions(request) => versions_reply(history, request),
-            // Done here and not by the worker: a file manager asks for this right
-            // before it overwrites the document, and waits for the answer.
+            // Done here: a file manager asks for it right before it overwrites the
+            // document, and waits for the answer.
             RequestBody::SaveVersion(request) => save_version_reply(history, request),
             RequestBody::ForgetVersions(request) => {
                 let Some(spellings) = version_spellings(&request.path) else {
                     return outside_sources(&request.path, "is relative or holds ..");
                 };
-                // The file the path leads to now, resolved once with the keys: its
-                // versions kept under a path it had before go too.
+                // The file the path leads to, whose versions kept under an earlier path
+                // go too.
                 let resolved = spellings.get(1).map(PathBuf::as_path);
                 history_reply(history.forget(&spellings, resolved))
             }
@@ -397,8 +384,8 @@ impl Connection {
         let server = &self.server;
         let wants_content = matches!(request.mode, Mode::Content | Mode::Both);
         if wants_content {
-            // A content search is the strongest signal that deferred bodies
-            // are wanted now: nudge the watcher to extract them, cooldown-free.
+            // A content search wants the texts whose reading was put off: read them
+            // without waiting for their cooldown.
             let _ = server.command(WatchControlCommand::WarmContent);
         }
         let indexes = query::QueryIndexes {
@@ -444,8 +431,8 @@ fn reindex_reply(server: &Server, request: PathRequest) -> Reply {
     if server.status.is_paused() {
         return refusal(ErrorCode::Paused, "indexing is paused");
     }
-    // A forced read walks and watches the path: never one the person
-    // did not ask to have searched, nor one relative to the daemon.
+    // A forced read walks and watches the path, so it must be in a folder the person
+    // asked to have searched.
     let Some(path) = sources::configured().resolved_client_path(Path::new(&request.path)) else {
         return outside_sources(&request.path, "is not in a searched folder");
     };
@@ -490,9 +477,8 @@ fn versions_reply(history: &SharedHistory, request: PathRequest) -> Reply {
     }
 }
 
-/// The keys a client path may have versions under, in order: as spelled (a
-/// stored key was a real path when kept, and a symlink put in its place later
-/// leads to another document), then resolved inside a source, as
+/// The keys a client path may have versions under, in order: as spelled, since a link
+/// put in its place later leads to another document, then resolved inside a source, as
 /// [`save_version_reply`] keys it. `None` when relative or holding `..`.
 fn version_spellings(path: &str) -> Option<Vec<PathBuf>> {
     let spelled = sources::normalized_client_path(Path::new(path))?;
@@ -501,7 +487,7 @@ fn version_spellings(path: &str) -> Option<Vec<PathBuf>> {
 }
 
 fn save_version_reply(history: &SharedHistory, request: PathRequest) -> Reply {
-    // The copy reads the file: never one outside the searched folders.
+    // The copy reads the file, so it must be in a searched folder.
     let Some(path) = sources::configured().resolved_client_path(Path::new(&request.path)) else {
         return outside_sources(&request.path, "is not in a searched folder");
     };
@@ -517,8 +503,7 @@ fn save_version_reply(history: &SharedHistory, request: PathRequest) -> Reply {
     }))
 }
 
-/// The catalogued directories. `content` is per source: off when `names_only`
-/// is set globally or the source disables extraction.
+/// `content` is off for a source when `names_only` is set or the source turns it off.
 fn indexed_roots() -> Vec<IndexedRoot> {
     let names_only = settings::names_only();
     sources::configured()
@@ -593,7 +578,6 @@ fn register_origin(f: impl FnOnce(&origin::OriginWriter) -> Result<()>) -> Reply
     }
 }
 
-/// Answer a change of the versions store plainly.
 fn history_reply(outcome: anyhow::Result<()>) -> Reply {
     match outcome {
         Ok(()) => ok(),

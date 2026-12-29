@@ -18,10 +18,10 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::time::Duration;
 use tantivy::{Index, IndexReader};
 
-/// Have the kernel refuse this process, and every extractor it starts, writes
-/// outside the folders the daemon keeps its own files in: a disk mounted after
-/// the start is writable in the unit's sandbox. Called before any thread
-/// starts, since only the calling one is restricted.
+/// Has the kernel refuse this process, and every extractor it starts, writes outside
+/// the service's own folders: a disk mounted after the start is writable in the unit's
+/// sandbox. Landlock restricts the calling thread, so this runs before any other
+/// starts.
 fn restrict_writes(socket: &Path) -> Result<()> {
     use landlock::{
         ABI, AccessFs, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus, path_beneath_rules,
@@ -51,18 +51,15 @@ fn restrict_writes(socket: &Path) -> Result<()> {
 }
 
 pub(super) fn cmd_daemon() -> Result<()> {
-    // Before anything is written: the data directory must not be readable by
-    // other local accounts (it maps the user's whole home).
+    // Before anything is written: other local accounts must not read what it holds.
     paths::ensure_private_data_dir().context("secure data directory")?;
-    // No runtime directory means no private place for the socket.
-    // Serving from `/tmp` instead would put the index behind a socket any local
-    // account can replace, so the service refuses to start at all.
+    // Under `/tmp`, any local account could replace the socket.
     let socket_path = paths::socket_path()
         .context("this session has no XDG_RUNTIME_DIR; refusing to serve from /tmp")?;
     settings::log_faults();
     restrict_writes(&socket_path)?;
-    // A second daemon must refuse, not steal the socket and deadlock the watcher
-    // on the Tantivy writer lock. Held for the whole run.
+    // A second service must refuse: it would take the socket and then wait on tantivy's
+    // writer lock. Held for the whole run.
     let index_lock = acquire_index_lock()?;
     if daemon_listens() {
         log::info!("another big-search daemon is already running; exiting");
@@ -88,21 +85,20 @@ pub(super) fn cmd_daemon() -> Result<()> {
     let (commands, rx) = std::sync::mpsc::channel::<WatchMessage>();
     let status = Arc::new(DaemonStatus::starting());
     stop_on_signal(commands.clone(), Arc::clone(&status))?;
-    // One versions store shared by the watcher (writes) and IPC (answers).
     let history = SharedHistory::new(History::open(&settings::read_config().history));
 
-    // All indexing runs in the watcher thread at background priority; the main
-    // thread stays at normal priority so queries are never slowed.
+    // Indexing runs in the watcher thread at background priority; the main thread
+    // answers queries at the service's.
     match throttle::prepare_idle_cgroup() {
         Some(how) => log::info!("indexing runs in its own cgroup ({how})"),
         None => log::info!("indexing shares the service's cgroup (no cgroup delegated)"),
     }
-    // One reading of the sources present, for the walk and the mount watch
-    // alike: a source that comes between two readings would be in neither.
+    // One reading for the walk and the mount watch: a source that comes between two
+    // would be in neither.
     let available = sources::available();
     let started: Vec<PathBuf> = available.iter().map(|s| s.path.clone()).collect();
-    // The mount baseline is read before the walk starts: a disk mounted during
-    // the walk differs from it and starts a rescan.
+    // Read before the walk starts: a disk mounted during the walk then differs and
+    // starts a rescan.
     let mounts = mounts::MountTable::open().and_then(|mut table| {
         let points = table.points()?;
         Ok((table, points))
@@ -142,14 +138,12 @@ pub(super) fn cmd_daemon() -> Result<()> {
 /// Exit status asking systemd for a restart (`RestartForceExitStatus=`).
 const EXIT_RESTART: i32 = 75;
 
-/// How long a stop waits for the watcher, which may be held by a walk or the
-/// start's sync for far longer.
+/// How long a stop waits for the watcher, which a walk may hold for far longer.
 const STOP_WAIT: Duration = Duration::from_secs(5);
 
-/// Stop on SIGTERM, which the service manager sends, or SIGINT. Without it a
-/// save heard in the last moments before a stop would never reach the
-/// versions worker, and the next start would take the file for one that
-/// arrived while nothing watched.
+/// Stops on SIGTERM or SIGINT through the watcher: a save heard just before the stop
+/// still has to be kept as a version, or the next start would take the file for one
+/// that arrived while nothing watched.
 fn stop_on_signal(commands: Sender<WatchMessage>, status: Arc<DaemonStatus>) -> Result<()> {
     let mut signals = signal_hook::iterator::Signals::new([
         signal_hook::consts::SIGTERM,
@@ -168,8 +162,8 @@ fn stop_on_signal(commands: Sender<WatchMessage>, status: Arc<DaemonStatus>) -> 
     Ok(())
 }
 
-/// Ask the watcher to apply what it heard and end the process with `status`;
-/// end it here after [`STOP_WAIT`] if the watcher has not.
+/// Asks the watcher to apply what it heard and end the process with `exit_status`; ends
+/// it here after [`STOP_WAIT`] if the watcher has not.
 fn stop(commands: &Sender<WatchMessage>, status: &DaemonStatus, exit_status: i32) -> ! {
     let taken = commands.send(WatchMessage::Stop(exit_status)).is_ok();
     // A watcher that took an earlier stop may still be saving versions.
@@ -177,7 +171,7 @@ fn stop(commands: &Sender<WatchMessage>, status: &DaemonStatus, exit_status: i32
         std::thread::sleep(STOP_WAIT);
         log::warn!("the watcher did not stop within {STOP_WAIT:?}; exiting without it");
     } else {
-        // It ended after a failure: a disk full then may have refused this.
+        // It ended after a failure: a full disk may have refused this then.
         forget_saved_run();
     }
     #[expect(
@@ -187,12 +181,9 @@ fn stop(commands: &Sender<WatchMessage>, status: &DaemonStatus, exit_status: i32
     std::process::exit(exit_status)
 }
 
-/// Follow the mount table. A disk mounted or unmounted inside a source asks the
-/// watcher for a rescan, since inotify reports neither; while one waits in the
-/// queue, a further change asks for none, as that walk covers it. A source
-/// that comes or goes (a removable disk plugged in) changes the roots the
-/// daemon started with, so it exits for systemd to start it again with the
-/// new set.
+/// Follows the mount table, since inotify reports no mount. A disk mounted or unmounted
+/// inside a source asks the watcher for a rescan. A source that comes or goes changes
+/// the folders the service started with, so it exits for systemd to start it again.
 fn spawn_mount_watch(
     commands: Sender<WatchMessage>,
     status: Arc<DaemonStatus>,
@@ -220,8 +211,8 @@ fn spawn_mount_watch(
                     );
                     stop(&commands, &status, EXIT_RESTART);
                 }
-                // The rules are compiled at a change inside a source: the
-                // watcher writes them at its start, after this thread began.
+                // Compiled only at a change: the watcher writes the rules at its start,
+                // after this thread began.
                 let scope = std::cell::LazyCell::new(scan::Scope::compile);
                 if mounts::source_mounts_changed(&before, &now, &started, scope)
                     && !queue_mount_walk(&commands, &pending)
@@ -243,9 +234,9 @@ fn spawn_mount_watch(
     }
 }
 
-/// Ask the watcher for one walk after a mount change. While an earlier request
-/// waits, `pending` is set and nothing is sent: that walk covers this change.
-/// False when the watcher is gone.
+/// Asks the watcher for one walk after a mount change. While an earlier request waits
+/// in the queue nothing is sent: that walk covers this change. False when the watcher
+/// is gone.
 fn queue_mount_walk(commands: &Sender<WatchMessage>, pending: &Arc<AtomicBool>) -> bool {
     if pending.swap(true, Ordering::Relaxed) {
         return true;
@@ -257,8 +248,8 @@ fn queue_mount_walk(commands: &Sender<WatchMessage>, pending: &Arc<AtomicBool>) 
         .is_ok()
 }
 
-/// Start the watcher thread: the startup sync, then incremental indexing for
-/// the daemon's life. It ends the process if it ever returns.
+/// Starts the watcher thread: the startup sync, then incremental indexing. The process
+/// ends when the thread does.
 fn spawn_watcher(
     index: &Index,
     content_index: &Index,
@@ -267,8 +258,8 @@ fn spawn_watcher(
     history: &SharedHistory,
     available: Vec<&'static sources::Source>,
 ) -> Result<()> {
-    // notify's reader thread takes its creator's class: started on a lowered
-    // thread, it reads the kernel's queue in the indexer's idle class.
+    // `notify`'s reader thread takes its creator's class, so a lowered thread creates
+    // it.
     let roots = available.iter().map(|source| source.path.clone()).collect();
     let inotify = throttle::spawn_lowered(|| watch::start_inotify(commands, roots))
         .context("start the file watch")??;
@@ -282,7 +273,7 @@ fn spawn_watcher(
             throttle::lower_priority();
             let watched =
                 startup_sync(&available, &watch_index, &watch_content_index).and_then(|start| {
-                    // The walk's bulk writer leaves its arenas freed and resident.
+                    // The walk's bulk writer leaves its freed memory resident.
                     throttle::release_idle_memory();
                     watch::run(
                         watch_index,
@@ -317,10 +308,8 @@ fn spawn_watcher(
 }
 
 fn open_query_readers() -> Result<(IndexReader, IndexReader)> {
-    // Main thread serves queries and lifecycle commands. The readers live for the
-    // daemon's life; tantivy's default `OnCommitWithDelay` reloads them on commit.
-    // Their own instances of the indexes, mapped for random reads: the watcher's
-    // keep read-ahead for merges and scans (see `index::open_for_queries`).
+    // Their own instances of the indexes, mapped for random reads: the watcher's keep
+    // read-ahead for merges and scans (see `index::open_for_queries`).
     let name_reader = index::open_for_queries(&paths::index_dir())
         .and_then(|index| index::query_reader(&index))
         .context("open name index reader")?;
@@ -330,8 +319,8 @@ fn open_query_readers() -> Result<(IndexReader, IndexReader)> {
     Ok((name_reader, content_reader))
 }
 
-/// Ends the daemon when its watcher thread does, a start or a panic that
-/// failed included, once searches were answered for [`watch::failure_wait`].
+/// Ends the service when its watcher thread does, also after a failed start or a panic,
+/// once searches were answered for [`watch::failure_wait`].
 struct WatcherExitGuard(Arc<DaemonStatus>);
 
 impl Drop for WatcherExitGuard {
@@ -342,13 +331,13 @@ impl Drop for WatcherExitGuard {
         // The batch it failed on may be lost: the next start walks.
         forget_saved_run();
         std::thread::sleep(wait);
-        // Again: a disk full at the failure may have refused it.
+        // Again: a full disk may have refused it at the failure.
         forget_saved_run();
         std::process::exit(1);
     }
 }
 
-/// Have the next start walk every source, whatever this run recorded.
+/// Makes the next start walk every source, whatever this run recorded.
 fn forget_saved_run() {
     let forgotten = catalogue::State::open(&paths::state_db_path(), catalogue::WATCH_NAMESPACE)
         .and_then(|watch_list| watch::forget_saved_run(&watch_list));
@@ -364,8 +353,6 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    /// Guards: performance: a burst of mount changes queues one walk, and the
-    /// watcher taking it lets the next change queue another.
     #[test]
     fn mount_burst_queues_one_walk() {
         let (commands, received) = std::sync::mpsc::channel();
