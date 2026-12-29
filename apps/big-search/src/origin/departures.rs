@@ -13,6 +13,9 @@ use std::time::{Duration, Instant};
 
 /// How long a path has to stay vacant before its record is settled.
 const SETTLE: Duration = Duration::from_secs(5);
+/// How many times the store is asked to settle a departure, each wait twice
+/// the one before: for five minutes.
+const TRIES: u32 = 6;
 
 /// A file or a folder that left `from`, for `to` when both names were heard.
 pub(crate) struct Departure {
@@ -35,7 +38,11 @@ impl Departure {
 
 /// The departures that concern a recorded origin, in the order heard.
 #[derive(Default)]
-pub(crate) struct Departures(VecDeque<(Instant, Departure)>);
+pub(crate) struct Departures {
+    held: VecDeque<(Instant, Departure)>,
+    /// How many times in a row the store refused to settle the first.
+    refusals: u32,
+}
 
 impl Departures {
     /// Hold `departure` until it settles, if a record is under the path left,
@@ -47,39 +54,63 @@ impl Departures {
             return Ok(());
         };
         let from = &departure.from;
-        self.0
+        self.held
             .retain(|(_, held)| held.to.is_some() || held.from != *from);
         let awaited = self
-            .0
+            .held
             .iter()
             .filter_map(|(_, held)| held.to.as_ref())
             .any(|to| to.starts_with(from) || from.starts_with(to));
         if awaited || !recorded_under(conn, from)?.is_empty() {
-            self.0.push_back((Instant::now() + SETTLE, departure));
+            self.held.push_back((Instant::now() + SETTLE, departure));
         }
         Ok(())
     }
 
     /// How long until the first departure settles, if any is held.
     pub(crate) fn wait(&self) -> Option<Duration> {
-        let (due, _) = self.0.front()?;
+        let (due, _) = self.held.front()?;
         Some(due.saturating_duration_since(Instant::now()))
     }
 
-    /// Settle the departures that are due.
+    /// Settle the departures that are due. One the store refuses is kept for a
+    /// later try, and those behind it wait for it: a chain of renames settles
+    /// in the order heard.
     pub(crate) fn settle(&mut self, writer: &OriginWriter) -> Result<()> {
         let Some(conn) = &writer.conn else {
             return Ok(());
         };
-        while let Some((_, departure)) = self.0.pop_front_if(|(due, _)| *due <= Instant::now()) {
-            for path in recorded_under(conn, &departure.from)? {
-                if is_vacant(Path::new(&path)) {
-                    settle_record(conn, &path, &departure)?;
-                }
+        while let Some((due, departure)) = self.held.front_mut() {
+            let now = Instant::now();
+            if *due > now {
+                break;
             }
+            let Err(error) = settle_departure(conn, departure) else {
+                self.held.pop_front();
+                self.refusals = 0;
+                continue;
+            };
+            self.refusals += 1;
+            if self.refusals < TRIES {
+                *due = Instant::now() + SETTLE * 2u32.pow(self.refusals);
+            } else {
+                self.refusals = 0;
+                self.held.retain(|(due, _)| *due > now);
+            }
+            return Err(error);
         }
         Ok(())
     }
+}
+
+/// Settle every record under the path left, where the path is still vacant.
+fn settle_departure(conn: &Connection, departure: &Departure) -> Result<()> {
+    for path in recorded_under(conn, &departure.from)? {
+        if is_vacant(Path::new(&path)) {
+            settle_record(conn, &path, departure)?;
+        }
+    }
+    Ok(())
 }
 
 /// Whether nothing is at `path`. One that cannot be asked about is not vacant.
@@ -132,4 +163,59 @@ fn recorded_under(conn: &Connection, path: &Path) -> Result<Vec<String>> {
     .query_map(params![key, low, high], |row| row.get(0))?
     .collect::<rusqlite::Result<_>>()
     .map_err(Into::into)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A departure the store refuses to settle, another connection writing for
+    /// longer than a writer waits, is settled later, or given up with every
+    /// other one due after a bounded number of tries.
+    #[test]
+    fn refused_departures_tried_again() {
+        let dir = crate::test_env::scratch_dir("bs-origin-refused");
+        let db = dir.join("origin.sqlite");
+        let conn = super::super::open_writer(&db).unwrap();
+        conn.busy_timeout(Duration::ZERO).unwrap();
+        let writer = OriginWriter { conn: Some(conn) };
+        let other = super::super::open_writer(&db).unwrap();
+        let recorded = || -> i64 {
+            other
+                .query_row("SELECT count(*) FROM file_origin", [], |row| row.get(0))
+                .unwrap()
+        };
+        for (refusals, left) in [(1, 0), (TRIES, 2)] {
+            let mut departures = Departures::default();
+            for name in ["a.pdf", "b.pdf"] {
+                let gone = dir.join(name);
+                other
+                    .execute(
+                        "INSERT INTO file_origin(path, kind, confidence, label, first_seen_at, updated_at)
+                         VALUES (?1, 'downloaded', 1, 'x', 0, 0)",
+                        [gone.to_str()],
+                    )
+                    .unwrap();
+                departures
+                    .note(&writer, Departure::new(gone, None))
+                    .unwrap();
+            }
+            other.execute_batch("BEGIN IMMEDIATE").unwrap();
+            for _ in 0..refusals {
+                for (due, _) in &mut departures.held {
+                    *due = Instant::now();
+                }
+                departures.settle(&writer).unwrap_err();
+                assert!(departures.wait().is_none_or(|wait| wait > SETTLE));
+                departures.settle(&writer).unwrap();
+            }
+            other.execute_batch("ROLLBACK").unwrap();
+            for (due, _) in &mut departures.held {
+                *due = Instant::now();
+            }
+            departures.settle(&writer).unwrap();
+            assert_eq!(recorded(), left, "refused {refusals} times");
+            assert!(departures.wait().is_none());
+        }
+    }
 }
