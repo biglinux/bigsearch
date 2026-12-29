@@ -1,7 +1,6 @@
 use super::*;
 use crate::catalogue::{CONTENT_NAMESPACE, State};
 
-/// A catalogue database holding `rows` in the name namespace, and a reader of it.
 fn catalogue_of(
     label: &str,
     rows: &[(&str, i64, u64)],
@@ -34,7 +33,6 @@ fn newest_first_with_exact_total() {
             ("/p/newest.jpg", 400, 1),
         ],
     );
-    // The content namespace shares the table and must not leak in.
     let mut content = State::open(&dir.join("state.sqlite"), CONTENT_NAMESPACE).unwrap();
     content.set(Path::new("/p/content-only.jpg"), 999, 1);
     content.persist().unwrap();
@@ -98,7 +96,6 @@ fn under_stops_at_the_folder_boundary() {
             "under {folder}"
         );
     }
-    // The root, written either way, holds everything.
     for root in ["/", ""] {
         assert_eq!(
             newest_paths(&reader, &under(root)).len(),
@@ -131,8 +128,7 @@ fn ext_matches_ending_in_any_case() {
         ["/p/e.Jpg", "/p/b.jpeg", "/p/a.JPG"]
     );
     assert_eq!(newest_paths(&reader, &ext(&["gz"])), ["/p/archive.tar.gz"]);
-    // No file's extension holds a dot, so these match nothing, as in the
-    // name index; a valid one beside them still counts.
+    // As in the name index, where no extension holds a dot.
     assert!(newest_paths(&reader, &ext(&["tar.gz", "", "."])).is_empty());
     assert_eq!(
         newest_paths(&reader, &ext(&["tar.gz", "png"])),

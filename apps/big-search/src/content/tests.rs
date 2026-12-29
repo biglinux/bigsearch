@@ -16,8 +16,7 @@ fn catalog_batch_defers_recent_edits() {
         .unwrap()
         .as_secs() as i64;
 
-    // Real files: a catalogue entry with nothing on disk is tombstoned
-    // rather than queued, so a fictional path would not exercise this at all.
+    // A missing file would get a row instead of being queued.
     let quiet = base.join("quieto.md");
     let editing = base.join("sendo-editado.md");
     std::fs::write(&quiet, b"conteudo").unwrap();
@@ -26,8 +25,8 @@ fn catalog_batch_defers_recent_edits() {
     let mut catalog =
         catalogue::State::open(&base.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE)
             .unwrap();
-    catalog.set(&quiet, now - 3_600, 10); // untouched for 1h
-    catalog.set(&editing, now - 10, 20); // saved 10s ago
+    catalog.set(&quiet, now - 3_600, 10);
+    catalog.set(&editing, now - 10, 20);
     catalog.persist().unwrap();
 
     let cooldown = Duration::from_secs(900);
@@ -42,7 +41,7 @@ fn catalog_batch_defers_recent_edits() {
     let retry = batch.retry_in.expect("deferred file sets a retry");
     assert!(retry <= cooldown && retry >= Duration::from_secs(1));
 
-    // A warm pass (search happened) bypasses the cooldown entirely.
+    // A content search passes no cooldown.
     let (warm, _) =
         pending_catalog_batch_with_byte_limit(&catalog, None, 10, u64::MAX, Duration::ZERO)
             .unwrap();
@@ -50,7 +49,6 @@ fn catalog_batch_defers_recent_edits() {
     assert!(warm.deferred.is_empty());
 }
 
-/// A deleted file must stop answering content searches.
 #[test]
 fn deleted_files_stop_answering_content_searches() {
     let _lock = env_lock();
@@ -87,7 +85,7 @@ fn deleted_files_stop_answering_content_searches() {
         2
     );
 
-    // A file emptied, or overwritten with bytes that are no text, stops too.
+    // A file emptied, or overwritten with bytes that are not text, stops too.
     let erased = [base.join("files/vazio.md"), base.join("files/binario.md")];
     for (text, hits) in [(Some(&b"segredo aqui"[..]), 2), (None, 0)] {
         for (at, path) in erased.iter().enumerate() {
@@ -102,8 +100,7 @@ fn deleted_files_stop_answering_content_searches() {
         assert_eq!(found.len(), hits);
     }
 
-    // The file goes, and so does its catalogue row, as the
-    // watcher and the scan sweeps do on a delete.
+    // The watcher and the scan drop the catalogue row with the file.
     std::fs::remove_file(&removed).unwrap();
     let mut catalog = catalogue::State::open(
         &crate::paths::state_db_path(),
@@ -121,7 +118,6 @@ fn deleted_files_stop_answering_content_searches() {
     assert_eq!(hits.len(), 1, "the deleted file must not answer any more");
     assert_eq!(hits[0].path, kept.to_string_lossy());
 
-    // Idempotent: nothing left to prune on a second run.
     assert_eq!(prune_orphaned_content(&index, 100).unwrap(), (0, false));
 }
 
@@ -145,8 +141,6 @@ fn unopenable_catalogue_sweeps_nothing() {
     assert_eq!(crate::index::document_count(&index.reader().unwrap()), 1);
 }
 
-/// The sweep must not become a one-shot: clearing content state is exactly
-/// what strands documents, so it has to re-arm the sweep that finds them.
 #[test]
 fn clearing_state_rearms_unreferenced_sweep() {
     let _lock = env_lock();
@@ -174,13 +168,10 @@ fn skipped_entries_become_tombstones() {
 
     let movie = base.join("filme.bin");
     let note = base.join("nota.md");
-    // Catalogued, then deleted before the content pass reached it: the
-    // extraction worker skips it silently and never records a content row,
-    // so only the tombstone keeps it from staying pending forever.
+    // Catalogued, then deleted before the content pass reached it.
     let vanished = base.join("apagado.md");
-    // Extension-less, so a sniff candidate, but nothing to extract.
+    // Without an extension its bytes would be read for a type.
     let folder = base.join("uma-pasta");
-    // A text name on a FIFO: opening it would block the worker.
     let pipe = base.join("fila.txt");
     std::fs::write(&movie, b"binario").unwrap();
     std::fs::write(&note, b"texto").unwrap();
@@ -190,7 +181,7 @@ fn skipped_entries_become_tombstones() {
     let mut catalog =
         catalogue::State::open(&base.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE)
             .unwrap();
-    catalog.set(&movie, 100, 50); // never an extraction candidate
+    catalog.set(&movie, 100, 50);
     catalog.set(&note, 100, 10);
     catalog.set(&vanished, 100, 10);
     catalog.set(&folder, 100, 4096);
@@ -216,8 +207,6 @@ fn skipped_entries_become_tombstones() {
         "deleted file, FIFO, policy-skipped file and directory are all tombstoned"
     );
 
-    // Record the tombstones + the extracted file in the content namespace:
-    // the next pass must report nothing.
     let mut content_state = catalogue::State::open(
         &base.join("state.sqlite"),
         crate::catalogue::CONTENT_NAMESPACE,
@@ -241,9 +230,8 @@ fn skipped_entries_become_tombstones() {
 fn symlinks_skip_content_extraction() {
     use std::os::unix::fs::symlink;
 
-    // `index_content` writes the content state through `config`, so this must
-    // own XDG_DATA_HOME: without the lock it would race other tests for the
-    // process-wide variable and, with none set, write to the real database.
+    // `index_content` opens the state database under `XDG_DATA_HOME`: without the lock
+    // it would race other tests for the variable, and unset it is the real database.
     let _lock = env_lock();
     let base = scratch_dir("lsearch-content-symlink");
     let target = base.join("target.md");
@@ -255,7 +243,6 @@ fn symlinks_skip_content_extraction() {
     std::fs::write(&target, b"same target").unwrap();
     symlink(&target, &link).unwrap();
 
-    // Through the pipeline: a link must not duplicate its target's body.
     let index = crate::index::open_content_or_create(&base.join("idx")).unwrap();
     index_files(&index, vec![target.clone(), link]).unwrap();
     let hits = crate::query::search_content(&index.reader().unwrap(), "target", 10).unwrap();
@@ -276,7 +263,7 @@ fn extraction_passes_over_fifo() {
     std::fs::write(&note, b"reachable body").unwrap();
     crate::test_env::make_fifo(&pipe);
 
-    // A file can become a pipe between the selection and the read.
+    // A file can become a FIFO between the selection and the read.
     let index = crate::index::open_content_or_create(&base.join("idx")).unwrap();
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let worker_index = index.clone();
@@ -292,8 +279,6 @@ fn extraction_passes_over_fifo() {
     assert_eq!(hits.len(), 1);
 }
 
-/// A file another process holds a write lease on is left pending, not recorded
-/// unread: the pass after the lease is gone indexes it.
 #[test]
 fn leased_file_waits_for_next_pass() {
     let _lock = env_lock();
@@ -316,8 +301,8 @@ fn leased_file_waits_for_next_pass() {
     assert_eq!(hits.len(), 1);
 }
 
-/// `/proc/self/mem` opens as a regular file and refuses its first byte with EIO,
-/// as a failing disk does.
+/// `/proc/self/mem` opens as a regular file and refuses its first byte with EIO, as a
+/// failing disk does.
 #[test]
 fn failed_read_is_no_answer() {
     let _lock = env_lock();
@@ -333,7 +318,6 @@ fn failed_read_is_no_answer() {
             matches!(read, Err(Unopened::Unreadable)),
             "{name}: a failed read"
         );
-        // Read whole, a file without text is an answer.
         for bytes in [
             &b""[..],
             b"PK\x03\x04 cut short",
@@ -348,8 +332,6 @@ fn failed_read_is_no_answer() {
     }
 }
 
-/// A document whose disk is pulled out while the extractor reads it answers with
-/// the text it had, and stays pending.
 #[test]
 fn pulled_disk_keeps_the_text() {
     let script = r#"#!/bin/sh
@@ -385,7 +367,6 @@ exit 1
     assert!(!rows.unchanged(&document, mtime, size).unwrap());
 }
 
-/// A note and a letter that say "zebra", in `dir`.
 fn readable_files(dir: &Path) -> [PathBuf; 2] {
     use std::io::Write as _;
     let (note, letter) = (dir.join("note.txt"), dir.join("letter.docx"));
@@ -399,7 +380,7 @@ fn readable_files(dir: &Path) -> [PathBuf; 2] {
     [note, letter]
 }
 
-/// Whether a worker found `path` busy, or else read "zebra" in it.
+/// Panics unless `path` is busy or its text holds "zebra".
 fn found_busy(path: &Path) -> bool {
     let queue = Mutex::new(vec![path.to_path_buf()].into_iter());
     let (tx, rx) = mpsc::sync_channel(1);
@@ -413,8 +394,7 @@ fn found_busy(path: &Path) -> bool {
     }
 }
 
-/// However few descriptors are left, a file is read whole or found busy. The
-/// limit holds for a whole process, so the test runs again in one of its own.
+/// The limit holds for a whole process, so the test runs again in one of its own.
 #[test]
 #[expect(
     clippy::disallowed_methods,
@@ -502,7 +482,6 @@ fn content_knobs_resolve_overrides() {
     assert_eq!(daemon_idle_delay(), Duration::from_secs(5));
 
     {
-        // Zero is not a usable knob value: fall back to the defaults.
         let _zeros = [
             EnvVarGuard::set("BIG_SEARCH_CATALOG_CONTENT_BATCH", "0"),
             EnvVarGuard::set("BIG_SEARCH_DAEMON_CONTENT_BATCH", "0"),
@@ -551,8 +530,7 @@ fn worker_pool_width_follows_machine() {
 fn catalog_byte_budget_is_exclusive() {
     let base = scratch_dir("lsearch-catalog-byte-boundary");
     let mib = 1u64 << 20;
-    // The catalogue records the sizes the budget uses; the files only have to
-    // exist, since a missing one is tombstoned instead of queued.
+    // The budget counts the recorded sizes; the files only have to exist.
     let (a, b, c) = (base.join("a.txt"), base.join("b.txt"), base.join("c.txt"));
     for path in [&a, &b, &c] {
         std::fs::write(path, b"x").unwrap();
@@ -565,13 +543,13 @@ fn catalog_byte_budget_is_exclusive() {
     catalog.set(&c, 1_000, mib);
     catalog.persist().unwrap();
 
-    // Budget exactly two files: the third exceeds it, equality does not.
+    // Reaching the budget exactly does not exceed it.
     let (batch, _) =
         pending_catalog_batch_with_byte_limit(&catalog, None, 10, 2 * mib, Duration::ZERO).unwrap();
     assert_eq!(batch.files, vec![a.clone(), b.clone()]);
     assert!(batch.has_more);
 
-    // A budget below one file still ships the first file (progress guarantee).
+    // A file larger than the budget is still read, or the pass would never advance.
     let (one, _) =
         pending_catalog_batch_with_byte_limit(&catalog, None, 10, 1, Duration::ZERO).unwrap();
     assert_eq!(one.files, vec![a.clone()]);
@@ -586,7 +564,6 @@ fn catalog_pass_indexes_every_batch() {
     let _env = [
         EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap()),
         EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap()),
-        // One file per batch: the pass must keep walking, not stop early.
         EnvVarGuard::set("BIG_SEARCH_CATALOG_CONTENT_BATCH", "1"),
         EnvVarGuard::unset("BIG_SEARCH_NAMES_ONLY"),
     ];
@@ -632,8 +609,6 @@ fn catalog_pass_indexes_every_batch() {
     assert_eq!(index_pending_catalog(&index).unwrap(), 0, "pass converged");
 }
 
-/// A file that cannot be opened for a while keeps the text it had: its disk or
-/// its permissions come back without changing it.
 #[test]
 fn unreadable_file_keeps_its_text() {
     use std::os::unix::fs::PermissionsExt;
@@ -666,8 +641,6 @@ fn unreadable_file_keeps_its_text() {
     }
 }
 
-/// Guards: persisted data: rows an older version wrote are read again once, and
-/// only those of the formats whose readers changed.
 #[test]
 fn older_readings_read_again_once() {
     let _lock = env_lock();
@@ -708,7 +681,6 @@ fn older_readings_read_again_once() {
     assert_eq!(open().recorded(document).unwrap(), Some((5, 7)));
 }
 
-/// A file out of reach for a while is not recorded as read.
 #[test]
 fn unreachable_file_stays_pending() {
     use std::os::unix::fs::PermissionsExt;
@@ -729,8 +701,6 @@ fn unreachable_file_stays_pending() {
     assert!(batch.files.is_empty() && batch.non_candidates.is_empty());
 }
 
-/// The text is read once: by the extension, or by what the bytes are when the
-/// extension is wrong.
 #[test]
 fn document_text_indexed_once() {
     let _lock = env_lock();
@@ -760,8 +730,8 @@ fn body_upsert_keeps_one_document() {
 
     let content_index = crate::index::open_content_or_create(&base.join("content-idx")).unwrap();
     let content_fields = crate::index::content_fields(&content_index).unwrap();
-    // One writer: a process another test is starting can hold a dropped one's
-    // lock until it runs its program.
+    // One writer: a process another test is starting can hold a dropped one's lock
+    // until it runs its program.
     let mut writer = crate::index::background_writer(&content_index).unwrap();
     for body in ["old text", "new text"] {
         upsert_with_body(&writer, &content_fields, &path, body).unwrap();

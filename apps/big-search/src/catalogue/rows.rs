@@ -1,6 +1,5 @@
-//! Row work on the catalogue table: a page of a scan's rows merged with the
-//! stored ones, and [`persist`](super::State::persist)'s pending changes applied in one
-//! transaction.
+//! The rows of the catalogue table: a page of a scan's rows merged with the stored
+//! ones, and the pending changes written.
 
 use super::{PendingChange, ScanChange, db_size_to_u64, u64_to_db_size};
 use anyhow::{Context, Result};
@@ -8,8 +7,8 @@ use rusqlite::params;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-/// Merge one page of seen rows with one page of catalogue rows, both in path
-/// order, into what changed; rows past `end` wait for the next page.
+/// Merges a page of seen rows with a page of catalogue rows, both in path order. Rows
+/// past `end` wait for the next page.
 pub(super) fn merge_scan_rows(
     seen: Vec<(String, Option<i64>, Option<i64>)>,
     known: Vec<(String, Option<i64>, Option<i64>)>,
@@ -39,7 +38,7 @@ pub(super) fn merge_scan_rows(
                 } else {
                     None
                 };
-                // Marked without metadata: seen, nothing to compare.
+                // Marked as seen without metadata: nothing to compare.
                 let (Some(mtime), Some(size)) = (mtime, size) else {
                     continue;
                 };
@@ -58,7 +57,6 @@ pub(super) fn merge_scan_rows(
     changes
 }
 
-/// Write each pending row change inside the caller's transaction.
 pub(super) fn write_pending(
     tx: &rusqlite::Savepoint<'_>,
     namespace: &str,

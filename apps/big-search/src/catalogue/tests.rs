@@ -10,11 +10,10 @@ fn dedup_roundtrip() {
     assert!(!s.unchanged(p, 100, 5).unwrap());
     s.set(p, 100, 5);
     assert!(s.unchanged(p, 100, 5).unwrap());
-    assert!(!s.unchanged(p, 101, 5).unwrap()); // mtime changed
-    assert!(!s.unchanged(p, 100, 6).unwrap()); // size changed
+    assert!(!s.unchanged(p, 101, 5).unwrap());
+    assert!(!s.unchanged(p, 100, 6).unwrap());
     s.persist().unwrap();
 
-    // Survives a reload.
     assert!(
         State::open(&file, NAME_NAMESPACE)
             .unwrap()
@@ -22,14 +21,11 @@ fn dedup_roundtrip() {
             .unwrap()
     );
 
-    // Removal forgets it.
     let mut s2 = State::open(&file, NAME_NAMESPACE).unwrap();
     s2.remove(p);
     assert!(!s2.unchanged(p, 100, 5).unwrap());
 }
 
-/// A folder's inode, kept in the size column of the watch list, reads back as
-/// it was written even when it does not fit an `i64`.
 #[test]
 fn full_width_inode_kept() {
     let dir = crate::test_env::scratch_dir("bs-state-inode");
@@ -49,9 +45,7 @@ fn full_width_inode_kept() {
 
 #[test]
 fn cleared_state_hides_persisted_rows() {
-    // A rebuild clears the cache; until the clear is persisted, lookups that
-    // fell through to the still-populated SQLite rows would make the rescan
-    // skip re-adding every wiped document.
+    // A lookup that reached the wiped rows would have the rescan skip their files.
     let dir = crate::test_env::scratch_dir("bs-state-clearmem");
     let file = dir.join("state.sqlite");
     let path = Path::new("/x/persisted.md");
@@ -60,13 +54,10 @@ fn cleared_state_hides_persisted_rows() {
     seeded.set(path, 100, 5);
     seeded.persist().unwrap();
 
-    // contains() must see persisted rows (else sync would re-add duplicate docs)…
     let reloaded = State::open(&file, NAME_NAMESPACE).unwrap();
     assert!(reloaded.contains(path).unwrap());
     assert!(reloaded.unchanged(path, 100, 5).unwrap());
 
-    // …but a cleared (not yet persisted) state must deny both, and report
-    // nothing pending for extraction.
     let mut cleared = State::open(&file, NAME_NAMESPACE).unwrap();
     cleared.clear();
     assert!(
@@ -83,8 +74,6 @@ fn cleared_state_hides_persisted_rows() {
     );
 }
 
-/// The pages of the two sides end at different paths; whatever the page
-/// size, the merge must report each difference once and nothing else.
 #[test]
 fn scan_changes_ignore_page_size() {
     let dir = crate::test_env::scratch_dir("bs-state-scan");
@@ -150,7 +139,6 @@ fn removed_tree_spares_its_siblings() {
     state.set(Path::new("/p/t/pending"), 1, 1);
 
     state.remove_tree(Path::new("/p/t"));
-    // Recreated before the persist: the new row must survive the range.
     state.set(Path::new("/p/t/a"), 2, 2);
     assert_eq!(state.recorded(Path::new("/p/t/s/b")).unwrap(), None);
     assert_eq!(state.recorded(Path::new("/p/t/a")).unwrap(), Some((2, 2)));
@@ -204,9 +192,9 @@ fn entries_after_merges_pending_rows() {
     state.set(Path::new("/b/removed.md"), 1, 1);
     state.persist().unwrap();
 
-    state.remove(Path::new("/b/removed.md")); // pending removal
-    state.set(Path::new("/c/added.md"), 2, 2); // pending addition
-    state.set(Path::new("/a/kept.md"), 3, 3); // pending change wins
+    state.remove(Path::new("/b/removed.md"));
+    state.set(Path::new("/c/added.md"), 2, 2);
+    state.set(Path::new("/a/kept.md"), 3, 3);
 
     let all = state.entries_after(None, 10).unwrap();
     assert_eq!(
@@ -216,7 +204,6 @@ fn entries_after_merges_pending_rows() {
             (PathBuf::from("/c/added.md"), 2, 2)
         ]
     );
-    // Keyset cursor applies to pending entries too.
     let after = state.entries_after(Some("/a/kept.md"), 10).unwrap();
     assert_eq!(after, vec![(PathBuf::from("/c/added.md"), 2, 2)]);
     assert_eq!(state.count().unwrap(), 2);
@@ -235,7 +222,6 @@ fn entries_after_pages_pending_rows() {
     state.remove_tree(Path::new("/d"));
     state.set(Path::new("/z"), 2, 2);
 
-    // Pages of 2 walked by their last key, as the watcher and the CLI page.
     let mut pages = Vec::new();
     let mut after: Option<String> = None;
     loop {
@@ -274,8 +260,8 @@ fn stale_entries_stream_pending_work() {
     names.set(Path::new("/a/extracted.md"), 100, 5);
     names.set(Path::new("/b/changed.md"), 200, 9);
     names.set(Path::new("/c/never-extracted.md"), 300, 7);
-    content.set(Path::new("/a/extracted.md"), 100, 5); // up to date
-    content.set(Path::new("/b/changed.md"), 150, 9); // stale mtime
+    content.set(Path::new("/a/extracted.md"), 100, 5);
+    content.set(Path::new("/b/changed.md"), 150, 9);
     names.persist().unwrap();
     content.persist().unwrap();
 
@@ -290,7 +276,6 @@ fn stale_entries_stream_pending_work() {
         ]
     );
 
-    // Keyset pagination resumes strictly after the cursor.
     let resumed = names
         .entries_stale_against(CONTENT_NAMESPACE, Some("/b/changed.md"), 10)
         .unwrap();
@@ -311,11 +296,11 @@ fn len_tracks_pending_overlaps_and_removals() {
     assert_eq!(state.count().unwrap(), 2);
     assert_eq!(state.pending_len(), 0);
 
-    state.set(Path::new("/p/a.md"), 2, 2); // update of a persisted row: no double count
-    state.set(Path::new("/p/c.md"), 1, 1); // new pending rows: +2
+    state.set(Path::new("/p/a.md"), 2, 2);
+    state.set(Path::new("/p/c.md"), 1, 1);
     state.set(Path::new("/p/d.md"), 1, 1);
-    state.remove(Path::new("/p/b.md")); // persisted removal: -1
-    state.remove(Path::new("/p/x.md")); // never persisted: no-op
+    state.remove(Path::new("/p/b.md"));
+    state.remove(Path::new("/p/x.md"));
     assert_eq!(state.pending_len(), 5);
     assert_eq!(
         state.count().unwrap(),
@@ -344,8 +329,6 @@ fn len_tracks_pending_overlaps_and_removals() {
     );
 }
 
-/// Guards: persisted data: a rebuild leaves the rows of an unplugged source, and
-/// no others: not those of a folder whose name only starts the same.
 #[test]
 fn clear_leaves_kept_folders() {
     let dir = crate::test_env::scratch_dir("bs-state-clear-kept");
@@ -374,8 +357,7 @@ fn clear_leaves_kept_folders() {
     );
 }
 
-/// Guards: persisted data: rows of a pass that failed name work the index never
-/// got.
+/// A row kept from a failed pass would name work the index never got.
 #[test]
 fn failed_pass_leaves_no_rows() {
     let dir = crate::test_env::scratch_dir("lsearch-failed-pass");
@@ -468,7 +450,7 @@ fn only_the_name_namespace_lists_changes() {
     assert!(changes.set.is_empty());
 }
 
-/// A start counts the names and reads no content row: only the check finds these.
+/// A start counts the names and reads no content row: only the check finds the damage.
 #[test]
 fn damaged_content_rows_are_replaced() {
     use std::os::unix::fs::FileExt;

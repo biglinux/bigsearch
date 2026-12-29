@@ -1,4 +1,5 @@
-//! The name catalogue as the `list` and `largest` query modes read it.
+//! The name catalogue as the `list` and `largest` queries read it: ordered and counted
+//! from the recorded mtimes and sizes, without a `stat` per file.
 
 use super::{NAME_NAMESPACE, map_file};
 use crate::sqlite::{self, subtree_range};
@@ -11,29 +12,20 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// The order of a catalogue listing.
 #[derive(Clone, Copy)]
 pub(crate) enum ListOrder {
-    /// Newest recorded modification first.
     Newest,
-    /// Largest recorded size first.
     Largest,
 }
 
-/// Read side of the name catalogue, for the `list` and `largest` query modes:
-/// the paths the daemon catalogues with the mtime and size it last recorded,
-/// so a listing is ordered and counted without a `stat` per file.
-///
-/// One per IPC connection, like [`crate::origin::OriginReader`]: it holds a
-/// `RefCell<Connection>`, so it is not shareable, and it opens nothing until
-/// the first listing. The connection is read-only.
+/// One per client connection: it is not shareable, and opens the database, read-only,
+/// at the first listing.
 pub struct CatalogueReader {
     db_path: PathBuf,
     conn: RefCell<Option<Connection>>,
 }
 
 impl CatalogueReader {
-    /// A reader of the state database at `db_path`.
     pub fn new(db_path: &Path) -> Self {
         Self {
             db_path: db_path.to_path_buf(),
@@ -41,14 +33,12 @@ impl CatalogueReader {
         }
     }
 
-    /// The catalogued paths matching `filter` in `order` (ties by path),
-    /// `limit` of them from `offset`, and how many match in all.
+    /// `limit` paths matching `filter` from `offset`, ties in order broken by path, and
+    /// how many match in all. A missing database is an empty catalogue.
     ///
-    /// `under` excludes the folder itself and respects the directory boundary
-    /// (`/home/a` does not hold `/home/ab`); an empty or root `under` holds
-    /// everything. `ext` matches the end of the path, ASCII case-insensitively.
-    /// `mtime` and `size` compare the recorded values. `mime` is not recorded
-    /// here and is ignored. A missing database is an empty catalogue.
+    /// `under` excludes the folder itself, and an empty or root one holds everything.
+    /// `ext` matches the end of the path in any ASCII case. `mime` is not recorded here
+    /// and is ignored.
     pub(crate) fn list(
         &self,
         filter: &Filter,
@@ -78,12 +68,10 @@ impl CatalogueReader {
         if limit == 0 || offset >= total {
             return Ok((total, Vec::new()));
         }
-        // Newest first reads the mtime index from the newest end and stops once
-        // the page is full. `+path` keeps SQLite from preferring a primary-key
-        // range for `under` instead, which would sort every file in the folder:
-        // for a home folder that is the whole catalogue. Largest first has no
-        // index to read, so the primary-key range narrows the rows and SQLite
-        // sorts them keeping only the top `offset + limit`.
+        // Newest first reads the mtime index and stops once the page is full. `+path`
+        // keeps SQLite from choosing a primary-key range for `under`, which would sort
+        // every file in the folder. Largest first has no index: the range narrows the
+        // rows, and SQLite keeps only the top `offset + limit`.
         let (hide_path_range, column) = match order {
             ListOrder::Newest => (true, "mtime"),
             ListOrder::Largest => (false, "size"),
@@ -108,13 +96,12 @@ impl CatalogueReader {
     }
 }
 
-/// The `WHERE` clause and its arguments selecting `filter` from the name
-/// namespace, or `None` when no path can match (every `ext` is one no file
-/// name ends in). `hide_path_range` writes the `under` range so that SQLite
-/// cannot answer it from the primary key.
+/// The `WHERE` clause and arguments of `filter`; `None` when no path can match.
+/// `hide_path_range` writes the `under` range so that SQLite cannot answer it from the
+/// primary key.
 fn catalogue_where(filter: &Filter, hide_path_range: bool) -> Option<(String, Vec<Value>)> {
-    // A literal namespace, not a parameter: the partial mtime index is only
-    // usable when SQLite can see the query asks for the namespace it covers.
+    // A literal: SQLite uses the partial mtime index only when it can see that the
+    // query asks for its namespace.
     let mut clause = format!("namespace = '{NAME_NAMESPACE}'");
     let mut args = Vec::new();
     if let Some(dir) = filter
@@ -130,13 +117,12 @@ fn catalogue_where(filter: &Filter, hide_path_range: bool) -> Option<(String, Ve
         args.push(Value::Text(high));
     }
     if !filter.ext.is_empty() {
-        // Grouped by length, so each row costs one `substr` per length instead
-        // of one per extension.
+        // Grouped by length: one `substr` per length instead of one per extension.
         let mut by_length: BTreeMap<usize, Vec<String>> = BTreeMap::new();
         for ext in &filter.ext {
             let ext = ext.trim_start_matches('.').to_ascii_lowercase();
-            // An extension is never empty and never holds a dot or a slash, so
-            // the name index matches nothing for these either.
+            // No file's extension is empty or holds a dot or a slash, and the name
+            // index matches nothing for these either.
             if ext.is_empty() || ext.contains(['.', '/']) {
                 continue;
             }
