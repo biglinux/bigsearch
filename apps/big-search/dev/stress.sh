@@ -42,4 +42,4 @@ for r in $(seq 1 "$ROUNDS"); do
   if [ $((r % 150)) -eq 0 ]; then sample "r=$r"; fi
 done
 sample "final"
-echo "(churn=$ROUNDS rounds, ~$((ROUNDS*3)) queries + $ROUNDS commits)"
+echo "(churn=$ROUNDS rounds, ~$((ROUNDS*3)) queries + $ROUNDS writes)"
