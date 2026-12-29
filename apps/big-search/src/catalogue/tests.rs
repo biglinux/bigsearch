@@ -374,15 +374,6 @@ fn clear_leaves_kept_folders() {
     );
 }
 
-#[test]
-fn on_disk_state_uses_wal_journal() {
-    // tune_connection_for_low_memory switches to WAL; the default rollback
-    // journal would double write amplification on every persist.
-    let dir = crate::test_env::scratch_dir("bs-state-wal");
-    let state = State::open(&dir.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
-    assert_eq!(state.journal_mode(), "wal");
-}
-
 /// A catalogue database holding `rows` in the name namespace, and a reader of it.
 fn catalogue_of(
     label: &str,

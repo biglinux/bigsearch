@@ -659,9 +659,11 @@ state database that cannot be opened fails the start and leaves the name index
 as it is; only a file that is no database, or whose schema is damaged, has it
 built anew.
 
-The settings are conservative for old machines: `cache_size=-2048` (2 MiB),
-file-backed temporary storage (`SQLITE_TMPDIR` points at the data folder), and
-a 64 MiB mmap window.
+`sqlite.rs` opens every store, with settings for old machines:
+`cache_size=-2048` (2 MiB) and file-backed temporary storage (`SQLITE_TMPDIR`
+points at the data folder). `state.sqlite` alone is read through a 64 MiB mmap
+window: a disk error under a mapping kills the process, and only its rows can
+be read from the sources again.
 
 Peak memory does not grow with the catalogue:
 

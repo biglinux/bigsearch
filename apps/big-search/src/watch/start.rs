@@ -1,8 +1,9 @@
 //! A start's catch-up: the saved or walked folders watched again, and what
 //! changed while no watch covered them compared with the catalogue.
 
-use super::{StartDirs, Watches, active_index_writer, epoch_secs, evict, reconcile_batch};
+use super::{StartDirs, Watches, active_index_writer, evict, reconcile_batch};
 use crate::catalogue::State;
+use crate::epoch::epoch_secs;
 use crate::index::Fields;
 use crate::scan;
 use anyhow::{Context, Result};

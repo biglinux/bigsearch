@@ -2,7 +2,9 @@
 //! record goes, a renamed one's follows it. Settled a few seconds late, since
 //! an editor may take a file away and put its new state in its place, and a
 //! file manager reports a move between disks after it deleted the original.
-use super::{OriginWriter, now_secs, path_key};
+use super::{OriginWriter, path_key};
+use crate::epoch::now_secs;
+use crate::sqlite::subtree_range;
 use anyhow::Result;
 use rusqlite::{Connection, params};
 use std::collections::VecDeque;
@@ -123,13 +125,11 @@ fn recorded_under(conn: &Connection, path: &Path) -> Result<Vec<String>> {
     let Some(key) = path.to_str() else {
         return Ok(Vec::new());
     };
-    // `0` follows `/` in byte order: the range is every path starting `key/`.
+    let (low, high) = subtree_range(key);
     conn.prepare_cached(
-        "SELECT path FROM file_origin WHERE path = ?1 OR (path > ?2 AND path < ?3)",
+        "SELECT path FROM file_origin WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
     )?
-    .query_map(params![key, format!("{key}/"), format!("{key}0")], |row| {
-        row.get(0)
-    })?
+    .query_map(params![key, low, high], |row| row.get(0))?
     .collect::<rusqlite::Result<_>>()
     .map_err(Into::into)
 }

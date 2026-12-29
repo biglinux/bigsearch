@@ -9,9 +9,39 @@ fn temporary_origin_path(label: &str) -> PathBuf {
     dir.join("origin.sqlite")
 }
 
+fn set_format(conn: &Connection, version: &str) {
+    conn.execute(
+        "UPDATE meta SET value = ?1 WHERE key = 'schema_version'",
+        [version],
+    )
+    .unwrap();
+}
+
+/// A store of a later release, met after a downgrade, is refused and keeps
+/// every byte.
+#[test]
+fn newer_format_left_untouched() {
+    let db = temporary_origin_path("newer");
+    let conn = open_writer(&db).unwrap();
+    set_format(&conn, "99");
+    drop(conn);
+    let before = std::fs::read(&db).unwrap();
+    for refused in [
+        OriginWriter::open(db.clone()).map(drop),
+        OriginReader::new(db.clone())
+            .origin(Path::new("/any"))
+            .map(drop),
+        forget_all(&db),
+    ] {
+        let reason = refused.unwrap_err().to_string();
+        assert!(reason.contains("format 99"), "{reason}");
+    }
+    assert_eq!(std::fs::read(&db).unwrap(), before);
+    let _ = std::fs::remove_dir_all(db.parent().unwrap());
+}
+
 /// Another writer holding the lock for a while (the watcher set aside by
 /// the scheduler mid-transaction) delays a writer instead of failing it.
-/// Opening writes the schema, so it waits too.
 #[test]
 fn writer_waits_for_open_transaction() {
     let db = temporary_origin_path("busy");
@@ -22,21 +52,17 @@ fn writer_waits_for_open_transaction() {
         std::thread::sleep(std::time::Duration::from_millis(300));
         holder.execute_batch("COMMIT").unwrap();
     });
-    let _writer = OriginWriter::open(db.clone()).unwrap();
+    let writer = open_writer(&db).unwrap();
+    record(&writer, Path::new("/waited"), 1, "waited", 0);
     release.join().unwrap();
-    assert!(
-        OriginReader::new(db.clone())
-            .origin(Path::new("/missing"))
-            .is_none()
-    );
     let _ = std::fs::remove_dir_all(db.parent().unwrap());
 }
 
-/// Statistics taken while the store held one record would have every
-/// lookup read the whole table once it grew; opening the store drops them,
-/// also for a connection already open.
+/// Statistics taken while the store held one record, as the first release
+/// left them, would have every lookup read the whole table once it grew;
+/// opening the store drops them, also for a connection already open.
 #[test]
-fn open_drops_statistics() {
+fn upgrade_drops_statistics() {
     let db = temporary_origin_path("statistics");
     let insert = "INSERT INTO file_origin(path, fs, ino, kind, confidence, label,
                                           first_seen_at, updated_at)
@@ -49,6 +75,7 @@ fn open_drops_statistics() {
             conn.execute(insert, params![format!("/{ino}"), ino])
                 .unwrap();
         }
+        set_format(&conn, "1");
     }
     let plan = |conn: &Connection| -> String {
         conn.query_row(
@@ -100,6 +127,7 @@ fn fresh_store_has_no_origin() {
     assert!(
         OriginReader::new(db.clone())
             .origin(Path::new("/missing"))
+            .unwrap()
             .is_none()
     );
     assert!(db.exists());

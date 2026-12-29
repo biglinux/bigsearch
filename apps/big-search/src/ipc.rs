@@ -364,10 +364,15 @@ fn dispatch(
             origin_reader,
             catalogue,
         ),
-        RequestBody::Origin(origin_request) => Reply::Origin {
-            v: PROTOCOL_VERSION,
-            origin: origin_reader.origin(Path::new(&origin_request.path)),
-        },
+        RequestBody::Origin(origin_request) => {
+            match origin_reader.origin(Path::new(&origin_request.path)) {
+                Ok(origin) => Reply::Origin {
+                    v: PROTOCOL_VERSION,
+                    origin,
+                },
+                Err(e) => err(format!("origins cannot be read: {e:#}")),
+            }
+        }
         RequestBody::RegisterCopy(request) => register_copy_reply(request),
         RequestBody::RegisterMove(request) => register_move_reply(request),
         RequestBody::RegisterCreated(request) => register_created_reply(request),

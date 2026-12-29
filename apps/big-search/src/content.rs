@@ -738,14 +738,10 @@ impl CatalogSelection {
     }
 
     fn new(limit: usize, byte_limit: u64, after: CatalogCursor, min_change_age: Duration) -> Self {
-        let now_epoch_secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_secs() as i64)
-            .unwrap_or(0);
         Self {
             limit,
             byte_limit,
-            now_epoch_secs,
+            now_epoch_secs: crate::epoch::now_secs(),
             cooldown_secs: min_change_age.as_secs() as i64,
             after,
             files: Vec::new(),

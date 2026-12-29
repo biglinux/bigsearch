@@ -2,14 +2,16 @@
 //! files are never re-extracted) and deletion detection on a full reconcile.
 //! Stored in SQLite so each persist writes only changed rows instead of a full
 //! JSON catalog rewrite.
+use crate::sqlite::{self, subtree_range};
 use anyhow::{Context, Result};
 use big_indexd_client::Filter;
 use rusqlite::types::Value;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::Duration;
 
 mod changes;
 mod rows;
@@ -705,14 +707,6 @@ impl State {
         Ok(())
     }
 
-    /// Journal mode of the backing connection (tests assert the low-memory tuning).
-    #[cfg(test)]
-    fn journal_mode(&self) -> String {
-        self.conn
-            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
-            .unwrap_or_default()
-    }
-
     /// Whether `path_key` lies under a folder removed since the last persist,
     /// so its persisted row does not count.
     fn in_removed_tree(&self, path_key: &str) -> bool {
@@ -929,16 +923,8 @@ fn catalogue_where(filter: &Filter, hide_path_range: bool) -> Option<(String, Ve
 }
 
 fn open_catalogue_reader(db_path: &Path) -> Result<Connection> {
-    let conn = Connection::open_with_flags(
-        db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .with_context(|| format!("open {} read-only", db_path.display()))?;
-    // Readers never wait on a WAL writer; this only covers its rare exclusive
-    // moments (recovery, a WAL restart).
-    conn.busy_timeout(std::time::Duration::from_millis(250))?;
-    conn.execute_batch("PRAGMA query_only = ON;")?;
-    limit_memory(&conn);
+    let conn = sqlite::open_read_only(db_path, Duration::from_millis(250))?;
+    map_file(&conn)?;
     Ok(conn)
 }
 
@@ -946,48 +932,20 @@ fn key(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-/// The keys strictly under `dir`: text compares bytewise and '0' is the byte
-/// after '/'.
-fn subtree_range(dir: &str) -> (String, String) {
-    (format!("{dir}/"), format!("{dir}0"))
-}
-
 fn open_state_db(db_path: &Path) -> Result<Connection> {
-    if let Some(parent) = db_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let conn = Connection::open(db_path).with_context(|| format!("open {}", db_path.display()))?;
     // Opening writes (init_schema), so an open while a scan pass holds the
-    // write lock waits up to 5 s, then fails.
-    conn.busy_timeout(std::time::Duration::from_secs(5))?;
-    tune_connection_for_low_memory(&conn);
+    // write lock waits this long, then fails.
+    let conn = sqlite::open_store(db_path, Duration::from_secs(5))?;
+    map_file(&conn)?;
     init_schema(&conn)?;
     Ok(conn)
 }
 
-fn tune_connection_for_low_memory(conn: &Connection) {
-    let _ = conn.execute_batch(
-        "
-        PRAGMA foreign_keys = ON;
-        PRAGMA journal_mode = WAL;
-        PRAGMA synchronous = NORMAL;
-        PRAGMA journal_size_limit = 1048576;
-        ",
-    );
-    limit_memory(conn);
-}
-
-fn limit_memory(conn: &Connection) {
-    // Keep SQLite's page cache small and let large scans spill temp
-    // B-trees to disk instead of anonymous process memory. mmap is capped: it uses
-    // virtual address space and the kernel page cache, not a preallocated heap.
-    let _ = conn.execute_batch(
-        "
-        PRAGMA temp_store = FILE;
-        PRAGMA cache_size = -2048;
-        PRAGMA mmap_size = 67108864;
-        ",
-    );
+/// Read the first 64 MiB through the kernel's page cache instead of copying
+/// each page. For this store alone: a disk error under a mapping kills the
+/// process, and these rows can be read from the sources again.
+fn map_file(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch("PRAGMA mmap_size = 67108864")
 }
 
 fn init_schema(conn: &Connection) -> Result<()> {
@@ -997,7 +955,6 @@ fn init_schema(conn: &Connection) -> Result<()> {
     // does, or SQLite cannot use it.
     conn.execute_batch(&format!(
         "
-        PRAGMA foreign_keys = ON;
         CREATE TABLE IF NOT EXISTS meta (
             key TEXT PRIMARY KEY,
             value INTEGER NOT NULL
@@ -1027,15 +984,9 @@ fn db_size_to_u64(size: i64) -> u64 {
     size.cast_unsigned()
 }
 
-/// `(mtime_secs, size)` from already-fetched metadata (no extra stat).
+/// `(mtime_secs, size)` from already-fetched metadata; 0 for a time before 1970.
 pub fn meta_pair(m: &std::fs::Metadata) -> (i64, u64) {
-    let mtime = m
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    (mtime, m.len())
+    (m.mtime().max(0), m.len())
 }
 
 /// `(mtime_secs, size)` for `path`, or `None` if it cannot be stat'd.

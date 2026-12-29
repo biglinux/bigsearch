@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime};
 use tantivy::{Index, IndexWriter};
-use watches::{Watches, epoch_secs};
+use watches::Watches;
 pub use watches::{fingerprint, forget_saved_run, run_is_recorded, saved_run_started};
 
 const DEBOUNCE: Duration = Duration::from_millis(250);
