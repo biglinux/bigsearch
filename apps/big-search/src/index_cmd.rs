@@ -52,16 +52,12 @@ pub(super) fn cmd_reindex(tokens: &[String]) -> Result<()> {
     name_writer.set_merge_policy(Box::new(tantivy::indexer::NoMergePolicy));
     let synced = scan::sync(&mut name_writer, &scan_roots, &mut state);
     let merged = index::merge_into_one_segment(name_writer).context("merge the name index");
-    let sync_outcome = synced?;
+    synced?;
     merged?;
     let names = index::document_count(&index.reader()?);
     println!(
         "indexed {names} names in {:.2}s",
         t0.elapsed().as_secs_f64()
-    );
-    log::info!(
-        "sync touched {} files that may need content/metadata",
-        sync_outcome.content_candidates
     );
     let c = if settings::content_index_enabled() {
         if rebuild_content_from_state {
@@ -75,11 +71,11 @@ pub(super) fn cmd_reindex(tokens: &[String]) -> Result<()> {
         0
     };
     state.persist()?;
-    print_reindex_summary(t0, names, c);
+    print_reindex_summary(t0, c);
     Ok(())
 }
 
-fn print_reindex_summary(t0: Instant, names: u64, c: u64) {
+fn print_reindex_summary(t0: Instant, c: u64) {
     if settings::content_index_enabled() {
         println!(
             "{} content for {c} files ({:.2}s total)",
@@ -91,16 +87,6 @@ fn print_reindex_summary(t0: Instant, names: u64, c: u64) {
             "{} ({:.2}s total)",
             yellow("content disabled; indexed filenames only"),
             t0.elapsed().as_secs_f64()
-        );
-    }
-    // Machine-readable line for the metadata on/off benchmark. RUSAGE_SELF
-    // aggregates the worker threads; VmHWM is the whole-process peak.
-    if std::env::var_os("BIG_SEARCH_BENCH").is_some() {
-        println!(
-            "BENCH names={names} content={c} wall_ms={:.1} cpu_ms={:.1} peak_rss_kb={}",
-            t0.elapsed().as_secs_f64() * 1000.0,
-            self_cpu_ms(),
-            peak_rss_kb()
         );
     }
 }
@@ -188,32 +174,6 @@ fn ensure_content_state_matches_index(content_index: &tantivy::Index) -> Result<
         content::clear_content_state(&[])?;
     }
     Ok(())
-}
-
-/// Peak resident set of this process (KB), from `/proc/self/status` `VmHWM`.
-fn peak_rss_kb() -> i64 {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|status| {
-            status.lines().find_map(|line| {
-                line.strip_prefix("VmHWM:")
-                    .and_then(|rest| rest.split_whitespace().next())
-                    .and_then(|kb| kb.parse().ok())
-            })
-        })
-        .unwrap_or(0)
-}
-
-/// Total CPU time of this process (all threads), milliseconds, via `getrusage`.
-fn self_cpu_ms() -> f64 {
-    // SAFETY: an all-zero `rusage` is a valid value of the C struct.
-    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-    // SAFETY: `usage` is valid for writes of a whole rusage.
-    unsafe {
-        libc::getrusage(libc::RUSAGE_SELF, &mut usage);
-    }
-    let ms = |tv: libc::timeval| tv.tv_sec as f64 * 1000.0 + tv.tv_usec as f64 / 1000.0;
-    ms(usage.ru_utime) + ms(usage.ru_stime)
 }
 
 /// Take the lock at [`config::lock_path`] without waiting: `None` when another
@@ -632,11 +592,11 @@ fn startup_sync(
     // cannot be dropped must not outlive this start.
     watch::forget_saved_run(&watch_list).context("forget the saved folders")?;
     watch_list.clear();
-    let (initial_watch_dirs, unread) = walk_at_start(index, content_index, &roots, &mut state)?;
+    let walked = walk_at_start(index, content_index, &roots, &mut state)?;
     Ok(StartupSync {
         roots,
         state,
-        dirs: watch::StartDirs::Walked(initial_watch_dirs, unread),
+        dirs: watch::StartDirs::Walked(walked.visible_dirs, walked.unread),
         watch_list,
         started,
         fingerprint,
@@ -671,23 +631,18 @@ fn run_fingerprint(roots: &[PathBuf]) -> Result<Option<i64>> {
 }
 
 /// The startup walk: reconcile the catalogue with the disk and prune stale
-/// content. The folders it saw, and whether one could not be read for a reason
-/// other than permission.
+/// content.
 fn walk_at_start(
     index: &tantivy::Index,
     content_index: &tantivy::Index,
     roots: &[PathBuf],
     state: &mut catalogue::State,
-) -> Result<(Vec<PathBuf>, bool)> {
+) -> Result<scan::SyncOutcome> {
     // The index may be missing most of the catalogue: going on from it silently
     // is worse than a visible failure and a fresh attempt.
-    let sync_outcome = sync_with_retry(index, roots, state).context("sync failed after retries")?;
-    log::debug!(
-        "sync: {} changed files may need content",
-        sync_outcome.content_candidates
-    );
+    let walked = sync_with_retry(index, roots, state).context("sync failed after retries")?;
     prune_content_at_start(content_index);
-    Ok((sync_outcome.visible_dirs, sync_outcome.unread))
+    Ok(walked)
 }
 
 /// The saved folders and when their run started, when the record matches

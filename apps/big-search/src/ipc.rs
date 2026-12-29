@@ -612,7 +612,7 @@ fn indexed_roots() -> Vec<big_indexd_client::IndexedRoot> {
         .map(|source| big_indexd_client::IndexedRoot {
             path: source.path.to_string_lossy().into_owned(),
             name: source.name.clone(),
-            content: !names_only && source.content(),
+            content: !names_only && source.content,
             available: settings::is_available(source),
         })
         .collect()

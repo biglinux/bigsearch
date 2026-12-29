@@ -147,8 +147,6 @@ pub(crate) enum Unrecorded {
 pub struct ReconcileOutcome {
     pub index_changed: bool,
     pub state_changed: bool,
-    /// Changed files whose content or metadata may need extracting, for the log.
-    pub content_candidates: usize,
     /// A folder the walk could not read for a reason other than permission:
     /// what changed in it went unseen.
     pub unread: bool,
@@ -169,14 +167,12 @@ impl ReconcileOutcome {
         self.index_changed |= other.index_changed;
         self.state_changed |= other.state_changed;
         self.unread |= other.unread;
-        self.content_candidates = self
-            .content_candidates
-            .saturating_add(other.content_candidates);
     }
 }
 
+/// What [`sync`] saw.
 pub struct SyncOutcome {
-    pub content_candidates: usize,
+    /// Every directory walked, for the watches.
     pub visible_dirs: Vec<PathBuf>,
     /// See [`ReconcileOutcome::unread`].
     pub unread: bool,
@@ -256,9 +252,7 @@ pub fn visible_dirs(root: &Path) -> Vec<PathBuf> {
 
 /// Reconcile the index with the filesystem against the `state` cache: index names
 /// for new/changed entries, drop vanished ones, and skip unchanged ones entirely.
-/// Returns content/metadata candidate count plus visible directories found during
-/// the same walk; the content pass reads the catalogue from SQLite in bounded
-/// batches instead of receiving a huge Vec.
+/// The content pass reads what changed from the catalogue, in bounded batches.
 ///
 /// # Errors
 ///
@@ -277,7 +271,6 @@ pub fn sync(writer: &mut IndexWriter, roots: &[PathBuf], state: &mut State) -> R
     })?;
     state.persist()?;
     Ok(SyncOutcome {
-        content_candidates: outcome.content_candidates,
         visible_dirs,
         unread: outcome.unread,
     })
@@ -483,12 +476,6 @@ fn apply_scan_change(
             }
             state.set(&path, mtime, size);
             outcome.state_changed = true;
-            let (do_content, do_metadata) = crate::settings::policy_for(&path);
-            if (do_content && crate::extract::is_content_path(&path))
-                || (do_metadata && crate::meta::is_meta_candidate(&path))
-            {
-                outcome.content_candidates = outcome.content_candidates.saturating_add(1);
-            }
         }
         ScanChange::Gone(path) => {
             delete_path(writer, f, &path);

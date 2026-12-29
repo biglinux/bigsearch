@@ -270,12 +270,12 @@ impl OriginWriter {
         let src = spelled_source(src)?;
         let source = crate::settings::sources().owner(&src);
         let (kind, source_device_id, source_device_label) = match source {
-            Some(source) if source.removable() => (
+            Some(source) if source.removable => (
                 OriginKind::RemovableCopy,
                 Some(source.id.clone()),
                 Some(source.name.clone()),
             ),
-            Some(source) if source.network() => (
+            Some(source) if source.network => (
                 OriginKind::NetworkCopy,
                 Some(source.id.clone()),
                 Some(source.name.clone()),

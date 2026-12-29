@@ -8,7 +8,6 @@
 )]
 
 use std::io::Read;
-#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -100,7 +99,7 @@ fn unescape_html(s: &str) -> String {
 
 /// The text of a PDF, cut to the cap, or `None` when it has none (a scanned page).
 fn text_layer(mut text: String, cap: usize) -> Option<String> {
-    crate::extract::truncate_to_char_boundary(&mut text, cap);
+    text.truncate(text.floor_char_boundary(cap));
     if text.trim().is_empty() {
         None // scanned / image-only PDF (no text layer) → name-only, opt-in OCR later
     } else {
@@ -240,7 +239,6 @@ fn spawn_capped(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .stdin(Stdio::null());
-    #[cfg(unix)]
     {
         command.process_group(0);
         let address_space_cap = crate::settings::pdf_memory_limit_bytes();
@@ -457,16 +455,11 @@ fn pidfd_supported() -> bool {
 }
 
 fn kill_child_tree(child: &mut Child) {
-    #[cfg(unix)]
     // SAFETY: kill(2) takes plain integers; the child was spawned with
     // `process_group(0)`, so its pid is its own group and nothing else's.
     unsafe {
         let child_signal_group = child.id() as libc::pid_t;
         let _ = libc::kill(-child_signal_group, libc::SIGKILL);
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = child.kill();
     }
 }
 

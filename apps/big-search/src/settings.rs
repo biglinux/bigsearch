@@ -12,15 +12,6 @@ pub use big_search_config::{ContentIndexMode, SymlinkPolicy};
 // The file's shape is owned by `big-search-config`, shared with the settings window.
 use big_search_config::{Defaults, SearchConfig as ConfigFile, SourceEntry as SourceConfiguration};
 
-impl From<SymlinkPolicy> for crate::scan_roots::SymlinkPolicy {
-    fn from(policy: SymlinkPolicy) -> Self {
-        match policy {
-            SymlinkPolicy::PersonalLocal => Self::PersonalLocal,
-            SymlinkPolicy::LocalExact => Self::LocalExact,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResolvedContentIndexMode {
     Basic,
@@ -49,76 +40,15 @@ pub struct Source {
     pub id: String,
     /// Display / device name (config `name` › fs label › path basename).
     pub name: String,
-    /// Content, metadata, removable and network, packed into one byte.
-    pub flags: SourceFlags,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SourceFlags(u8);
-
-impl SourceFlags {
-    const CONTENT: u8 = 1 << 0;
-    const METADATA: u8 = 1 << 1;
-    const REMOVABLE: u8 = 1 << 2;
-    const NETWORK: u8 = 1 << 3;
-
-    fn new(content: bool, metadata: bool, removable: bool, network: bool) -> Self {
-        let mut bits = 0u8;
-        if content {
-            bits |= Self::CONTENT;
-        }
-        if metadata {
-            bits |= Self::METADATA;
-        }
-        if removable {
-            bits |= Self::REMOVABLE;
-        }
-        if network {
-            bits |= Self::NETWORK;
-        }
-        Self(bits)
-    }
-
-    pub fn content(self) -> bool {
-        self.0 & Self::CONTENT != 0
-    }
-
-    pub fn metadata(self) -> bool {
-        self.0 & Self::METADATA != 0
-    }
-
-    pub fn removable(self) -> bool {
-        self.0 & Self::REMOVABLE != 0
-    }
-
-    pub fn network(self) -> bool {
-        self.0 & Self::NETWORK != 0
-    }
-
-    pub fn retained_when_unavailable(self) -> bool {
-        self.removable() || self.network()
-    }
+    pub content: bool,
+    pub metadata: bool,
+    pub removable: bool,
+    pub network: bool,
 }
 
 impl Source {
-    pub fn content(&self) -> bool {
-        self.flags.content()
-    }
-
-    pub fn metadata(&self) -> bool {
-        self.flags.metadata()
-    }
-
-    pub fn removable(&self) -> bool {
-        self.flags.removable()
-    }
-
-    pub fn network(&self) -> bool {
-        self.flags.network()
-    }
-
     pub fn retained_when_unavailable(&self) -> bool {
-        self.flags.retained_when_unavailable()
+        self.removable || self.network
     }
 }
 
@@ -262,7 +192,7 @@ pub fn policy_for(path: &Path) -> (bool, bool) {
     }
     let (content, metadata) = sources()
         .owner(path)
-        .map(|s| (s.content(), s.metadata()))
+        .map(|s| (s.content, s.metadata))
         .unwrap_or((true, true));
     (
         env_bool("BIG_SEARCH_CONTENT").unwrap_or(content),
@@ -569,7 +499,7 @@ fn expand_source_configuration(
     crate::scan_roots::resolve_roots_with_policy(
         std::slice::from_ref(&source_configuration.path),
         follow,
-        policy.into(),
+        policy,
     )
     .into_iter()
     .map(|path| SourceConfiguration {
@@ -598,12 +528,10 @@ fn resolve(source_configuration: SourceConfiguration, defaults: &Defaults) -> So
         path,
         id,
         name,
-        flags: SourceFlags::new(
-            source_configuration.content.unwrap_or(defaults.content),
-            source_configuration.metadata.unwrap_or(defaults.metadata),
-            source_configuration.removable,
-            source_configuration.network,
-        ),
+        content: source_configuration.content.unwrap_or(defaults.content),
+        metadata: source_configuration.metadata.unwrap_or(defaults.metadata),
+        removable: source_configuration.removable,
+        network: source_configuration.network,
     }
 }
 
@@ -825,7 +753,10 @@ mod tests {
             path: PathBuf::from(path),
             id: path.into(),
             name: path.into(),
-            flags: SourceFlags::new(content, true, false, false),
+            content,
+            metadata: true,
+            removable: false,
+            network: false,
         }
     }
 
@@ -848,7 +779,7 @@ mod tests {
         assert_eq!(
             sources
                 .owner(Path::new("/home/u/code/x.rs"))
-                .map(Source::content),
+                .map(|source| source.content),
             Some(false)
         );
     }
