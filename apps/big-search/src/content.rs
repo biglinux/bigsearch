@@ -523,10 +523,9 @@ fn catalog_content_batch_limit() -> usize {
 const STALE_CONTENT: (i64, u64) = (i64::MIN, 0);
 
 /// Makes the content pass read `path` again although its size and mtime are the same,
-/// as after a write of `user.xdg.tags`: an extended attribute changes neither.
-///
-/// The row stays, marked stale: [`prune_orphaned_content`] finds the document by it
-/// when the path leaves the catalogue before the pass reads it again.
+/// as after a write of `user.xdg.tags`. The row stays, marked stale:
+/// [`prune_orphaned_content`] finds the document by it if the path leaves the catalogue
+/// first.
 pub(crate) fn mark_content_stale(path: &Path) -> Result<()> {
     let mut content_state = catalogue::State::open(
         &crate::paths::state_db_path(),

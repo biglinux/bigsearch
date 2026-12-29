@@ -209,11 +209,9 @@ pub enum SymlinkPolicy {
     /// Follow a link to any local folder. Network and virtual file systems are
     /// still skipped.
     LocalExact,
-    /// Follow a link only to a local folder that looks like the person's own data, such
-    /// as the documents of another system's user.
-    ///
-    /// A value this build does not know reads as this one; serde wants that variant
-    /// last.
+    /// Decide by the memory the service may use. A value this build does not know reads
+    /// as this one, so a choice another build added does not cost the rest of
+    /// `[defaults]`; serde wants that variant last.
     #[default]
     #[serde(other)]
     PersonalLocal,

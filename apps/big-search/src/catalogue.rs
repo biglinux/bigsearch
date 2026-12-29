@@ -260,11 +260,9 @@ impl State {
     }
 
     /// The differences between the current pass and the catalogue after the path
-    /// `after`, and the cursor to continue from (`None` once both are read).
-    ///
-    /// Both lists are read a page at a time in path order and merged, which spares
-    /// three B-tree descents per path. The catalogue must be persisted when the pass
-    /// starts; rows written meanwhile all sort at or before `after`.
+    /// `after`, and the cursor to continue from (`None` once both are read). The
+    /// catalogue must be persisted when the pass starts; rows written meanwhile all
+    /// sort at or before `after`.
     pub(crate) fn scan_changes_after(
         &self,
         after: &str,

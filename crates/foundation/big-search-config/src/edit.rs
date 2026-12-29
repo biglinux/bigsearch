@@ -338,11 +338,9 @@ pub fn string_literal(value: &str) -> String {
 }
 
 /// Reads the file, hands its lines to `change` and replaces it atomically, under a lock
-/// beside it so that two writers at once keep both changes.
-///
-/// Only a missing file reads as empty. Any other read error, and a file that does not
-/// parse, is returned before anything is written, or the person's file would be
-/// replaced by one holding only the new setting.
+/// beside it so that two writers at once keep both changes. Only a missing file reads
+/// as empty: after any other read error, the person's file would be replaced by one
+/// holding only the new setting.
 pub(crate) fn edit(change: impl FnOnce(&mut Vec<String>) -> io::Result<()>) -> io::Result<()> {
     edit_file(&path()?, change)
 }

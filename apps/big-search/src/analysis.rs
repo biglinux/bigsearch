@@ -13,12 +13,10 @@ use tantivy::tokenizer::{
 /// emits, so the schema on disk differs and the name index is rebuilt. Used by an older
 /// version and never to be used again: `name_grams`.
 pub(crate) const NGRAM: &str = "name_nfkc";
-/// The analyzer of the `body` field: words, CJK bigrams and single CJK characters,
-/// folded like names. Its name changes with what it emits and with the text extraction
-/// hands it, so the content index is rebuilt and every file read again.
-///
-/// Used by older versions and never to be used again, or their index would match:
-/// `body_folded`, `body_nfkc`, `body_text`, `body_words`.
+/// The analyzer of the `body` field. Its name changes with what it emits and with the
+/// text extraction hands it, so that every file is read again. A name older versions
+/// used must never return, or their index would match: `body_folded`, `body_nfkc`,
+/// `body_text`, `body_words`.
 pub(crate) const BODY: &str = "body_readable";
 /// The analyzer of content queries: [`BODY`] without the single characters of a CJK run
 /// (see [`CjkFriendlyTokenizer`]).

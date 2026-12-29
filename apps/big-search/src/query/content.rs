@@ -236,10 +236,8 @@ fn words_beginning(
 }
 
 /// The plural and singular forms of a folded Portuguese, Spanish or English word, by
-/// suffix: "acao" and "acoes", "imagem" and "imagens". Snowball stemming does not fit
-/// folded words: it joins none of those pairs and merges "casa" with "caso".
-///
-/// A form needs four letters, or "tres" would give "tre" and "pais" "pai".
+/// suffix ("acao", "acoes"): Snowball stemming joins no such pair and merges "casa"
+/// with "caso". A form needs four letters, or "tres" would give "tre" and "pais" "pai".
 fn inflections(word: &str) -> Vec<String> {
     const PLURAL_TO_SINGULAR: &[(&str, &[&str])] = &[
         ("oes", &["ao"]),

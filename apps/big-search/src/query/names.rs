@@ -138,11 +138,9 @@ fn newest_first_on_ties(
 }
 
 /// The names holding every word in any order, narrowed by `filter`; `None` when no word
-/// gives the index anything to look up. Its grams are cut from the text the field
-/// indexes, spaces at word edges included.
-///
-/// The `Should` clauses rank and never widen: they lift an exact name, then words that
-/// start or end where the query's do, into the candidates a page reads.
+/// gives the index anything to look up. The `Should` clauses rank and never widen: they
+/// lift an exact name, then words that start or end where the query's do, into the
+/// candidates a page reads.
 fn name_query(f: &crate::index::Fields, words: &[String], filter: &Filter) -> Option<BooleanQuery> {
     let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
     for word in words {

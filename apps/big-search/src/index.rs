@@ -452,13 +452,10 @@ fn low_impact_writer(index: &Index, memory_budget: usize) -> Result<IndexWriter<
         .context("open low-impact index writer")
 }
 
-/// Whether merging every segment into one is worth its cost, given each segment's
-/// `(documents, deleted)`: when a tenth of the index has changed.
-///
-/// A new file lands outside the largest segment, a removed one is a deletion and an
-/// edit is both, so the larger of the two counts each changed file once. Tantivy never
-/// merges a large segment for its deletes, and each full merge rewrites the whole
-/// index.
+/// Whether to merge every segment into one: when a tenth of the index has changed,
+/// since Tantivy never merges a large segment for its deletes. A new file lands outside
+/// the largest segment, a removed one is a deletion and an edit is both, so the larger
+/// of the two counts each changed file once.
 pub(crate) fn worth_compacting(segments: &[(u32, u32)]) -> bool {
     let total: u64 = segments.iter().map(|&(docs, _)| u64::from(docs)).sum();
     let Some(&(largest, _)) = segments.iter().max_by_key(|&&(docs, _)| docs) else {

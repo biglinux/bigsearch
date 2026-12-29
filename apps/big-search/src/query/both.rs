@@ -18,12 +18,10 @@ struct Candidate {
     body_score: Option<Score>,
 }
 
-/// The first `read` files of the merge and how many there are. Each index gives at most
-/// `limit` candidates, and so does the merge.
-///
-/// The order is total and depends on `limit`, never on `read`: the band, how the name
-/// matches, the name score, the body score, then the path, which only makes ties the
-/// same on every run.
+/// The first `read` files of the merge and how many there are; each index gives at most
+/// `limit` candidates, and so does the merge. The order depends on `limit`, never on
+/// `read`: the band, how the name matches, the name score, the body score, then the
+/// path, which only makes ties the same on every run.
 pub(crate) fn search_both(
     reader: &IndexReader,
     content_reader: &IndexReader,

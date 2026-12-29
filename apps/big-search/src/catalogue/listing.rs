@@ -34,11 +34,9 @@ impl CatalogueReader {
     }
 
     /// `limit` paths matching `filter` from `offset`, ties in order broken by path, and
-    /// how many match in all. A missing database is an empty catalogue.
-    ///
-    /// `under` excludes the folder itself, and an empty or root one holds everything.
-    /// `ext` matches the end of the path in any ASCII case. `mime` is not recorded here
-    /// and is ignored.
+    /// how many match in all. `under` excludes the folder itself, and an empty or root
+    /// one holds everything; `ext` matches the end of the path in any ASCII case;
+    /// `mime` is not recorded here and is ignored.
     pub(crate) fn list(
         &self,
         filter: &Filter,

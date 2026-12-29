@@ -172,11 +172,9 @@ fn pause_after(work: Duration, load: Load) -> Duration {
     }
 }
 
-/// How long to rest after a batch, and the load that decided it.
-///
-/// `work` is the wall time of the batch, and the duty cycle counts only the CPU time in
-/// it: at idle priority on a busy machine most of the batch is waiting for a CPU, which
-/// disturbs nobody.
+/// How long to rest after a batch, and the load that decided it. The duty cycle counts
+/// only the CPU time in `work`, the wall time of the batch: at idle priority on a busy
+/// machine most of it is waiting for a CPU, which disturbs nobody.
 pub(crate) fn backfill_pace(work: Duration) -> (Load, Duration) {
     let cgroup = own_cgroup_dir();
     let own = |name: &str| {

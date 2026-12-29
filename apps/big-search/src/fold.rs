@@ -32,14 +32,10 @@ pub(crate) fn fold_lower_into(s: &str, out: &mut String) {
     });
 }
 
-/// `text` in NFKC, which every comparison and every tokenizer starts from: jamo,
-/// halfwidth kana, Arabic presentation forms, fullwidth Latin and ligatures become the
-/// characters people type. Text already in that form is not copied, and a copy stops at
+/// `text` in NFKC, which every comparison and every tokenizer starts from. Only runs of
+/// non-ASCII text are normalized, each with the ASCII character before it: NFKC
+/// composes nothing into an ASCII character from its left. A copy stops at
 /// [`max_extract_bytes`], since one character can expand eighteenfold ("ﷺ").
-///
-/// Only runs of non-ASCII text are normalized, each with the ASCII character before it:
-/// NFKC composes nothing into an ASCII character from its left, so a cut before one
-/// changes nothing.
 pub(crate) fn compose(text: &str) -> std::borrow::Cow<'_, str> {
     use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfkc_quick};
     let bytes = text.as_bytes();

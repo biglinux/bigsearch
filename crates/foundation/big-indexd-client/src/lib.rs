@@ -323,7 +323,8 @@ pub enum RequestBody {
     ClearOrigin,
     /// The earlier versions kept for one document.
     Versions(PathRequest),
-    /// Keep a document as it is now, so a version restored over it can be undone.
+    /// Keep the current state of a document, so that restoring a version over it can be
+    /// undone.
     SaveVersion(PathRequest),
     /// Forget the versions of one document.
     ForgetVersions(PathRequest),

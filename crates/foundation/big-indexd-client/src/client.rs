@@ -331,7 +331,7 @@ impl Client {
         }
     }
 
-    /// Keeps a document as it is now, before a version is restored over it.
+    /// Keeps the current state of a document, before a version is restored over it.
     ///
     /// # Errors
     ///
