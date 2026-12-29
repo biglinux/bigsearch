@@ -575,8 +575,7 @@ CPU time (`RLIMIT_CPU`: `pdf_timeout_secs` scaled by 1024/512), not wall-clock
 time: a PDF waiting its turn on a busy machine must not be killed and recorded
 as having no text. The wall-clock deadline, three times that, only catches hangs
 such as a stalled network mount: at each deadline an extractor that ran,
-waited for a CPU or read anything gets another, up to its CPU limit. Without a pidfd
-(`timeout(1)` stands in) the deadline stops a slow one too.
+waited for a CPU or read anything gets another, up to its CPU limit.
 
 ## 8. State
 
