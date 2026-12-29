@@ -551,8 +551,8 @@ fn open_or_create_with_schema(
 
 /// Whether the system failed the open, which says nothing of the files. Tantivy
 /// tells a truncated or foreign file by an I/O error too, one without a system
-/// code; whatever is not known to be a fault counts as damage, or the service
-/// would never start again.
+/// code. Whatever may last counts as damage, or the service would never start
+/// again: a block whose checksum is wrong gives EIO at every read.
 fn is_passing_fault(error: &anyhow::Error) -> bool {
     use tantivy::TantivyError;
     use tantivy::directory::error::{OpenDirectoryError, OpenReadError};
@@ -562,7 +562,9 @@ fn is_passing_fault(error: &anyhow::Error) -> bool {
             TantivyError::IoError(io_error)
             | TantivyError::OpenDirectoryError(OpenDirectoryError::IoError { io_error, .. })
             | TantivyError::OpenReadError(OpenReadError::IoError { io_error, .. }),
-        ) => io_error.raw_os_error().is_some(),
+        ) => io_error
+            .raw_os_error()
+            .is_some_and(|code| code != libc::EIO),
         _ => false,
     }
 }

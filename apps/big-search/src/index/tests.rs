@@ -297,13 +297,7 @@ fn system_codes_tell_faults_from_damage() {
     use tantivy::directory::error::{LockError, OpenReadError};
     let file = Path::new("a.term");
     let unread = |error| TantivyError::from(OpenReadError::wrap_io_error(error, file.into()));
-    for code in [
-        libc::EMFILE,
-        libc::ENFILE,
-        libc::ENOMEM,
-        libc::EACCES,
-        libc::EIO,
-    ] {
+    for code in [libc::EMFILE, libc::ENFILE, libc::ENOMEM, libc::EACCES] {
         let of_system = || Error::from_raw_os_error(code);
         for error in [unread(of_system()), TantivyError::from(of_system())] {
             let error = anyhow::Error::from(error).context("open index reader");
@@ -315,6 +309,7 @@ fn system_codes_tell_faults_from_damage() {
     for error in [
         unread(ErrorKind::UnexpectedEof.into()),
         TantivyError::from(Error::new(ErrorKind::InvalidData, "footer")),
+        unread(Error::from_raw_os_error(libc::EIO)),
         TantivyError::from(OpenReadError::FileDoesNotExist(file.into())),
     ] {
         assert!(!is_passing_fault(&error.into()));
@@ -322,23 +317,15 @@ fn system_codes_tell_faults_from_damage() {
 }
 
 /// `/proc/self/mem` opens as a regular file and refuses its first byte with EIO,
-/// as a failing disk does.
+/// as a file with a damaged block does.
 #[test]
-fn failing_disk_keeps_the_index() {
+fn unreadable_index_is_recreated() {
     let dir = stored_index("bs-index-eio");
-    let mut before = filled_files(&dir);
-    let aside = crate::test_env::scratch_dir("bs-index-aside");
     let meta = dir.join("meta.json");
-    std::fs::rename(&meta, aside.join("meta.json")).unwrap();
+    std::fs::remove_file(&meta).unwrap();
     std::os::unix::fs::symlink("/proc/self/mem", &meta).unwrap();
-    assert!(open_or_create(&dir).is_err());
-    std::fs::rename(aside.join("meta.json"), &meta).unwrap();
-    let mut after = filled_files(&dir);
-    before.sort();
-    after.sort();
-    assert_eq!(after, before);
     let index = open_or_create(&dir).unwrap();
-    assert_eq!(document_count(&index.reader().unwrap()), 2);
+    assert_eq!(document_count(&index.reader().unwrap()), 0);
 }
 
 #[test]
