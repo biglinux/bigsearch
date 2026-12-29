@@ -2,6 +2,7 @@
 //! peers, parse newline-delimited versioned requests, and reply. The wire types
 //! and the client live in the shared `big-indexd-client` crate; this module
 //! only serves.
+use crate::history::SharedHistory;
 use crate::watch::{WatchControlCommand, WatchMessage};
 use crate::{catalogue, config, index, origin, query, settings};
 use anyhow::{Context, Result};
@@ -33,6 +34,18 @@ pub struct Control {
     pub unwatched_dirs: Arc<AtomicU64>,
 }
 
+/// What the daemon answers from, shared by every connection.
+pub struct Server {
+    pub names: IndexReader,
+    pub contents: IndexReader,
+    pub control: Control,
+    pub origin_db: PathBuf,
+    pub state_db: PathBuf,
+    /// The versions writer's own: only it knows whether reflinks work and
+    /// whether space ran out.
+    pub history: SharedHistory,
+}
+
 /// Upper bound on a single request line. A query is a few bytes; this only refuses a
 /// client that streams an endless line (local DoS; the socket is 0600, same-user).
 const MAX_REQUEST_BYTES: u64 = 64 * 1024;
@@ -50,15 +63,6 @@ const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 /// How long a reply may take to drain. Bounds a client that connects, asks, then
 /// stops reading: without it that client owns its thread forever.
 const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
-
-/// Decrements the live-connection count however the thread ends, including a panic.
-struct ConnectionSlot(Arc<std::sync::atomic::AtomicUsize>);
-
-impl Drop for ConnectionSlot {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
-    }
-}
 
 const fn ok() -> Reply {
     Reply::Ok {
@@ -79,71 +83,86 @@ fn failure(message: impl Into<String>) -> Reply {
     refusal(ErrorCode::Failed, message)
 }
 
-/// Serve requests on `sock` until killed. Holds the index open; clients may send
-/// multiple newline-delimited requests per connection. Only same-UID peers are
-/// admitted (defense in depth over 0600).
-///
-/// # Errors
-///
-/// Returns an error when the socket cannot be prepared or bound.
-pub fn serve(
-    index: IndexReader,
-    content_index: IndexReader,
-    sock: &Path,
-    control: Control,
-    origin_db: PathBuf,
-    state_db: PathBuf,
-    history: crate::history::SharedHistory,
-) -> Result<()> {
-    let listener = bind_private_socket(sock)?;
-
-    // One thread per connection. Served inline, a client holding its connection
-    // open (which the client crate supports) would block every other client, and
-    // a handler panic would take the whole daemon down; a connection thread only
-    // takes itself.
-    let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    for stream in listener.incoming() {
-        let s = match stream {
-            Ok(s) => s,
-            Err(e) => {
-                log::warn!("accept error: {e}");
-                // Out of descriptors or memory: the pending connection stays
-                // queued and accept fails again at once, so wait for a
-                // connection thread to finish instead of spinning.
-                if matches!(
-                    e.raw_os_error(),
-                    Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
-                ) {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
+impl Server {
+    /// Serve requests on `sock` until killed. A client may send several
+    /// newline-delimited requests on one connection. Only peers of this user
+    /// are admitted, on top of the socket's 0600.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the socket cannot be prepared or bound.
+    pub fn serve(self, sock: &Path) -> Result<()> {
+        let listener = bind_private_socket(sock)?;
+        // SAFETY: getuid(2) has no arguments and cannot fail.
+        let own_uid = unsafe { libc::getuid() };
+        let server = Arc::new(self);
+        for stream in listener.incoming() {
+            let stream = match stream {
+                Ok(stream) => stream,
+                Err(e) => {
+                    log::warn!("accept error: {e}");
+                    // Out of descriptors or memory: the pending connection stays
+                    // queued and accept fails again at once, so wait for a
+                    // connection thread to finish instead of spinning.
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+                    ) {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                    continue;
                 }
+            };
+            if peer_uid(&stream) != Some(own_uid) {
+                log::warn!("rejected connection from a different uid");
                 continue;
             }
-        };
-        if !peer_is_self(&s) {
-            log::warn!("rejected connection from a different uid");
-            continue;
+            let _ = stream.set_read_timeout(Some(IDLE_TIMEOUT));
+            let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+            // Each live connection holds the server, as this loop does.
+            if Arc::strong_count(&server) > MAX_LIVE_CONNECTIONS {
+                refuse_busy(stream);
+                continue;
+            }
+            // One thread per connection: served here, a client holding its
+            // connection open, which the client crate supports, would block every
+            // other client, and a panic would take the whole daemon down.
+            let connection = Connection::new(server.clone());
+            let spawned = std::thread::Builder::new()
+                .name("ipc-conn".into())
+                .spawn(move || {
+                    if let Err(e) = connection.serve(stream) {
+                        log::warn!("connection error: {e:#}");
+                    }
+                });
+            if let Err(e) = spawned {
+                log::warn!("could not spawn connection thread: {e}");
+            }
         }
-        let _ = s.set_read_timeout(Some(IDLE_TIMEOUT));
-        let _ = s.set_write_timeout(Some(WRITE_TIMEOUT));
-        if live.load(Ordering::Relaxed) >= MAX_LIVE_CONNECTIONS {
-            refuse_busy(s);
-            continue;
-        }
-
-        live.fetch_add(1, Ordering::Relaxed);
-        let slot = ConnectionSlot(live.clone());
-        spawn_connection(
-            s,
-            slot,
-            &index,
-            &content_index,
-            &control,
-            &origin_db,
-            &state_db,
-            &history,
-        );
+        Ok(())
     }
-    Ok(())
+
+    fn status(&self) -> Reply {
+        let control = &self.control;
+        let paused = control.paused.load(Ordering::Relaxed);
+        Reply::Status {
+            v: PROTOCOL_VERSION,
+            indexed: index::document_count(&self.names),
+            paused,
+            activity: crate::watch::activity_label(
+                paused,
+                control.activity.load(Ordering::Relaxed),
+            )
+            .to_string(),
+            capabilities: daemon_capabilities(&self.contents),
+            pending_content: control.pending_content.load(Ordering::Relaxed),
+            content_docs: index::document_count(&self.contents),
+            name_index_bytes: flat_directory_file_bytes(&config::index_dir()),
+            content_index_bytes: flat_directory_file_bytes(&config::content_index_dir()),
+            unwatched_dirs: control.unwatched_dirs.load(Ordering::Relaxed),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+        }
+    }
 }
 
 /// Create the folder of the socket, or refuse one that others could change.
@@ -209,59 +228,8 @@ fn refuse_busy(mut s: UnixStream) {
     let _ = s.write_all(b"\n");
 }
 
-/// Serve one admitted connection on its own thread; `slot` is released when the
-/// thread ends.
-fn spawn_connection(
-    s: UnixStream,
-    slot: ConnectionSlot,
-    index: &IndexReader,
-    content_index: &IndexReader,
-    control: &Control,
-    origin_db: &Path,
-    state_db: &Path,
-    history: &crate::history::SharedHistory,
-) {
-    let index = index.clone();
-    let content_index = content_index.clone();
-    let control = Control {
-        commands: control.commands.clone(),
-        paused: control.paused.clone(),
-        activity: control.activity.clone(),
-        pending_content: control.pending_content.clone(),
-        unwatched_dirs: control.unwatched_dirs.clone(),
-    };
-    // One reader per connection: it holds a `RefCell<Connection>`, so it is
-    // not shareable, and it opens nothing until first use.
-    let origin_reader = origin::OriginReader::new(origin_db.to_path_buf());
-    let catalogue = catalogue::CatalogueReader::new(state_db);
-    // Shared with the versions writer: only it knows whether reflinks work
-    // and whether space ran out.
-    let history = history.clone();
-    let spawned = std::thread::Builder::new()
-        .name("ipc-conn".into())
-        .spawn(move || {
-            let _slot = slot;
-            if let Err(e) = handle(
-                &index,
-                &content_index,
-                s,
-                &control,
-                &origin_reader,
-                &catalogue,
-                &history,
-            ) {
-                log::warn!("connection error: {e:#}");
-            }
-        });
-    if let Err(e) = spawned {
-        // The closure (and with it the slot guard) is dropped on failure, so
-        // the count is already corrected; decrementing here would underflow.
-        log::warn!("could not spawn connection thread: {e}");
-    }
-}
-
-/// Whether the connected peer runs as the same UID as this daemon (SO_PEERCRED).
-fn peer_is_self(stream: &UnixStream) -> bool {
+/// The user the connected peer runs as (`SO_PEERCRED`).
+fn peer_uid(stream: &UnixStream) -> Option<libc::uid_t> {
     // SAFETY: an all-zero `ucred` is a valid value of the C struct.
     let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
@@ -276,53 +244,7 @@ fn peer_is_self(stream: &UnixStream) -> bool {
             &mut len,
         )
     };
-    // SAFETY: getuid(2) has no arguments and cannot fail.
-    rc == 0 && cred.uid == unsafe { libc::getuid() }
-}
-
-fn handle(
-    index: &IndexReader,
-    content_index: &IndexReader,
-    stream: UnixStream,
-    control: &Control,
-    origin_reader: &origin::OriginReader,
-    catalogue: &catalogue::CatalogueReader,
-    history: &crate::history::SharedHistory,
-) -> Result<()> {
-    let mut reader = BufReader::new(stream.try_clone()?);
-    // Buffered on purpose: `serde_json::to_writer` emits every brace, key, comma
-    // and value as its own `write`, so an unbuffered socket would turn one reply
-    // into thousands of syscalls.
-    let mut out = std::io::BufWriter::new(stream);
-    let mut line = Vec::new();
-    loop {
-        let bytes_read = read_capped_line(&mut reader, &mut line)?;
-        if bytes_read == 0 {
-            break;
-        }
-        let request_text = String::from_utf8_lossy(&line);
-        let request_text = request_text.trim();
-        if request_text.is_empty() {
-            continue;
-        }
-        let reply = match read_request(request_text) {
-            Ok(body) => dispatch(
-                index,
-                content_index,
-                body,
-                control,
-                origin_reader,
-                catalogue,
-                history,
-            ),
-            Err(refused) => refused,
-        };
-
-        serde_json::to_writer(&mut out, &reply)?;
-        out.write_all(b"\n")?;
-        out.flush()?;
-    }
-    Ok(())
+    (rc == 0).then_some(cred.uid)
 }
 
 /// Read one line into `line`, its end included, and return its length: 0 once
@@ -365,131 +287,155 @@ fn read_request(text: &str) -> std::result::Result<RequestBody, Reply> {
     }
 }
 
-// shape: maps fields: each request to the reply that answers it.
-fn dispatch(
-    index: &IndexReader,
-    content_index: &IndexReader,
-    body: RequestBody,
-    control: &Control,
-    origin_reader: &origin::OriginReader,
-    catalogue: &catalogue::CatalogueReader,
-    history: &crate::history::SharedHistory,
-) -> Reply {
-    match body {
-        RequestBody::Query(query_request) => query_reply(
-            index,
-            content_index,
-            query_request,
-            control,
-            origin_reader,
-            catalogue,
-        ),
-        RequestBody::Origin(origin_request) => {
-            match origin_reader.origin(Path::new(&origin_request.path)) {
+/// One client's connection. The readers are its own: each keeps a store open
+/// from its first use, and none can be shared between threads.
+struct Connection {
+    server: Arc<Server>,
+    origins: origin::OriginReader,
+    catalogue: catalogue::CatalogueReader,
+}
+
+impl Connection {
+    fn new(server: Arc<Server>) -> Self {
+        Self {
+            origins: origin::OriginReader::new(server.origin_db.clone()),
+            catalogue: catalogue::CatalogueReader::new(&server.state_db),
+            server,
+        }
+    }
+
+    /// Answer the requests of `stream` until the client closes it.
+    fn serve(&self, stream: UnixStream) -> Result<()> {
+        let mut reader = BufReader::new(stream.try_clone()?);
+        // `serde_json::to_writer` emits every brace, key and comma as its own
+        // `write`: thousands of system calls for one reply on a bare socket.
+        let mut out = std::io::BufWriter::new(stream);
+        let mut line = Vec::new();
+        while read_capped_line(&mut reader, &mut line)? > 0 {
+            let request_text = String::from_utf8_lossy(&line);
+            let request_text = request_text.trim();
+            if request_text.is_empty() {
+                continue;
+            }
+            let reply = match read_request(request_text) {
+                Ok(body) => self.answer(body),
+                Err(refused) => refused,
+            };
+            serde_json::to_writer(&mut out, &reply)?;
+            out.write_all(b"\n")?;
+            out.flush()?;
+        }
+        Ok(())
+    }
+
+    // shape: maps fields: each request to the reply that answers it.
+    fn answer(&self, body: RequestBody) -> Reply {
+        let control = &self.server.control;
+        let history = &self.server.history;
+        match body {
+            RequestBody::Query(request) => self.query(&request),
+            RequestBody::Origin(request) => match self.origins.origin(Path::new(&request.path)) {
                 Ok(origin) => Reply::Origin {
                     v: PROTOCOL_VERSION,
                     origin,
                 },
                 Err(e) => failure(format!("origins cannot be read: {e:#}")),
+            },
+            RequestBody::RegisterCopy(request) => {
+                register_pair(origin::OriginWriter::register_copy, &request)
             }
-        }
-        RequestBody::RegisterCopy(request) => {
-            register_pair(origin::OriginWriter::register_copy, &request)
-        }
-        RequestBody::RegisterMove(request) => {
-            register_pair(origin::OriginWriter::register_move, &request)
-        }
-        RequestBody::RegisterDerived(request) => {
-            register_pair(origin::OriginWriter::register_derived, &request)
-        }
-        RequestBody::RegisterCreated(RegisterCreatedRequest { path, app_id }) => {
-            register_origin(|writer| writer.register_created(Path::new(&path), app_id.as_deref()))
-        }
-        RequestBody::Status => status_reply(index, content_index, control),
-        // Hand the command to the watcher thread over the shared channel; it applies
-        // it between batches. Accepted asynchronously (the work may be long).
-        // The flag flips here, the moment the command is accepted, so a
-        // request right after it sees the new state; the watcher only reads it.
-        RequestBody::Pause => {
-            control.paused.store(true, Ordering::Relaxed);
-            send_control_command(control, WatchControlCommand::Pause)
-        }
-        RequestBody::Resume => {
-            control.paused.store(false, Ordering::Relaxed);
-            send_control_command(control, WatchControlCommand::Resume)
-        }
-        RequestBody::Rescan | RequestBody::Rebuild if control.paused.load(Ordering::Relaxed) => {
-            refusal(
-                ErrorCode::Paused,
-                "indexing is paused; run `big-search resume` first",
-            )
-        }
-        RequestBody::Rescan => send_control_command(control, WatchControlCommand::Rescan),
-        RequestBody::Rebuild => send_control_command(control, WatchControlCommand::Rebuild),
-        RequestBody::Reindex(request) => reindex_reply(control, request),
-        // Done here so the reply says whether the rows are gone.
-        RequestBody::ClearOrigin => clear_origin_reply(),
-        RequestBody::Versions(request) => versions_reply(history, request),
-        // Done here rather than handed to the worker: a file manager asks for
-        // this immediately before it overwrites the document, and an answer that
-        // arrives after the overwrite is no answer at all.
-        RequestBody::SaveVersion(request) => save_version_reply(history, request),
-        RequestBody::ForgetVersions(request) => {
-            let Some(spellings) = version_spellings(&request.path) else {
-                return outside_sources(&request.path, "is relative or holds ..");
-            };
-            // The file the path leads to now, resolved once with the keys: its
-            // versions kept under a path it had before go too.
-            let resolved = spellings.get(1).map(PathBuf::as_path);
-            history_reply(history.forget(&spellings, resolved))
-        }
-        RequestBody::ClearHistory => history_reply(history.lock().forget_everything()),
-        RequestBody::Sources => Reply::Sources {
-            v: PROTOCOL_VERSION,
-            roots: indexed_roots(),
-        },
-    }
-}
-
-fn query_reply(
-    index: &IndexReader,
-    content_index: &IndexReader,
-    query_request: QueryRequest,
-    control: &Control,
-    origin_reader: &origin::OriginReader,
-    catalogue: &catalogue::CatalogueReader,
-) -> Reply {
-    let wants_content = matches!(query_request.mode, Mode::Content | Mode::Both);
-    if wants_content {
-        // A content search is the strongest signal that deferred bodies
-        // are wanted now: nudge the watcher to extract them, cooldown-free.
-        let _ = control.commands.send(WatchMessage::ControlCommand(
-            WatchControlCommand::WarmContent,
-        ));
-    }
-    match query::run_query(
-        query::QueryIndexes {
-            name: index,
-            content: Some(content_index),
-            catalogue,
-        },
-        &query_request.q,
-        query_request.mode,
-        &query_request.filter,
-        &query_request.page,
-        query_request.include_origin,
-        Some(origin_reader),
-    ) {
-        Ok(mut query_outcome) => {
-            if wants_content {
-                query_outcome.content_pending = control.pending_content.load(Ordering::Relaxed);
+            RequestBody::RegisterMove(request) => {
+                register_pair(origin::OriginWriter::register_move, &request)
             }
-            Reply::Query {
+            RequestBody::RegisterDerived(request) => {
+                register_pair(origin::OriginWriter::register_derived, &request)
+            }
+            RequestBody::RegisterCreated(RegisterCreatedRequest { path, app_id }) => {
+                register_origin(|writer| {
+                    writer.register_created(Path::new(&path), app_id.as_deref())
+                })
+            }
+            RequestBody::Status => self.server.status(),
+            // The watcher applies a command between two batches, so the reply says
+            // it was taken, not that it is done. The flag changes here: a request
+            // right after this one sees the new state.
+            RequestBody::Pause => {
+                control.paused.store(true, Ordering::Relaxed);
+                send_control_command(control, WatchControlCommand::Pause)
+            }
+            RequestBody::Resume => {
+                control.paused.store(false, Ordering::Relaxed);
+                send_control_command(control, WatchControlCommand::Resume)
+            }
+            RequestBody::Rescan | RequestBody::Rebuild
+                if control.paused.load(Ordering::Relaxed) =>
+            {
+                refusal(
+                    ErrorCode::Paused,
+                    "indexing is paused; run `big-search resume` first",
+                )
+            }
+            RequestBody::Rescan => send_control_command(control, WatchControlCommand::Rescan),
+            RequestBody::Rebuild => send_control_command(control, WatchControlCommand::Rebuild),
+            RequestBody::Reindex(request) => reindex_reply(control, request),
+            // Done here so the reply says whether the rows are gone.
+            RequestBody::ClearOrigin => clear_origin_reply(),
+            RequestBody::Versions(request) => versions_reply(history, request),
+            // Done here and not by the worker: a file manager asks for this right
+            // before it overwrites the document, and waits for the answer.
+            RequestBody::SaveVersion(request) => save_version_reply(history, request),
+            RequestBody::ForgetVersions(request) => {
+                let Some(spellings) = version_spellings(&request.path) else {
+                    return outside_sources(&request.path, "is relative or holds ..");
+                };
+                // The file the path leads to now, resolved once with the keys: its
+                // versions kept under a path it had before go too.
+                let resolved = spellings.get(1).map(PathBuf::as_path);
+                history_reply(history.forget(&spellings, resolved))
+            }
+            RequestBody::ClearHistory => history_reply(history.lock().forget_everything()),
+            RequestBody::Sources => Reply::Sources {
                 v: PROTOCOL_VERSION,
-                outcome: query_outcome,
-            }
+                roots: indexed_roots(),
+            },
         }
-        Err(e) => failure(format!("query failed: {e:#}")),
+    }
+
+    fn query(&self, request: &QueryRequest) -> Reply {
+        let control = &self.server.control;
+        let wants_content = matches!(request.mode, Mode::Content | Mode::Both);
+        if wants_content {
+            // A content search is the strongest signal that deferred bodies
+            // are wanted now: nudge the watcher to extract them, cooldown-free.
+            let _ = control.commands.send(WatchMessage::ControlCommand(
+                WatchControlCommand::WarmContent,
+            ));
+        }
+        let indexes = query::QueryIndexes {
+            name: &self.server.names,
+            content: Some(&self.server.contents),
+            catalogue: &self.catalogue,
+        };
+        match query::run_query(
+            indexes,
+            &request.q,
+            request.mode,
+            &request.filter,
+            &request.page,
+            request.include_origin,
+            Some(&self.origins),
+        ) {
+            Ok(mut outcome) => {
+                if wants_content {
+                    outcome.content_pending = control.pending_content.load(Ordering::Relaxed);
+                }
+                Reply::Query {
+                    v: PROTOCOL_VERSION,
+                    outcome,
+                }
+            }
+            Err(e) => failure(format!("query failed: {e:#}")),
+        }
     }
 }
 
@@ -502,24 +448,6 @@ fn register_pair(
     PairRequest { src, dst, app_id }: &PairRequest,
 ) -> Reply {
     register_origin(|writer| register(writer, Path::new(src), Path::new(dst), app_id.as_deref()))
-}
-
-fn status_reply(index: &IndexReader, content_index: &IndexReader, control: &Control) -> Reply {
-    let paused = control.paused.load(Ordering::Relaxed);
-    Reply::Status {
-        v: PROTOCOL_VERSION,
-        indexed: index::document_count(index),
-        paused,
-        activity: crate::watch::activity_label(paused, control.activity.load(Ordering::Relaxed))
-            .to_string(),
-        capabilities: daemon_capabilities(content_index),
-        pending_content: control.pending_content.load(Ordering::Relaxed),
-        content_docs: index::document_count(content_index),
-        name_index_bytes: flat_directory_file_bytes(&config::index_dir()),
-        content_index_bytes: flat_directory_file_bytes(&config::content_index_dir()),
-        unwatched_dirs: control.unwatched_dirs.load(Ordering::Relaxed),
-        version: env!("CARGO_PKG_VERSION").to_string(),
-    }
 }
 
 fn reindex_reply(control: &Control, request: PathRequest) -> Reply {
@@ -541,7 +469,7 @@ fn clear_origin_reply() -> Reply {
     }
 }
 
-fn versions_reply(history: &crate::history::SharedHistory, request: PathRequest) -> Reply {
+fn versions_reply(history: &SharedHistory, request: PathRequest) -> Reply {
     let Some(spellings) = version_spellings(&request.path) else {
         return outside_sources(&request.path, "is relative or holds ..");
     };
@@ -582,7 +510,7 @@ fn version_spellings(path: &str) -> Option<Vec<PathBuf>> {
     Some(std::iter::once(spelled).chain(resolved).collect())
 }
 
-fn save_version_reply(history: &crate::history::SharedHistory, request: PathRequest) -> Reply {
+fn save_version_reply(history: &SharedHistory, request: PathRequest) -> Reply {
     // The copy reads the file: never one outside the searched folders.
     let Some(path) = settings::sources().resolved_client_path(Path::new(&request.path)) else {
         return outside_sources(&request.path, "is not in a searched folder");

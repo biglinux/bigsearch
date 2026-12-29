@@ -26,6 +26,14 @@ fn symlinked_runtime_dir_refused() {
     assert_eq!(mode, 0o755);
 }
 
+/// The admission check compares the uid the kernel reports for the peer.
+#[test]
+fn peer_uid_from_kernel() {
+    let (ours, _theirs) = UnixStream::pair().unwrap();
+    // SAFETY: getuid(2) has no arguments and cannot fail.
+    assert_eq!(peer_uid(&ours), Some(unsafe { libc::getuid() }));
+}
+
 /// Clients of later protocols are told the version whatever their request
 /// holds, and one of this protocol what it got wrong.
 #[test]

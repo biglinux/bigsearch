@@ -336,16 +336,16 @@ pub(super) fn cmd_daemon() -> Result<()> {
         Err(e) => log::warn!("mounts are not followed: {e}"),
     }
 
-    let (name_reader, content_reader) = open_query_readers()?;
-    ipc::serve(
-        name_reader,
-        content_reader,
-        &socket_path,
+    let (names, contents) = open_query_readers()?;
+    let server = ipc::Server {
+        names,
+        contents,
         control,
-        config::origin_db_path(),
-        config::state_db_path(),
+        origin_db: config::origin_db_path(),
+        state_db: config::state_db_path(),
         history,
-    )
+    };
+    server.serve(&socket_path)
 }
 
 /// Exit status asking systemd for a restart (`RestartForceExitStatus=`).
