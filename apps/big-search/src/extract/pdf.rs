@@ -1,5 +1,5 @@
-//! Text of PDF documents, through poppler's `pdftotext`. DESIGN.md, section 6, compares
-//! it with the PDF libraries.
+//! Text of PDF documents, through poppler's `pdftotext`. DESIGN.md compares it with the
+//! PDF libraries.
 use super::external::run_capped;
 use super::{exceeds_cap, lossy_utf8, max_extract_bytes, within_cap};
 use std::path::Path;
