@@ -781,12 +781,17 @@ impl CatalogSelection {
     }
 }
 
+/// What a file adds to a batch. A picture counted by its size would fill one alone, and
+/// each batch ends in a commit, which opens every segment again.
 fn estimated_read_bytes(path: &Path, size: u64) -> u64 {
+    const MEDIA_HEADER: u64 = 64 << 10;
     let Some(ext) = extract::ext_of(path) else {
         return size;
     };
     if extract::is_text_like_ext(&ext) {
         size.min(extract::max_extract_bytes() as u64)
+    } else if crate::meta::is_media_ext(&ext) {
+        size.min(MEDIA_HEADER)
     } else {
         size
     }

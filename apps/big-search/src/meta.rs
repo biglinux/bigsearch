@@ -78,13 +78,12 @@ pub(crate) fn is_meta_candidate(path: &Path) -> bool {
     if !read_tags(path).is_empty() {
         return true;
     }
-    match ext_of(path).as_deref() {
-        Some(ext) => matches!(
-            kind_from_ext(ext),
-            Some(Kind::Audio | Kind::Video | Kind::Image)
-        ),
-        None => true,
-    }
+    ext_of(path).is_none_or(|ext| is_media_ext(&ext))
+}
+
+/// Audio, video and pictures, of which only the header is read.
+pub(crate) fn is_media_ext(ext: &str) -> bool {
+    kind_from_ext(ext).is_some()
 }
 
 /// The extended attribute desktops store user tags in.

@@ -557,6 +557,26 @@ fn catalog_byte_budget_is_exclusive() {
 }
 
 #[test]
+fn pictures_share_a_batch() {
+    let _lock = env_lock();
+    let _meta = EnvVarGuard::set("BIG_SEARCH_META", "1");
+    let base = scratch_dir("lsearch-catalog-pictures");
+    let mut catalog =
+        catalogue::State::open(&base.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE)
+            .unwrap();
+    let pictures = ["a.jpg", "b.jpg", "c.mp4"].map(|name| base.join(name));
+    for path in &pictures {
+        std::fs::write(path, b"x").unwrap();
+        catalog.set(path, 1_000, 50 << 20);
+    }
+    catalog.persist().unwrap();
+
+    let (batch, _) =
+        pending_catalog_batch_with_byte_limit(&catalog, None, 10, 1 << 20, Duration::ZERO).unwrap();
+    assert_eq!(batch.files, pictures);
+}
+
+#[test]
 fn catalog_pass_indexes_every_batch() {
     let _lock = env_lock();
     let base = scratch_dir("lsearch-catalog-pass");
