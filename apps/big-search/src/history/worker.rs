@@ -25,10 +25,13 @@ const MISSING_GRACE_SECONDS: i64 = 7 * 24 * 60 * 60;
 enum AtKey {
     /// Its document, or a file the watcher heard arrive.
     Document,
-    /// Another file, which arrived while nothing watched or took the place of a
-    /// link.
+    /// Another file, which arrived while nothing watched, or where the document
+    /// was found gone or behind a link.
     Other,
     Nothing,
+    /// Something that cannot be asked about, below a folder without permission
+    /// or on a failing disk: the row stays as it was.
+    Unreadable,
     /// A link on the way: the person moved the document, and the disk it is on
     /// may be unplugged.
     Link,
@@ -36,12 +39,12 @@ enum AtKey {
 
 /// Check every row against the file at its key: park one whose key holds a
 /// file the row does not record, born before this run began (it arrived while
-/// nothing watched) or found where a link was, count one whose file is gone
-/// missing, and forget those gone long enough, parked ones included. One whose
-/// key now leads through a link counts as missing and is never forgotten for
-/// it. The watcher runs it before its first watch, so what changed while the
-/// service was stopped is settled before any change is heard; the worker, once
-/// an hour.
+/// nothing watched) or found where the document was counted missing, count one
+/// whose file is gone missing, and forget those gone long enough, parked ones
+/// included. One whose key now leads through a link counts as missing and is
+/// never forgotten for it. The watcher runs it before its first watch, so what
+/// changed while the service was stopped is settled before any change is heard;
+/// the worker, once an hour.
 ///
 /// The store is locked to read the rows and to write the outcome, not while
 /// the filesystem is asked about every document: both callers run at low
@@ -81,6 +84,7 @@ pub fn check_kept_paths(history: &SharedHistory) -> Result<()> {
         match found {
             AtKey::Other => park_if_unchanged(conn, &kept, path.as_deref())?,
             AtKey::Link => set_missing(conn, &kept, path.as_deref(), BEHIND_LINK)?,
+            AtKey::Unreadable => {}
             AtKey::Document | AtKey::Nothing => {
                 let exists = matches!(found, AtKey::Document);
                 if note_presence(conn, &kept, path.as_deref(), exists, now)? {
@@ -104,21 +108,22 @@ fn at_key(
     {
         return AtKey::Link;
     }
-    let other = metadata.is_ok_and(|metadata| {
-        let unheard = super::born(&metadata).is_some_and(|born| born < started_at);
-        (unheard || kept.missing_since == Some(BEHIND_LINK)) && !kept.records(&metadata)
-    });
-    if other {
+    let Ok(metadata) = metadata else {
+        return if is_gone(path) {
+            AtKey::Nothing
+        } else {
+            AtKey::Unreadable
+        };
+    };
+    let unheard = super::born(&metadata).is_some_and(|born| born < started_at);
+    if (unheard || kept.missing_since.is_some()) && !kept.records(&metadata) {
         AtKey::Other
-    } else if is_gone(path) {
-        AtKey::Nothing
     } else {
         AtKey::Document
     }
 }
 
-/// Whether nothing is at `path`. A file that cannot be asked about, below a
-/// folder without permission or on a failing disk, is not gone.
+/// Whether nothing is at `path`. A file that cannot be asked about is not gone.
 fn is_gone(path: &Path) -> bool {
     match path.try_exists() {
         Ok(exists) => !exists,
@@ -685,6 +690,8 @@ fn sweep_missing(history: &SharedHistory) {
 mod tests {
     use std::os::unix::fs::MetadataExt;
 
+    use rusqlite::Connection;
+
     use super::*;
     use crate::history::store::open_store;
     use crate::history::tests::store_with;
@@ -742,6 +749,7 @@ mod tests {
         let dir = crate::test_env::scratch_dir("bs-history-missing");
         let present = dir.join("present.md");
         std::fs::write(&present, b"x").unwrap();
+        let ino = std::fs::metadata(&present).unwrap().ino().cast_signed();
         let conn = open_store(&dir.join("history.sqlite")).unwrap();
         let long_ago = now_secs() - MISSING_GRACE_SECONDS - 1;
         for (id, path, missing_since) in [
@@ -756,9 +764,9 @@ mod tests {
             (5, None, Some(now_secs())),
         ] {
             conn.execute(
-                "INSERT INTO files(id, current_path, created_at, missing_since)
-                 VALUES (?1, ?2, 0, ?3)",
-                params![id, path, missing_since],
+                "INSERT INTO files(id, current_path, ino, created_at, missing_since)
+                 VALUES (?1, ?2, ?3, 0, ?4)",
+                params![id, path, ino, missing_since],
             )
             .unwrap();
         }
@@ -902,6 +910,25 @@ mod tests {
         assert!(!gone);
     }
 
+    /// Guards: persisted data: a document found gone, below a folder that cannot
+    /// be read since, is not taken for one back in place.
+    #[test]
+    fn unreadable_folder_keeps_mark() {
+        if crate::test_env::runs_as_root() {
+            return;
+        }
+        let (dir, history) = rows_of_own("bs-history-unreadable-mark");
+        let conn = Connection::open(dir.join("history.sqlite")).unwrap();
+        let mark = "UPDATE files SET missing_since = ?1";
+        conn.execute(mark, params![now_secs()]).unwrap();
+        let mode = |mode| std::os::unix::fs::PermissionsExt::from_mode(mode);
+        std::fs::set_permissions(dir.join("real"), mode(0o000)).unwrap();
+        let checked = check_kept_paths(&history);
+        std::fs::set_permissions(dir.join("real"), mode(0o700)).unwrap();
+        checked.unwrap();
+        assert_eq!(row_states(&history)[0], (1, false, true));
+    }
+
     /// A file born during the run is left to the change the watcher hears.
     #[test]
     fn kept_paths_born_during_run() {
@@ -912,6 +939,30 @@ mod tests {
             [
                 (1, false, false),
                 (2, false, false),
+                (3, false, true),
+                (4, false, true)
+            ]
+        );
+    }
+
+    /// Guards: persisted data: a sweep between a file's arrival where a document
+    /// was found gone and its event leaves it none of that document's versions,
+    /// and a document back in place takes its own up again.
+    #[test]
+    fn sweep_before_arrival_is_heard() {
+        let (dir, history) = rows_of_own("bs-history-sweep-before-heard");
+        let conn = Connection::open(dir.join("history.sqlite")).unwrap();
+        let mark = "UPDATE files SET missing_since = ?1";
+        conn.execute(mark, params![now_secs()]).unwrap();
+        check_kept_paths(&history).unwrap();
+        for name in ["own.odt", "other.odt"] {
+            history.note_change(&dir.join("real").join(name)).unwrap();
+        }
+        assert_eq!(
+            row_states(&history),
+            [
+                (1, false, false),
+                (2, true, true),
                 (3, false, true),
                 (4, false, true)
             ]
