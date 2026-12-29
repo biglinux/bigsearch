@@ -85,6 +85,20 @@ fn missing_key_joins_its_table() {
 }
 
 #[test]
+fn new_keys_keep_given_order() {
+    let mut lines = vec!["[history]".to_owned(), "[origin]".to_owned()];
+    let values = [("enabled", "true"), ("max_total_gib", "4")];
+    set_in_table(&mut lines, "[history]", &values);
+    let expected = [
+        "[history]",
+        "enabled = true",
+        "max_total_gib = 4",
+        "[origin]",
+    ];
+    assert_eq!(lines, expected);
+}
+
+#[test]
 fn folder_removal_drops_whole_block() {
     let text = "[defaults]\ncontent = true\n\n[[source]]\npath = \"/home/p\"\n\n[[source]]\npath = \"/mnt/disk\"\nname = \"Disk\"\nremovable = true\n";
     let mut lines: Vec<String> = text.lines().map(String::from).collect();

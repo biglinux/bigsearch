@@ -548,8 +548,8 @@ pub(crate) fn set_in_table(lines: &mut Vec<String>, table: &str, values: &[(&str
             lines.len() - 1
         }
     };
-    let end = next_table(lines, start);
     for (key, literal) in values {
+        let end = next_table(lines, start);
         upsert_line(lines, start + 1, end, key, literal);
     }
 }
