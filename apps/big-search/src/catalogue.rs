@@ -604,6 +604,7 @@ impl State {
         Ok(())
     }
 
+    /// Writes the pending changes in one transaction.
     ///
     /// # Errors
     ///

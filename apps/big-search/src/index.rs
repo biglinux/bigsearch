@@ -301,10 +301,7 @@ fn open_existing_with(
     directory: fn(&Path) -> tantivy::Result<crate::nosync_dir::NoFsyncDirectory>,
 ) -> Result<Index> {
     let index = Index::open(directory(dir)?)?;
-    fixed_reader(&index)
-        .context("open index reader")?
-        .searcher()
-        .segment_readers();
+    fixed_reader(&index).context("open index reader")?;
     Ok(index)
 }
 
