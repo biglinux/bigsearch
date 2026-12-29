@@ -1,6 +1,10 @@
-//! Lightweight file origin/provenance store. Search remains owned by Tantivy;
-//! this SQLite sidecar is consulted only for explicit origin requests or when a
-//! query asks for origin summaries.
+//! Where files came from, in a SQLite store of its own (`origin.sqlite`):
+//! recorded by the watcher and by desktop programs over the socket, read for the
+//! origin of one file and for the summaries of a page of hits.
+//!
+//! `downloads` reads the address a browser leaves on a file, `departures` settles
+//! the records of files renamed or deleted. The browsers' own lists are read in
+//! `browser_downloads`.
 use crate::epoch::now_secs;
 use crate::sqlite;
 use anyhow::{Context, Result};
@@ -24,8 +28,8 @@ pub(crate) use departures::{Departure, Departures};
 pub(crate) use downloads::domain_from_url;
 use downloads::{read_xdg_origin_domain, should_probe_xdg_origin};
 
-/// The format this build writes; the store holds it as `schema_version`. A
-/// format older builds cannot write takes the next number.
+/// The format this build writes, kept as `schema_version` in `meta`. A format
+/// older builds cannot write takes the next number.
 const SCHEMA_VERSION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -65,7 +69,7 @@ pub(crate) enum OriginConfidence {
 #[derive(Clone, Debug)]
 struct OriginRecord {
     path: String,
-    /// The file's identity, as [`crate::history::identity`] gives it.
+    /// With `ino` and `born`, the file's [`crate::history::identity`].
     fs: Option<i64>,
     ino: Option<i64>,
     born: Option<i64>,
@@ -81,8 +85,7 @@ struct OriginRecord {
 }
 
 impl OriginRecord {
-    /// A file at `path`, seen arriving at `at`, with nothing known yet of
-    /// where it came from.
+    /// A file seen arriving at `path`, with nothing known of its source.
     fn arrived(path: &Path, kind: OriginKind, confidence: OriginConfidence, at: i64) -> Self {
         let (fs, ino, born) = identity_of(path).map_or((None, None, None), |(fs, ino, born)| {
             (Some(fs), Some(ino), born)
@@ -104,9 +107,8 @@ impl OriginRecord {
         }
     }
 
-    /// The sentence the command line prints, built when the record is read so
-    /// that nothing in one language is stored. The desktop builds its own,
-    /// translated, from `kind` and the fields.
+    /// The sentence the command line prints, built on read so the store holds none
+    /// in one language. The desktop translates its own from `kind` and the fields.
     fn label(&self) -> String {
         let device = self.source_device_label.as_deref();
         match self.kind {
@@ -156,19 +158,15 @@ impl OriginRecord {
 #[derive(Debug)]
 pub struct OriginSettings {
     pub enabled: bool,
-    /// Learn origins from the files that change; off when `enabled` is.
     pub watch_enabled: bool,
-    /// Read browsers' download lists to learn which site a file came from.
-    /// Opt-in: that list belongs to the browser.
+    /// Read the browsers' download lists; off by default, since they belong to the
+    /// browser.
     pub browser_history: bool,
 }
 
 impl OriginSettings {
-    /// The configuration file decides; the environment only overrides it.
-    ///
-    /// The desktop's switch for "remember where files came from" writes the
-    /// file, so a value pinned in the service unit would leave that switch wired
-    /// to nothing. The variables are for a developer running the service by hand.
+    /// The configuration file decides, since the desktop's switches write it. The
+    /// variables override it for a service run by hand.
     fn load() -> Self {
         let configured = &crate::settings::read_config().origin;
         let enabled = env_bool("BIG_SEARCH_ORIGIN", configured.enabled);
@@ -188,7 +186,6 @@ pub fn settings() -> &'static OriginSettings {
     SETTINGS.get_or_init(OriginSettings::load)
 }
 
-/// Whether file origins are recorded and shown.
 pub(crate) fn is_enabled() -> bool {
     settings().enabled
 }
@@ -202,8 +199,8 @@ pub(crate) struct OriginWriter {
 }
 
 impl OriginWriter {
-    /// The writer for the origin database at `path`; one that records nothing
-    /// when file origin is turned off.
+    /// The writer for the origin database at `path`, or one that records nothing
+    /// when origins are turned off.
     pub fn open(path: PathBuf) -> Result<Self> {
         if !settings().enabled {
             return Ok(Self { conn: None });
@@ -217,7 +214,6 @@ impl OriginWriter {
         Self { conn: None }
     }
 
-    /// Records that the program `app_id` created `path`.
     pub fn register_created(&self, path: &Path, app_id: Option<&str>) -> Result<()> {
         let Some(conn) = &self.conn else {
             return Ok(());
@@ -235,7 +231,6 @@ impl OriginWriter {
         upsert_record(conn, &record)
     }
 
-    /// Records that `dst` is a copy of `src`.
     pub fn register_copy(&self, src: &Path, dst: &Path, app_id: Option<&str>) -> Result<()> {
         let Some(conn) = &self.conn else {
             return Ok(());
@@ -266,7 +261,6 @@ impl OriginWriter {
         upsert_record(conn, &record)
     }
 
-    /// Records that `src` was moved or renamed to `dst`.
     pub fn register_move(&self, src: &Path, dst: &Path, app_id: Option<&str>) -> Result<()> {
         let Some(conn) = &self.conn else {
             return Ok(());
@@ -282,14 +276,14 @@ impl OriginWriter {
             now,
         );
 
-        // The file is at `dst` by now: a rename nobody registered leaves its
-        // record under an older name, found by the file itself.
+        // The file is at `dst` by now. After a rename nobody registered, its record
+        // is under an older name and only its identity finds it.
         let moved = match select_record(conn, &src_key)? {
             Some(record) => Some(record),
             None => select_by_identity(conn, &dst)?,
         };
         let changes = conn.unchecked_transaction()?;
-        // Whatever `dst` recorded was of a file this one took the place of.
+        // Whatever `dst` recorded was of the file this one replaced.
         for gone in [
             Some(&dst_key),
             Some(&src_key),
@@ -320,7 +314,6 @@ impl OriginWriter {
         Ok(())
     }
 
-    /// Records that `dst` was made from `src`.
     pub fn register_derived(&self, src: &Path, dst: &Path, app_id: Option<&str>) -> Result<()> {
         let Some(conn) = &self.conn else {
             return Ok(());
@@ -343,8 +336,6 @@ impl OriginWriter {
         self.register_web_download_at(path, domain, now_secs())
     }
 
-    /// The same, for a download whose date is known: from the list a browser
-    /// keeps, where the file may have arrived months ago.
     pub(crate) fn register_web_download_at(
         &self,
         path: &Path,
@@ -357,14 +348,8 @@ impl OriginWriter {
         upsert_record(conn, &web_download(path, domain, downloaded_at)?)
     }
 
-    /// The same for a whole list, in one transaction; a path outside the
-    /// sources is left out.
-    ///
-    /// A browser's download list is thousands of rows, read in one go when the
-    /// service starts. One at a time is one commit each against a database that
-    /// syncs, thousands of them before the first file is even indexed.
-    ///
-    /// Returns how many were recorded.
+    /// Records a browser's whole list in one transaction, and returns how many
+    /// were recorded. A path outside the sources is left out.
     pub(crate) fn register_web_downloads_at(
         &self,
         downloads: &[(PathBuf, String, i64)],
@@ -372,7 +357,7 @@ impl OriginWriter {
         let Some(conn) = &self.conn else {
             return Ok(0);
         };
-        // Resolved before the write lock, which a stat on a network mount that
+        // Resolved before the write lock, which a `stat` on a network mount that
         // stopped answering would hold.
         let records: Vec<OriginRecord> = downloads
             .iter()
@@ -380,8 +365,6 @@ impl OriginWriter {
                 web_download(path, domain, *downloaded_at).ok()
             })
             .collect();
-        // `unchecked_transaction` because the connection is behind `&self`; the
-        // store is single-threaded, which is what makes that safe here.
         let transaction = conn.unchecked_transaction()?;
         let mut recorded = 0;
         for record in &records {
@@ -426,8 +409,8 @@ impl OriginReader {
         }
     }
 
-    /// Where the file at `path` came from; `None` when nothing is recorded of
-    /// it or file origin is turned off.
+    /// Where the file at `path` came from; `None` when nothing is recorded or
+    /// origins are turned off.
     pub fn origin(&self, path: &Path) -> Result<Option<OriginProvenance>> {
         if !settings().enabled {
             return Ok(None);
@@ -468,11 +451,9 @@ impl OriginReader {
     }
 }
 
-/// Forget every origin ever recorded in the database at `path`, also when
-/// recording is turned off: what was recorded before is still on disk.
-///
-/// Rows are deleted rather than the file: the watcher may hold its own
-/// connection and would keep writing into an unlinked inode.
+/// Forget every recorded origin, also when recording is turned off. Rows are deleted
+/// instead of the file: the watcher's own connection would keep writing into an
+/// unlinked one.
 pub(crate) fn forget_all(path: &Path) -> Result<()> {
     if !path.exists() {
         return Ok(());
@@ -484,8 +465,8 @@ pub(crate) fn forget_all(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The origin store's tables and indexes, created when missing. `dev` stays,
-/// unread, for the builds that record it.
+/// The origin store's tables and indexes. Nothing here reads `dev`, which stays
+/// for the builds that record it.
 const ORIGIN_SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS meta (
         key TEXT PRIMARY KEY,
@@ -513,13 +494,9 @@ const ORIGIN_SCHEMA: &str = "
     CREATE INDEX IF NOT EXISTS idx_file_origin_fs_ino ON file_origin(fs, ino);
 ";
 
-/// How long a writer waits for another writer's transaction. Two write here:
-/// the watcher, at idle priority, and the connection threads that register
-/// what desktop apps report. On a busy machine the scheduler can leave an
-/// idle-priority thread off the CPU for a second in the middle of its
-/// transaction, and a 25 ms wait then failed the app's registration
-/// ("database is locked"), losing the origin. Each connection has its own
-/// thread, so waiting holds up only the app that asked.
+/// How long a writer waits for another's transaction. The watcher writes at
+/// idle priority and can lose the CPU for a second inside one, and a program
+/// that registers an origin over the socket would otherwise lose it.
 const WRITER_BUSY_WAIT: Duration = Duration::from_secs(5);
 
 fn open_writer(path: &Path) -> Result<Connection> {
@@ -543,7 +520,7 @@ fn open_writer(path: &Path) -> Result<Connection> {
     if version.is_none() {
         return Ok(conn);
     }
-    // The connection that drops statistics keeps those it loaded.
+    // The connection that drops SQLite's statistics keeps those it loaded.
     sqlite::open_store(path, WRITER_BUSY_WAIT)
 }
 
@@ -592,13 +569,11 @@ fn other_format(path: &Path, found: u32) -> sqlite::OtherFormat {
     }
 }
 
-/// Bring a store in format 1 to the columns of format 2. Run again after an
-/// interruption, it does what is left.
+/// After an interruption, a second run does what is left.
 fn upgrade_first_format(conn: &Connection) -> Result<()> {
     add_identity_columns(conn)?;
-    // Lookups go by key or by one index and need no statistics: those taken
-    // while the store was small have every lookup read the whole table once it
-    // grows.
+    // Statistics taken while the store was small make every lookup read the
+    // whole table once it grows, and each lookup has its index without them.
     conn.execute_batch(
         "DROP INDEX IF EXISTS idx_file_origin_dev_ino;
          DROP TABLE IF EXISTS sqlite_stat1;
@@ -607,9 +582,9 @@ fn upgrade_first_format(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Add the [`crate::history::identity`] columns, once, to a store that recorded
-/// `st_dev` (btrfs draws it anew per mount): only a row whose path still holds
-/// the file it recorded gets one. `dev` stays, unread, for older builds.
+/// Add the [`crate::history::identity`] columns to a store that recorded
+/// `st_dev`, which btrfs draws anew per mount. Only a row whose path still holds
+/// the file it recorded gets values.
 #[expect(
     clippy::disallowed_methods,
     reason = "kept: compares the st_dev an older build recorded"
@@ -625,8 +600,8 @@ fn add_identity_columns(conn: &Connection) -> Result<()> {
     if has_fs()? {
         return Ok(());
     }
-    // Read before the write lock: a recorded path on a network mount that
-    // stopped answering blocks its stat, and every other writer with it.
+    // Read before the write lock, which a `stat` on a network mount that stopped
+    // answering would hold.
     let recorded: Vec<(String, i64, i64)> = conn
         .prepare(
             "SELECT path, dev, ino FROM file_origin WHERE dev IS NOT NULL AND ino IS NOT NULL",
@@ -644,8 +619,8 @@ fn add_identity_columns(conn: &Connection) -> Result<()> {
             Some((path, dev, ino, fs, born))
         })
         .collect();
-    // Immediate, and asked again: another connection opening the store may
-    // have added them while this one waited for the lock.
+    // Immediate, and asked again: another connection opening the store may have
+    // added the columns while this one waited for the lock.
     let transaction = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     if has_fs()? {
         return Ok(());
@@ -655,7 +630,7 @@ fn add_identity_columns(conn: &Connection) -> Result<()> {
          ALTER TABLE file_origin ADD COLUMN born INTEGER;",
     )?;
     {
-        // Only a row still as it was read: another writer may have replaced it.
+        // Another writer may have replaced a row since it was read.
         let mut identify = transaction.prepare(
             "UPDATE file_origin SET fs = ?4, born = ?5 WHERE path = ?1 AND dev = ?2 AND ino = ?3",
         )?;
@@ -667,11 +642,9 @@ fn add_identity_columns(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Insert or replace the record for `record.path`.
-///
-/// A web download never replaces a record of another kind: the browser's list
-/// and the xattr only name a path, and a file that took a deleted download's
-/// name keeps the origin it was given when it arrived.
+/// A web download never replaces a record of another kind: a browser's list and
+/// the attribute only name a path, and a file that took a deleted download's
+/// name has an origin of its own.
 fn upsert_record(conn: &Connection, record: &OriginRecord) -> Result<()> {
     conn.execute(
         "
@@ -703,8 +676,7 @@ fn upsert_record(conn: &Connection, record: &OriginRecord) -> Result<()> {
             record.ino,
             record.kind.as_str(),
             record.confidence as u8,
-            // `label()` builds the sentence on read; the column stays, empty,
-            // for the older builds that still read it.
+            // `label()` builds the sentence; only older builds read this column.
             "",
             record.source_app,
             record.source_path,
@@ -719,8 +691,8 @@ fn upsert_record(conn: &Connection, record: &OriginRecord) -> Result<()> {
     Ok(())
 }
 
-/// The columns `row_to_record` reads, in its positional order: a query listing
-/// them differently would silently swap fields.
+/// The columns `row_to_record` reads by position: another order would swap
+/// fields silently.
 const RECORD_COLUMNS: &str = "path, fs, ino, kind, confidence, source_app, \
      source_path, source_device_id, source_device_label, source_domain, \
      first_seen_at, updated_at, born";
@@ -736,14 +708,10 @@ fn select_record(conn: &Connection, path: &str) -> Result<Option<OriginRecord>> 
     if by_path.is_some() {
         return Ok(by_path);
     }
-    // Renamed, or moved by something that did not tell us. The file is the same
-    // file (same filesystem, inode and birth), and where it came from did not
-    // change because somebody gave it a different name.
+    // A rename nobody reported leaves the record under the old name.
     select_by_identity(conn, Path::new(path))
 }
 
-/// The record for whatever file now sits at `path`, found by its identity on
-/// disk rather than by its name.
 fn select_by_identity(conn: &Connection, path: &Path) -> Result<Option<OriginRecord>> {
     let Some((fs, ino, born)) = identity_of(path) else {
         return Ok(None);
@@ -761,8 +729,8 @@ fn select_by_identity(conn: &Connection, path: &Path) -> Result<Option<OriginRec
     .map_err(Into::into)
 }
 
-/// How many unmatched paths are looked up by identity (one `stat` each) per
-/// request; `-a --origin` can ask about a hundred thousand at once.
+/// Most paths looked up by identity, one `stat` each, per request: a listing
+/// with origins can ask about a hundred thousand.
 const IDENTITY_FALLBACK_LIMIT: usize = 256;
 
 fn select_records(
@@ -786,10 +754,9 @@ fn select_records(
     Ok(by_path)
 }
 
-/// Fill in the paths the name lookup missed by the file's identity (filesystem,
-/// inode, birth), filed under the name asked for, so a renamed file keeps its
-/// origin. Without birth times, a deleted download's origin can land on a new
-/// file that reused its inode.
+/// Fill in the paths the name lookup missed by the file's identity, so a renamed
+/// file keeps its origin. Without birth times, a deleted download's origin can
+/// land on a new file that reused its inode number.
 fn attach_by_identity(
     conn: &Connection,
     paths: &[String],
@@ -875,8 +842,8 @@ fn parse_confidence(confidence: u8) -> OriginConfidence {
     }
 }
 
-/// The key of a file whose origin is recorded: under a source, symlinks
-/// resolved as the catalogue keys it.
+/// The path as the catalogue keys it, symlinks resolved; refused outside the
+/// sources.
 fn key_under_source(path: &Path) -> Result<PathBuf> {
     crate::sources::configured()
         .resolved_client_path(path)
@@ -888,7 +855,6 @@ fn key_under_source(path: &Path) -> Result<PathBuf> {
         })
 }
 
-/// The record of a download from `domain` at `downloaded_at`.
 fn web_download(path: &Path, domain: &str, downloaded_at: i64) -> Result<OriginRecord> {
     let path = key_under_source(path)?;
     Ok(OriginRecord {
@@ -903,8 +869,8 @@ fn web_download(path: &Path, domain: &str, downloaded_at: i64) -> Result<OriginR
     })
 }
 
-/// The file another one came from: anywhere, a device included, keyed as its
-/// row would be so a move finds it.
+/// The key of the file another one came from, which may be outside the sources;
+/// spelled as its row would be, so a move finds it.
 fn spelled_source(path: &Path) -> Result<PathBuf> {
     crate::sources::configured()
         .client_row_key(path)
@@ -921,8 +887,6 @@ fn app_label(app_id: Option<&str>) -> String {
     }
 }
 
-/// The identity of the file at `path`, link not followed; none when it
-/// cannot be read.
 fn identity_of(path: &Path) -> Option<(i64, i64, Option<i64>)> {
     let metadata = std::fs::symlink_metadata(path).ok()?;
     crate::history::identity(path, &metadata).ok()

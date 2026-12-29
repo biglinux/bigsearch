@@ -17,8 +17,6 @@ fn set_format(conn: &Connection, version: &str) {
     .unwrap();
 }
 
-/// A store of a later release, met after a downgrade, is refused and keeps
-/// every byte.
 #[test]
 fn newer_format_left_untouched() {
     let db = temporary_origin_path("newer");
@@ -40,8 +38,7 @@ fn newer_format_left_untouched() {
     let _ = std::fs::remove_dir_all(db.parent().unwrap());
 }
 
-/// Another writer holding the lock for a while (the watcher set aside by
-/// the scheduler mid-transaction) delays a writer instead of failing it.
+/// The watcher can lose the CPU in the middle of a transaction.
 #[test]
 fn writer_waits_for_open_transaction() {
     let db = temporary_origin_path("busy");
@@ -58,9 +55,8 @@ fn writer_waits_for_open_transaction() {
     let _ = std::fs::remove_dir_all(db.parent().unwrap());
 }
 
-/// Statistics taken while the store held one record, as the first release
-/// left them, would have every lookup read the whole table once it grew;
-/// opening the store drops them, also for a connection already open.
+/// The first release ran `ANALYZE` on a small store; the statistics must go for a
+/// connection already open too.
 #[test]
 fn upgrade_drops_statistics() {
     let db = temporary_origin_path("statistics");
@@ -134,8 +130,8 @@ fn fresh_store_has_no_origin() {
     let _ = std::fs::remove_dir_all(db.parent().unwrap());
 }
 
-/// The browser's list names a path, not a file: it must not overwrite what
-/// is known about a file that took a deleted download's name.
+/// The browser's list names a path, not a file: another file may have taken a
+/// deleted download's name.
 #[test]
 fn a_download_never_replaces_another_origin() {
     let db = temporary_origin_path("kinds");
@@ -167,8 +163,6 @@ fn a_download_never_replaces_another_origin() {
     let _ = std::fs::remove_dir_all(db.parent().unwrap());
 }
 
-/// The label is built from the fields when read; the database keeps no
-/// sentence in any language.
 #[test]
 fn label_built_on_read() {
     let db = temporary_origin_path("label");
@@ -198,9 +192,7 @@ fn label_built_on_read() {
     let _ = std::fs::remove_dir_all(db.parent().unwrap());
 }
 
-/// A renamed file keeps its origin, found by its identity under the new
-/// name; a file given a deleted one's inode number, born later, does not
-/// take it.
+/// A file given a deleted one's inode number, born later, is another file.
 #[test]
 fn renamed_file_found_by_identity() {
     let db = temporary_origin_path("identity");
@@ -229,8 +221,7 @@ fn renamed_file_found_by_identity() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// Forgetting reaches the disk while another connection stays open, as the
-/// watcher's does.
+/// The connection left open stands for the watcher's.
 #[test]
 fn forgotten_origins_leave_the_files() {
     let db = temporary_origin_path("forgotten");
@@ -300,9 +291,6 @@ fn origin_index_names(conn: &Connection) -> Vec<String> {
         .collect()
 }
 
-/// Guards: persisted format: a store whose rows recorded `st_dev` opens with
-/// its rows kept, each given the identity of the file at its path when that
-/// is still the file it recorded, and none otherwise.
 #[test]
 #[expect(
     clippy::disallowed_methods,
@@ -347,7 +335,6 @@ fn store_recording_devices_migrated() {
         "{indexes:?}"
     );
     drop(conn);
-    // Opened again, nothing changes.
     let conn = open_writer(&db).unwrap();
     let rows: i64 = conn
         .query_row(
@@ -360,8 +347,8 @@ fn store_recording_devices_migrated() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// Records an origin labeled `label` at `updated_at` for the file at `path`,
-/// `born` then on an inode every file here had in turn.
+/// Records an origin labeled `label` at `updated_at` for the file at `path`. Every
+/// file shares one inode number, so only `born` tells them apart.
 fn record(conn: &Connection, path: &Path, born: i64, label: &str, updated_at: i64) {
     conn.execute(
         "INSERT INTO file_origin(path, fs, ino, born, kind, confidence, label, first_seen_at, updated_at)
@@ -371,9 +358,8 @@ fn record(conn: &Connection, path: &Path, born: i64, label: &str, updated_at: i6
     .unwrap();
 }
 
-/// Guards: persisted data: a record follows a rename whose two halves were
-/// heard apart, gives way to that of a file that arrived at the new name since,
-/// and waits anew when its file is deleted again.
+/// Covers a rename whose two halves were heard apart, a file that arrived at the
+/// new name since, and a file deleted twice.
 #[test]
 fn departures_settle_by_what_followed() {
     let db = temporary_origin_path("departures");

@@ -1,7 +1,9 @@
 //! Files that left the path their origin is recorded under: a deleted one's
-//! record goes, a renamed one's follows it. Settled a few seconds late, since
-//! an editor may take a file away and put its new state in its place, and a
-//! file manager reports a move between disks after it deleted the original.
+//! record goes, a renamed one's follows it.
+//!
+//! Records settle a few seconds late: an editor may take a file away and put its
+//! new state in its place, and a file manager reports a move between disks after
+//! it deleted the original.
 use super::{OriginWriter, path_key};
 use crate::epoch::now_secs;
 use crate::sqlite::subtree_range;
@@ -11,22 +13,20 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// How long a path has to stay vacant before its record is settled.
 const SETTLE: Duration = Duration::from_secs(5);
 /// How many times the store is asked to settle a departure, each wait twice
-/// the one before: for five minutes.
+/// the one before: five minutes in all.
 const TRIES: u32 = 6;
 
 /// A file or a folder that left `from`, for `to` when both names were heard.
 pub(crate) struct Departure {
     pub(crate) from: PathBuf,
     pub(crate) to: Option<PathBuf>,
-    /// When it was heard, in the seconds a record's `updated_at` counts in.
+    /// In the seconds a record's `updated_at` counts in.
     heard_at: i64,
 }
 
 impl Departure {
-    /// A departure heard now.
     pub(crate) fn new(from: PathBuf, to: Option<PathBuf>) -> Self {
         Self {
             from,
@@ -45,10 +45,10 @@ pub(crate) struct Departures {
 }
 
 impl Departures {
-    /// Hold `departure` until it settles, if a record is under the path left,
-    /// or will be once an earlier rename settles. It takes the place of a
-    /// deletion held for the same path: the first half of this rename, or an
-    /// earlier one, after which the path was filled again.
+    /// Hold `departure` until it settles, if a record is under the path left or
+    /// will be once an earlier rename settles. It replaces a deletion held for the
+    /// same path, which was the first half of this rename or came before the path
+    /// was filled again.
     pub(crate) fn note(&mut self, writer: &OriginWriter, departure: Departure) -> Result<()> {
         let Some(conn) = &writer.conn else {
             return Ok(());
@@ -67,15 +67,13 @@ impl Departures {
         Ok(())
     }
 
-    /// How long until the first departure settles, if any is held.
     pub(crate) fn wait(&self) -> Option<Duration> {
         let (due, _) = self.held.front()?;
         Some(due.saturating_duration_since(Instant::now()))
     }
 
-    /// Settle the departures that are due. One the store refuses is kept for a
-    /// later try, and those behind it wait for it: a chain of renames settles
-    /// in the order heard.
+    /// Settle the departures that are due. One the store refuses is tried again
+    /// later, and those behind it wait, so a chain of renames settles in order.
     pub(crate) fn settle(&mut self, writer: &OriginWriter) -> Result<()> {
         let Some(conn) = &writer.conn else {
             return Ok(());
@@ -103,7 +101,6 @@ impl Departures {
     }
 }
 
-/// Settle every record under the path left, where the path is still vacant.
 fn settle_departure(conn: &Connection, departure: &Departure) -> Result<()> {
     for path in recorded_under(conn, &departure.from)? {
         if is_vacant(Path::new(&path)) {
@@ -120,12 +117,12 @@ fn is_vacant(path: &Path) -> bool {
         .is_err_and(|error| matches!(error.kind(), NotFound | NotADirectory))
 }
 
-/// Settle the record at `path`, unless it is newer than the departure: that one
-/// is of a file that arrived since, whose own departure settles it.
+/// Settle the record at `path`, unless it is newer than the departure: a file
+/// that arrived since has its own departure to settle it.
 fn settle_record(conn: &Connection, path: &str, departure: &Departure) -> Result<()> {
     let moved = departure.to.as_ref().and_then(|to| {
         let below = Path::new(path).strip_prefix(&departure.from).ok()?;
-        // Joining an empty path would name a folder: `to/`.
+        // Joining an empty path would add a slash, which asks for a folder.
         Some(if below.as_os_str().is_empty() {
             to.clone()
         } else {
@@ -133,8 +130,8 @@ fn settle_record(conn: &Connection, path: &str, departure: &Departure) -> Result
         })
     });
     if let Some(moved) = moved {
-        // The renamed file itself may have been recorded anew at the
-        // destination: only a newer record of another file stays there.
+        // The renamed file itself may have been recorded anew at the destination:
+        // only a newer record of another file stays there.
         conn.execute(
             "UPDATE OR REPLACE file_origin SET path = ?2 WHERE path = ?1 AND updated_at <= ?3
                 AND NOT EXISTS (SELECT 1 FROM file_origin AS there
@@ -151,7 +148,6 @@ fn settle_record(conn: &Connection, path: &str, departure: &Departure) -> Result
     Ok(())
 }
 
-/// The paths recorded at `path` or below it.
 fn recorded_under(conn: &Connection, path: &Path) -> Result<Vec<String>> {
     let Some(key) = path.to_str() else {
         return Ok(Vec::new());
@@ -169,9 +165,8 @@ fn recorded_under(conn: &Connection, path: &Path) -> Result<Vec<String>> {
 mod tests {
     use super::*;
 
-    /// A departure the store refuses to settle, another connection writing for
-    /// longer than a writer waits, is settled later, or given up with every
-    /// other one due after a bounded number of tries.
+    /// The store refuses while another connection writes for longer than a writer
+    /// waits.
     #[test]
     fn refused_departures_tried_again() {
         let dir = crate::test_env::scratch_dir("bs-origin-refused");

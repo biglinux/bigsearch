@@ -6,10 +6,9 @@
 
 use std::path::{Path, PathBuf};
 
-/// An empty directory, in `/tmp` unless told otherwise, private to the test and
-/// removed with what it holds when dropped. The scan refuses a path under a
-/// dot-directory, a git work tree's ignored files or a build directory, and
-/// `TMPDIR` can be any of those (`~/.cache/…`, a repository's `target/`).
+/// An empty directory, private to the test and removed when dropped. It is in
+/// `/tmp`, since the scan leaves out hidden folders and build folders, and
+/// `TMPDIR` can lie in either.
 pub struct ScratchDir(PathBuf);
 
 impl std::ops::Deref for ScratchDir {
@@ -28,8 +27,7 @@ impl AsRef<Path> for ScratchDir {
 
 impl Drop for ScratchDir {
     fn drop(&mut self) {
-        // A test that removed it already, or a file a daemon still writes,
-        // leaves nothing to report from here.
+        // The test may have removed it, and a daemon may still write there.
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
@@ -51,8 +49,7 @@ pub fn scratch_dir_in(parent: &Path, name: &str) -> ScratchDir {
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
-    // Created here and only here: a path someone else planted fails the test
-    // instead of receiving its files.
+    // Created here and only here: a path planted by someone else fails the test.
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(&dir)
@@ -60,8 +57,7 @@ pub fn scratch_dir_in(parent: &Path, name: &str) -> ScratchDir {
     ScratchDir(dir)
 }
 
-/// Whether the tests run as root, who reads a folder of any mode: a test of a
-/// permission refusal has nothing to show then.
+/// Root reads a folder of any mode, so a test of a refused permission shows nothing.
 pub fn runs_as_root() -> bool {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata("/proc/self").is_ok_and(|process| process.uid() == 0)

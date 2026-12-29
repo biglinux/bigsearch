@@ -1,6 +1,6 @@
-//! The daemon is single-instance: a second `daemon` on the same runtime dir must
-//! refuse (exit 0) without stealing the socket or colliding on the Tantivy writer
-//! lock. Regression guard for the "two daemons" bug.
+//! One daemon per data folder: a second one, or a reindex beside it, gives up
+//! without touching the socket or the indexes of the first. A client past the
+//! daemon's limit is told it is busy.
 #![cfg(not(miri))]
 #![expect(
     clippy::unwrap_used,
@@ -38,7 +38,7 @@ fn seed_index(home: &Path, xdg_storage_home: &Path, run: &Path) {
     assert!(reindex.success());
 }
 
-/// The exit status of a daemon that has to give up on its own, within 8 s.
+/// The exit status of a daemon that has to give up on its own.
 fn wait_for_refusal(child: &mut Child) -> ExitStatus {
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
@@ -53,7 +53,6 @@ fn wait_for_refusal(child: &mut Child) -> ExitStatus {
     }
 }
 
-/// The raw reply line to a name query for "conf".
 fn query_conf(sock: &Path) -> String {
     send_daemon_request(
         sock,
@@ -71,7 +70,6 @@ fn second_daemon_leaves_first_intact() {
     std::fs::create_dir_all(&run).unwrap();
     std::fs::write(home.join("docs/conf.txt"), "config alpha").unwrap();
 
-    // Seed the index so the daemon has something to serve immediately.
     seed_index(&home, &xdg_storage_home, &run);
 
     let sock = run.join("biglinux/indexd.sock");
@@ -79,7 +77,6 @@ fn second_daemon_leaves_first_intact() {
     assert!(wait_socket(&sock), "d1 never bound socket");
     let inode_before = std::fs::metadata(&sock).unwrap().ino();
 
-    // Second daemon must exit on its own (refused) within a few seconds.
     let mut d2 = daemon(&home, &xdg_storage_home, &run);
     let status = wait_for_refusal(&mut d2);
     assert!(
@@ -87,14 +84,12 @@ fn second_daemon_leaves_first_intact() {
         "refused daemon should exit 0, got {status:?}"
     );
 
-    // The first daemon's socket must be untouched (not stolen/rebound).
     assert_eq!(
         inode_before,
         std::fs::metadata(&sock).unwrap().ino(),
         "second daemon stole the socket"
     );
 
-    // The first daemon still answers a query (versioned protocol v2).
     let line = query_conf(&sock);
     assert!(
         line.contains("\"kind\":\"query\""),
@@ -105,12 +100,10 @@ fn second_daemon_leaves_first_intact() {
         "d1 did not return the seeded file: {line}"
     );
 
-    drop(d1); // kills the first daemon
+    drop(d1);
 }
 
-/// Guards: recovery: a daemon started while a reindex holds the indexes fails,
-/// so its unit starts it again, and a second reindex is refused also in a
-/// session without a runtime directory.
+/// The daemon ends with a failure, so that its unit starts it again.
 #[test]
 fn held_indexes_refuse_daemon_and_reindex() {
     let base = scratch::scratch_dir("bs-held-index");
@@ -133,8 +126,7 @@ fn held_indexes_refuse_daemon_and_reindex() {
     assert!(!data.join("big-search/index").exists());
 }
 
-/// Guards: persisted data: a daemon of a version that keeps its lock elsewhere,
-/// still running after an upgrade, is known by its socket.
+/// A daemon of a version that keeps its lock elsewhere is known by its socket.
 #[test]
 fn listening_daemon_excludes_despite_lock() {
     let base = scratch::scratch_dir("bs-older-daemon");
@@ -155,8 +147,6 @@ fn listening_daemon_excludes_despite_lock() {
     assert!(!data.join("big-search/index").exists());
 }
 
-/// A client past the limit learns the service is busy, not that it is gone, and
-/// is served once another leaves.
 #[test]
 fn client_past_limit_told_busy() {
     let base = scratch::scratch_dir("bs-busy");

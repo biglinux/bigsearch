@@ -35,8 +35,8 @@ pub fn env_cmd(args: &[&str], home: &Path, xdg_storage_home: &Path, run: &Path) 
     c
 }
 
-/// Send one request line, return the reply line. A daemon that stops
-/// answering fails the test instead of hanging it.
+/// Send one request line and return the reply. A daemon that stops answering fails
+/// the test instead of hanging it.
 pub fn send_daemon_request(sock: &Path, json: &str) -> String {
     let mut stream = UnixStream::connect(sock).expect("connect daemon");
     let limit = Some(Duration::from_secs(30));
@@ -51,8 +51,7 @@ pub fn send_daemon_request(sock: &Path, json: &str) -> String {
     line
 }
 
-/// Whether the daemon bound `sock`. A data folder on disk rather than in
-/// `/tmp` waits on the index's first sync, which a busy disk holds for seconds.
+/// Whether the daemon bound `sock`, given the time a busy disk may take.
 pub fn wait_socket(sock: &Path) -> bool {
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
@@ -71,10 +70,8 @@ pub fn await_content_result(
     query: &str,
     needle: &str,
 ) -> bool {
-    // The daemon paces its backfill by the machine's load and rests 30 s between
-    // batches when the machine is busy (`throttle::pause_after`, `Load::Heavy`);
-    // a parallel build is enough. The wait covers one such rest; a calm machine
-    // answers in about a second.
+    // Covers one 30 s rest of the backfill on a busy machine, which a parallel
+    // build is enough to cause.
     let deadline = Instant::now() + Duration::from_secs(45);
     while Instant::now() < deadline {
         let output = env_cmd(&["content", "--", query], home, xdg_storage_home, run)
@@ -93,12 +90,10 @@ pub fn await_content_result(
     false
 }
 
-/// Send one lifecycle command; whether the daemon accepted it.
 pub fn command_accepted(sock: &Path, cmd: &str) -> bool {
     send_daemon_request(sock, &format!("{{\"v\":2,\"cmd\":\"{cmd}\"}}")).contains("\"kind\":\"ok\"")
 }
 
-/// The `indexed` count a status reply reports.
 pub fn indexed_count(sock: &Path) -> Option<u64> {
     let reply = send_daemon_request(sock, "{\"v\":2,\"cmd\":\"status\"}");
     let rest = &reply[reply.find("\"indexed\":")? + "\"indexed\":".len()..];
@@ -107,8 +102,8 @@ pub fn indexed_count(sock: &Path) -> Option<u64> {
         .ok()
 }
 
-/// Poll `status` until `indexed` reaches `want`. A rebuild walks the disk in
-/// the background, as slowly as the backfill on a busy machine.
+/// Whether `indexed` reaches `want`: a rebuild walks the disk in the background,
+/// slowly on a busy machine.
 pub fn await_indexed(sock: &Path, want: u64) -> bool {
     let deadline = Instant::now() + Duration::from_secs(45);
     while Instant::now() < deadline {
@@ -120,7 +115,6 @@ pub fn await_indexed(sock: &Path, want: u64) -> bool {
     false
 }
 
-/// Poll `status` until `paused` reads the wanted value (commands apply async).
 pub fn await_paused(sock: &Path, want: bool) -> bool {
     let needle = format!("\"paused\":{want}");
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -133,10 +127,8 @@ pub fn await_paused(sock: &Path, want: bool) -> bool {
     false
 }
 
-/// One `query` over the socket: the reply's `total` and the hits' paths.
-///
-/// `total` is counted before any hit is `stat`ed, so it still counts what an
-/// index holds for a file that has disappeared; the hits do not.
+/// One `query` over the socket: its `total` and the paths of its hits. `total` also
+/// counts what the index holds for a file that is gone; the hits do not.
 pub fn query_paths(sock: &Path, mode: &str, q: &str, under: &Path) -> (u64, Vec<String>) {
     let request = serde_json::json!({
         "v": 2, "cmd": "query", "q": q, "mode": mode,
@@ -155,7 +147,6 @@ pub fn query_paths(sock: &Path, mode: &str, q: &str, under: &Path) -> (u64, Vec<
     (reply["total"].as_u64().unwrap_or(u64::MAX), paths)
 }
 
-/// Rows the catalogue keeps under `dir` in `namespace`.
 pub fn catalogue_rows(xdg_storage_home: &Path, namespace: &str, dir: &Path) -> i64 {
     let db = rusqlite::Connection::open_with_flags(
         xdg_storage_home.join("big-search/state.sqlite"),
@@ -171,8 +162,7 @@ pub fn catalogue_rows(xdg_storage_home: &Path, namespace: &str, dir: &Path) -> i
     .unwrap()
 }
 
-/// The inotify watches process `pid` holds, over all its inotify descriptors,
-/// as the kernel lists them.
+/// The inotify watches of a process, as the kernel lists them.
 pub fn inotify_watches(pid: u32) -> usize {
     std::fs::read_dir(format!("/proc/{pid}/fdinfo"))
         .unwrap()
@@ -186,12 +176,11 @@ pub fn inotify_watches(pid: u32) -> usize {
         .sum()
 }
 
-/// Polls `check` for up to 20 s.
+/// Whether `check` holds within 20 s.
 pub fn settles(check: impl Fn() -> bool) -> bool {
     settles_within(Duration::from_secs(20), check)
 }
 
-/// Whether `check` holds within `wait`, polled every 100 ms.
 pub fn settles_within(wait: Duration, check: impl Fn() -> bool) -> bool {
     let deadline = Instant::now() + wait;
     while Instant::now() < deadline {
@@ -203,8 +192,8 @@ pub fn settles_within(wait: Duration, check: impl Fn() -> bool) -> bool {
     false
 }
 
-/// A home with a `docs` folder holding `first.txt` ("alpha"), and the
-/// daemon's data and runtime folders, for tests that stop and start it.
+/// A home whose `docs` holds `first.txt` ("alpha"), and the daemon's data and
+/// runtime folders.
 pub struct Sandbox {
     pub base: scratch::ScratchDir,
     pub home: PathBuf,
@@ -273,7 +262,6 @@ impl Sandbox {
             .is_ok_and(|rows| rows == 1)
     }
 
-    /// The size the name catalogue records for `path`.
     pub fn catalogued_size(&self, path: &Path) -> Option<i64> {
         self.state_db()
             .and_then(|db| {
@@ -286,8 +274,8 @@ impl Sandbox {
             .ok()
     }
 
-    /// Poll `status` until the daemon reports idle: a start that watches the
-    /// saved folders reports indexing until every one is watched.
+    /// A start that watches the saved folders reports indexing until every one is
+    /// watched.
     pub fn await_idle(&self) -> bool {
         settles(|| {
             send_daemon_request(&self.sock, "{\"v\":2,\"cmd\":\"status\"}")
@@ -299,8 +287,8 @@ impl Sandbox {
         query_paths(&self.sock, "name", q, &self.home).0
     }
 
-    /// Wait until a file written now in `docs` is found: the watches are in
-    /// place and every earlier event was handled.
+    /// Wait until a file written in `docs` is found, and so every earlier event was
+    /// handled.
     pub fn await_docs_watched(&self) {
         assert!(self.await_idle(), "the start never finished watching");
         std::fs::write(self.docs.join("online.txt"), "gamma").unwrap();
@@ -310,16 +298,14 @@ impl Sandbox {
         );
     }
 
-    /// Folder times are compared in whole seconds with a second of margin:
-    /// wait until the folders made so far are older than the next start.
+    /// Folder times are compared in whole seconds, with a second of margin.
     pub fn age_folders(&self) {
         sleep(Duration::from_millis(2100));
     }
 }
 
-/// How long a tree's departure may take to reach every index: the watcher
-/// debounces, and the content side follows in the next backfill pass, which a
-/// busy machine delays (see `await_content_result`).
+/// The content side follows a departure in the next backfill pass, which a busy
+/// machine delays.
 pub const SETTLE: Duration = Duration::from_secs(45);
 
 /// Nothing of the tree that was at `old` is left in any index or catalogue.
@@ -346,18 +332,16 @@ pub fn assert_tree_gone(sock: &Path, data: &Path, old: &Path, tree: &str) {
     assert_eq!(catalogue_rows(data, "name", old), 0);
 }
 
-/// The daemon's reply to `request`.
 pub fn ask(sock: &Path, request: &serde_json::Value) -> serde_json::Value {
     serde_json::from_str(&send_daemon_request(sock, &request.to_string())).unwrap()
 }
 
-/// A request naming one path.
 pub fn path_cmd(cmd: &str, path: &Path) -> serde_json::Value {
     serde_json::json!({"v": 2, "cmd": cmd, "path": path})
 }
 
-/// Sends each request and checks its answer: ok for `None`, otherwise an
-/// error whose message holds the text given.
+/// Each request must be answered ok for `None`, otherwise refused with a message
+/// holding the text given.
 pub fn assert_answers(sock: &Path, cells: &[(serde_json::Value, Option<&str>)]) {
     for (request, refusal) in cells {
         let answer = ask(sock, request);

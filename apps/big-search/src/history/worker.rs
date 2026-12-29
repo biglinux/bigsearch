@@ -1,9 +1,10 @@
-//! The versions worker: an idle-priority thread of its own, fed by the watcher.
+//! The versions worker: an idle-priority thread fed by the watcher, so a search
+//! never waits for a version and a failure here never stops the watcher.
 //!
-//! [`run_worker`] receives [`HistoryEvent`]s, holds each changed document in
-//! [`Pending`] until it has been quiet, saves its version, and between saves
-//! keeps the store inside its budget and the disk usable. The store's lock is
-//! taken per step, so a file manager's request never waits behind a batch.
+//! [`run_worker`] holds each changed document in [`Pending`] until it has been
+//! quiet, saves its version, and between saves keeps the store inside its budget
+//! and gives space back. It takes the store's lock per step, so a request over
+//! the socket never waits behind a batch.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
@@ -21,10 +22,9 @@ use super::store::{BEHIND_LINK, Kept, all_rows, kept_at, park, path_after_rename
 use super::{Reason, SaveOutcome, SharedHistory};
 use crate::epoch::now_secs;
 
-/// How long a file is kept in the catalogue after its path disappears.
+/// How long versions outlive the document they were kept of.
 const MISSING_GRACE_SECONDS: i64 = 7 * 24 * 60 * 60;
 
-/// What a sweep found at a row's key.
 #[derive(Clone, Copy)]
 enum AtKey {
     /// Its document, or a file the watcher heard arrive.
@@ -33,28 +33,22 @@ enum AtKey {
     /// was found gone or behind a link.
     Other,
     Nothing,
-    /// Something that cannot be asked about, below a folder without permission
-    /// or on a failing disk: the row stays as it was.
+    /// Below a folder without permission or on a failing disk: the row stays as
+    /// it was.
     Unreadable,
     /// A link on the way: the person moved the document, and the disk it is on
     /// may be unplugged.
     Link,
 }
 
-/// Check every row against the file at its key: park one whose key holds a
-/// file the row does not record, born before this run began (it arrived while
-/// nothing watched) or found where the document was counted missing, count one
-/// whose file is gone missing, and forget those gone long enough, parked ones
-/// included. One whose key now leads through a link counts as missing and is
-/// never forgotten for it. The watcher runs it before its first watch, so what
-/// changed while the service was stopped is settled before any change is heard;
-/// the worker, once an hour.
+/// Check every row against the file at its key: park one that another file took
+/// over unheard, count one whose file is gone missing, and forget those missing
+/// past the grace period (DESIGN.md, Versions). The watcher runs it before its
+/// first watch, so changes made while the service was stopped are settled before
+/// any is heard; the worker runs it once an hour.
 ///
-/// The store is locked to read the rows and to write the outcome, not while
-/// the filesystem is asked about every document: both callers run at low
-/// priority, and a file manager's request for a version waits on the same
-/// lock. A row renamed or saved in between stops matching what was checked
-/// and is left for the next sweep.
+/// The store is not locked while the filesystem is asked about every document, so a
+/// row renamed or saved meanwhile is left for the next sweep.
 pub fn check_kept_paths(history: &SharedHistory) -> Result<()> {
     let (rows, started_at) = {
         let store = history.lock();
@@ -132,8 +126,7 @@ fn is_gone(path: &Path) -> bool {
 }
 
 /// Whether a folder on the way to `path` is a link, one leading nowhere
-/// included: asked once per folder. A key was a real path when kept, so the
-/// link took the folder's place later.
+/// included. A key was a real path when kept, so the link came later.
 pub(super) fn is_below_link(path: &Path, linked_folders: &mut HashMap<PathBuf, bool>) -> bool {
     let Some(folder) = path.parent() else {
         return false;
@@ -143,7 +136,6 @@ pub(super) fn is_below_link(path: &Path, linked_folders: &mut HashMap<PathBuf, b
         .or_insert_with(|| folder.ancestors().any(Path::is_symlink))
 }
 
-/// Park the row checked as `kept` under `path`, if it is still that row.
 fn park_if_unchanged(conn: &rusqlite::Connection, kept: &Kept, path: Option<&str>) -> Result<()> {
     if let Some(path) = path
         && is_unchanged(conn, kept, path)?
@@ -153,12 +145,10 @@ fn park_if_unchanged(conn: &rusqlite::Connection, kept: &Kept, path: Option<&str
     Ok(())
 }
 
-/// Whether `path` still has the row checked as `kept`, not saved since.
 fn is_unchanged(conn: &rusqlite::Connection, kept: &Kept, path: &str) -> Result<bool> {
     Ok(kept_at(conn, Path::new(path))?.is_some_and(|now_kept| now_kept == *kept))
 }
 
-/// Count the row checked as `kept` missing since `since`, if it is unchanged.
 fn set_missing(
     conn: &rusqlite::Connection,
     kept: &Kept,
@@ -180,9 +170,9 @@ fn set_missing(
     Ok(())
 }
 
-/// Record whether the file at `path` exists: a document back in place stops
-/// counting as missing, one just gone starts its grace period. True when the
-/// grace has run out and the row is still the one that was checked.
+/// Record whether the row's document exists: one back in place stops counting as
+/// missing, one just gone starts its grace period. True when the grace period
+/// has run out and the row is unchanged.
 fn note_presence(
     conn: &rusqlite::Connection,
     kept: &Kept,
@@ -215,19 +205,16 @@ fn note_presence(
     Ok(false)
 }
 
-/// A document whose version is due.
 pub(crate) struct Due {
     path: PathBuf,
-    /// How many more times it is tried if found busy, or gone unheard.
     retries: u32,
-    /// The file saved, where one was at the path as the wait began.
+    /// The file that was at the path when the wait began, if any.
     file: Option<FileIdentity>,
 }
 
 impl Due {
     /// Whether the file saved is not at the path any more, though nothing was
-    /// heard of it: its rename or deletion, or the save that replaced it, is
-    /// heard next.
+    /// heard: its rename, its deletion or the save that replaced it is heard next.
     fn has_left(&self) -> bool {
         self.file.is_some() && file_at(&self.path) != self.file
     }
@@ -237,7 +224,7 @@ struct Wait {
     until: std::time::Instant,
     retries: u32,
     file: Option<FileIdentity>,
-    /// The document or the folder above it heard leaving since.
+    /// What was heard leaving since: the document or a folder above it.
     left: Option<PathBuf>,
 }
 
@@ -254,23 +241,22 @@ impl Wait {
     }
 }
 
-/// The identity of the file at `path`, none when it cannot be told.
 fn file_at(path: &Path) -> Option<FileIdentity> {
     identity_at(path).ok().flatten()
 }
 
-/// What the worker is waiting to save, and until when.
+/// The documents waiting for their version, and until when.
 pub(crate) struct Pending {
     /// In path order, so that a folder's documents are found together.
     deadlines: BTreeMap<PathBuf, Wait>,
-    /// A file found no place and is not waiting.
+    /// A file was turned away since `run_worker` last asked for them again.
     refused: bool,
     limit: usize,
 }
 
 impl Pending {
-    /// Most files waiting at once. A bound, because a machine with little memory
-    /// must not grow a map the size of an unpacked archive.
+    /// Most files waiting at once, or unpacking an archive would grow the map
+    /// with it.
     const LIMIT: usize = 4096;
 
     pub fn new() -> Self {
@@ -281,11 +267,7 @@ impl Pending {
         }
     }
 
-    /// Note a change, pushing this file's deadline forward.
-    ///
-    /// Pushing forward rather than keeping the first is what stops an editor's
-    /// autosave from becoming a hundred versions: the version is written once
-    /// the file has been quiet.
+    /// Pushes the file's deadline forward, so an editor's autosaves make one version.
     pub fn note(&mut self, path: PathBuf, wait: std::time::Duration) {
         self.wait_until(path, std::time::Instant::now() + wait);
     }
@@ -304,8 +286,6 @@ impl Pending {
         self.deadlines.insert(path, wait);
     }
 
-    /// Wait another quiet period for a document found busy or gone unheard,
-    /// unless it was tried for the last time.
     fn retry(&mut self, document: Due) {
         let Some(retries) = document.retries.checked_sub(1) else {
             log::warn!(
@@ -323,9 +303,8 @@ impl Pending {
         self.deadlines.insert(document.path, wait);
     }
 
-    /// Give up what waits at `left`, a document, or below it, a folder, unless
-    /// its rename is heard before the deadline: a file there by then would be
-    /// another one that arrived since.
+    /// Give up what waits at `left` or below it, unless its rename is heard before
+    /// the deadline: a file there by then would be another one that arrived since.
     fn note_gone(&mut self, left: &Path) {
         for (_, wait) in self
             .deadlines
@@ -336,9 +315,7 @@ impl Pending {
         }
     }
 
-    /// Wait for what is due at `from`, a document, or below it, a folder, at
-    /// its path after the rename, until the same time. Returns until when for
-    /// the document renamed itself.
+    /// Keeps each deadline, and returns that of the document renamed itself.
     fn follow_rename(&mut self, from: &Path, to: &Path) -> Option<std::time::Instant> {
         let below: Vec<PathBuf> = self
             .deadlines
@@ -355,7 +332,7 @@ impl Pending {
             ) else {
                 continue;
             };
-            // One deleted before its folder moved is not in the folder that arrived.
+            // A document deleted before its folder moved did not arrive with it.
             if wait.left.take().is_none_or(|left| left == from) && super::may_be_a_document(&moved)
             {
                 if path == from {
@@ -374,15 +351,12 @@ impl Pending {
         self.deadlines.len() < self.limit / 2
     }
 
-    /// When the next document is due.
     fn next_due(&self) -> Option<std::time::Instant> {
         self.deadlines.values().map(|wait| wait.until).min()
     }
 
-    /// Ready documents, oldest first, removed only when consumed by the worker.
-    ///
-    /// A time-limited batch can stop anywhere: dropping its iterator must leave
-    /// every unvisited path and its original deadline queued for the next turn.
+    /// Documents due, oldest first. Each is removed as the iterator yields it, so
+    /// a batch that runs out of time leaves the rest queued.
     pub fn due(&mut self) -> impl Iterator<Item = Due> + '_ {
         let now = std::time::Instant::now();
         let mut due: Vec<_> = self
@@ -400,9 +374,9 @@ impl Pending {
             .filter_map(|(path, _)| self.deadlines.remove(&path)?.into_due(path))
     }
 
-    /// Everything still waiting, latest deadline first: the saves just heard
-    /// come before what the pass over the catalogue queued. No event follows,
-    /// so another file at a path counts as its document saved again.
+    /// Everything still waiting, latest deadline first: the saves just heard come
+    /// before what the pass over the catalogue queued. No event follows, so
+    /// another file at a path counts as its document saved again.
     fn into_latest_first(self) -> impl Iterator<Item = Due> {
         let mut waiting: Vec<_> = self.deadlines.into_iter().collect();
         waiting.sort_unstable_by_key(|(_, wait)| std::cmp::Reverse(wait.until));
@@ -422,62 +396,43 @@ impl Default for Pending {
     }
 }
 
-/// What the watcher tells the versions worker.
 pub enum HistoryEvent {
-    /// This document may have just been saved.
     Changed(PathBuf),
-    /// The kernel reported both names of a rename in one event.
+    /// The old name, then the new one.
     Renamed(PathBuf, PathBuf),
-    /// What was at this path, a document or a folder of them, was deleted or
-    /// moved out of the watched folders, heard at this time.
+    /// What was at this path, a document or a folder of them, was heard at this
+    /// time to be deleted or moved out of the watched folders.
     Gone(PathBuf, std::time::Instant),
-    /// Renames or deletions went unheard.
     Missed,
-    /// A page of the catalogue's documents with the `(mtime, size)` it holds,
-    /// for the pass that covers what no event did.
+    /// A page of the catalogue's documents with the `(mtime, size)` it holds, for
+    /// the changes no event reported.
     Catalogued(Vec<(PathBuf, i64, u64)>),
 }
 
-/// How long a document has to be quiet before its version is written.
-///
-/// Long enough that an editor's autosave, or a program that writes a file three
-/// times in a row, produces one version rather than three; short enough that
-/// somebody who saves and immediately looks finds it there.
+/// Quiet time before a version is written, so the repeated writes of an autosave
+/// make one.
 const QUIET_PERIOD: std::time::Duration = std::time::Duration::from_secs(3);
-/// How many more times a document found busy, or gone unheard, is tried, a
-/// quiet period apart: a minute, past the 45 seconds a program may ignore the
-/// kernel asking its lease back (`/proc/sys/fs/lease-break-time`).
+/// Further tries for a document found busy or gone unheard, a quiet period
+/// apart. Together they last a minute, past the 45 seconds a program may keep a
+/// lease the kernel asks back (`/proc/sys/fs/lease-break-time`).
 const BUSY_RETRIES: u32 = 20;
-/// How often, at most, the worker looks at the disk and at documents that
-/// disappeared. Only after something happened: with nothing saved or changed
-/// there is nothing new to find, and the worker sleeps until an event.
+/// How often, at most, the worker looks at the disk's space and the budget. With
+/// nothing saved or changed since, it sleeps until an event instead.
 const HOUSEKEEPING: std::time::Duration = std::time::Duration::from_secs(60);
-/// How often the store checks whether documents it knows are still there.
-///
-/// Once an hour: it asks the filesystem about every document it keeps versions
-/// of, and what it is looking for, a file gone for a week, does not move in a
-/// minute.
+/// Each sweep asks the filesystem about every document of the store.
 const MISSING_SWEEP: std::time::Duration = std::time::Duration::from_secs(60 * 60);
-/// How long the worker rests between bursts while it still has files due.
-///
-/// Twice the burst, so about a third of the time is spent working. The service
-/// already runs at the lowest priority the kernel offers; this is what keeps it
-/// from feeling busy on a slow machine even so.
+/// Rest between bursts while files are still due: twice [`WORK_BUDGET`], so the
+/// worker is busy about a third of the time.
 const BACKLOG_PAUSE: std::time::Duration = std::time::Duration::from_millis(400);
 
-/// How long the worker spends saving versions before yielding.
-///
-/// A budget in time, not in files: cloning charges by extent, so one fragmented
-/// document can cost more than ten small ones, and on a slow disk a count would
-/// be a promise the machine cannot keep.
+/// How long the worker saves versions before yielding. A count would not bound
+/// it: one fragmented document can cost more to clone than ten small ones.
 const WORK_BUDGET: std::time::Duration = std::time::Duration::from_millis(200);
 
-/// Versions dropped per hold of the store's lock during housekeeping. The
-/// worker runs at idle priority and a file manager's request may be waiting on
-/// the lock, so it waits for one batch at most.
+/// Versions dropped per hold of the store's lock: a request over the socket
+/// waits for one batch of this idle-priority thread at most.
 const DROP_BATCH: usize = 16;
 
-/// Drop `versions`, objects first, a batch per hold of the lock.
 fn drop_in_batches(history: &SharedHistory, versions: &[(i64, String)]) -> Result<()> {
     for batch in versions.chunks(DROP_BATCH) {
         history.lock().drop_versions(batch)?;
@@ -485,10 +440,6 @@ fn drop_in_batches(history: &SharedHistory, versions: &[(i64, String)]) -> Resul
     Ok(())
 }
 
-/// Keep the whole store inside its budget.
-///
-/// Two passes, because size and age answer different questions: first no
-/// document may hold more than a tenth of the budget, then the oldest go.
 fn enforce_budget(history: &SharedHistory) -> Result<()> {
     let hogs = history.lock().budget_hogs()?;
     drop_in_batches(history, &hogs)?;
@@ -496,12 +447,8 @@ fn enforce_budget(history: &SharedHistory) -> Result<()> {
     drop_in_batches(history, &oldest)
 }
 
-/// Stop when the disk is nearly full, and give space back until it is not.
-///
-/// Stopping alone would not be enough. When the disk fills for some other
-/// reason, the person deletes files and the space does not come back,
-/// because these versions are still holding the superseded blocks, and the
-/// person has no idea this store exists.
+/// Drops old versions once the disk is nearly full: the blocks they hold would not
+/// come back when a person deletes files to make room.
 fn watch_free_space(history: &SharedHistory) -> Result<()> {
     if history.lock().conn.is_none() {
         return Ok(());
@@ -513,7 +460,6 @@ fn watch_free_space(history: &SharedHistory) -> Result<()> {
         let store = history.lock();
         (store.paused_for_space, store.total_bytes()?)
     };
-    // Once paused, the store waits for the recovered target, not the threshold.
     let resume_at = if paused {
         recovered_disk_target(cost)
     } else {
@@ -531,15 +477,12 @@ fn watch_free_space(history: &SharedHistory) -> Result<()> {
     Ok(())
 }
 
-/// Drop the oldest versions until the disk is back at the recovered target,
-/// or nothing more comes back. Returns whether it got there.
+/// Returns whether free space is back at the recovered target.
 fn give_space_back(history: &SharedHistory, mut available: u64, cost: u64) -> Result<bool> {
     let mut missing = shortfall(available, cost);
     while missing > 0 {
-        // Asked for the shortfall, not for one version: but the disk is
-        // measured again after each batch, because a version only frees the
-        // blocks it does *not* share with the live file. Its size is a
-        // ceiling on what comes back, never the amount.
+        // A version frees only the blocks it does not share with the live file,
+        // so the disk is measured again after each round.
         let dropped = history.lock().oldest_versions_totaling(missing)?;
         if dropped.is_empty() {
             break;
@@ -561,11 +504,8 @@ fn give_space_back(history: &SharedHistory, mut available: u64, cost: u64) -> Re
 /// waits, for at most `WORK_BUDGET`: no later start would find a document
 /// saved within `QUIET_PERIOD` of a stop.
 ///
-/// Its own thread on purpose: the search must never wait for a version, and a
-/// failure here must never be able to stop the watcher.
-///
-/// `has_room` is raised while the worker can take a page of the catalogue, and
-/// `offer_again` called, once it can, after a file it had no place for.
+/// `has_room` is raised while the worker can take a page of the catalogue.
+/// `offer_again` is called once there is room after a file was turned away.
 pub fn run_worker(
     history: &SharedHistory,
     events: std::sync::mpsc::Receiver<HistoryEvent>,
@@ -577,8 +517,8 @@ pub fn run_worker(
     let mut pending = Pending::new();
     let mut next_housekeeping = std::time::Instant::now() + HOUSEKEEPING;
     let mut next_missing_sweep = std::time::Instant::now() + MISSING_SWEEP;
-    // The disk and documents gone missing are looked at once after a start,
-    // then after each event or saved version.
+    // The first housekeeping needs no event: the disk may have filled while the
+    // service was stopped.
     let mut housekeeping_owed = true;
 
     loop {
@@ -618,16 +558,15 @@ pub fn run_worker(
     });
 }
 
-/// Run one step of the worker. A panic costs that step, not the versions of
-/// the rest of the run: the store's lock outlives it ([`SharedHistory::lock`]),
-/// and a document due in it was taken off [`Pending`] before its save began.
+/// Run one step of the worker. A panic costs that step alone: the store's lock
+/// outlives it ([`SharedHistory::lock`]), and a document leaves [`Pending`]
+/// before its save begins, so it is not tried again.
 fn run_step(step: impl FnOnce()) {
     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(step)).is_err() {
         log::error!("a step of the versions worker panicked; the worker carries on");
     }
 }
 
-/// Remove what a crash left in the store.
 fn tidy_store(history: &SharedHistory) {
     let swept = history.lock().sweep_orphans();
     if let Err(error) = swept {
@@ -635,9 +574,7 @@ fn tidy_store(history: &SharedHistory) {
     }
 }
 
-/// Wait for the next event, or until a document or the housekeeping is due.
-/// Documents already due wait [`BACKLOG_PAUSE`] and no more: the first version of
-/// every document is written in such bursts.
+/// Documents already due wait [`BACKLOG_PAUSE`].
 fn next_event(
     events: &std::sync::mpsc::Receiver<HistoryEvent>,
     pending: &Pending,
@@ -656,7 +593,6 @@ fn next_event(
     }
 }
 
-/// Turn one watcher event into documents waiting for their version.
 fn queue_event(history: &SharedHistory, pending: &mut Pending, event: HistoryEvent) {
     match event {
         HistoryEvent::Changed(path) => {
@@ -688,11 +624,7 @@ fn queue_event(history: &SharedHistory, pending: &mut Pending, event: HistoryEve
             }
         }
         HistoryEvent::Missed => sweep_missing(history),
-        // The pass that covers what no event could: the queue overflowed, a
-        // pause dropped the saves, or somebody saved while the service was not
-        // running and a walking start or a rescan found it. A document whose
-        // newest version matches its catalogue entry is skipped without
-        // touching the disk.
+        // The saves it was not told of (see `watch::send_history_page`).
         HistoryEvent::Catalogued(entries) => {
             let unkept = history.lock().unkept(entries);
             for path in unkept {
@@ -702,9 +634,9 @@ fn queue_event(history: &SharedHistory, pending: &mut Pending, event: HistoryEve
     }
 }
 
-/// [`SharedHistory::note_change`] at once, not when the version is due: a
-/// stop before then would leave the row recording a file the next start
-/// takes for one that arrived while nothing watched.
+/// [`SharedHistory::note_change`] at once instead of when the version is due: a
+/// stop before then would leave the row recording a file the next start takes
+/// for one that arrived while nothing watched.
 fn note_change(history: &SharedHistory, path: &Path) {
     let noted = history.note_change(path);
     if let Err(error) = noted {
@@ -712,8 +644,8 @@ fn note_change(history: &SharedHistory, path: &Path) {
     }
 }
 
-/// Save a version of each document, for at most `WORK_BUDGET`. Returns whether
-/// at least one was kept, and the documents to try again: busy, or gone unheard.
+/// Save a version of each document, for at most [`WORK_BUDGET`]. Returns whether
+/// one was kept, and the documents to try again.
 fn save_versions(
     history: &SharedHistory,
     mut documents: impl Iterator<Item = Due>,
@@ -743,11 +675,6 @@ fn save_versions(
     (kept_any, again)
 }
 
-/// One housekeeping turn: free space, the budget, and, once per
-/// [`MISSING_SWEEP`], documents gone missing.
-///
-/// The lock is taken per small batch, so a request from the file manager never
-/// waits for a whole step.
 fn keep_house(history: &SharedHistory, next_missing_sweep: &mut std::time::Instant) {
     if let Err(error) = watch_free_space(history) {
         log::warn!("could not check the free space: {error:#}");
@@ -790,8 +717,7 @@ mod tests {
         pending.due().map(|document| document.path).collect()
     }
 
-    /// Guards: persisted data: a save still due when its document left is not
-    /// made of the file that took the name since, whose own rename is heard next.
+    /// A file that took the name since is another document.
     #[test]
     fn departure_drops_due_saves() {
         let history = turned_off();
@@ -826,9 +752,6 @@ mod tests {
         );
     }
 
-    /// A save still due is waited for at the path a rename gives its document,
-    /// at the time it was due, whether or not the source name was heard gone
-    /// first.
     #[test]
     fn rename_carries_due_saves() {
         let history = turned_off();
@@ -872,9 +795,7 @@ mod tests {
         }
     }
 
-    /// A save falling due before its document's rename is heard waits for it,
-    /// and is not made of the file that took the name. At a stop, after which
-    /// nothing is heard, what is at the path is kept.
+    /// At a stop, after which nothing is heard, what is at the path is kept.
     #[test]
     fn unheard_rename_holds_due_save() {
         let dir = crate::test_env::scratch_dir("bs-history-unheard-rename");
@@ -910,8 +831,7 @@ mod tests {
         assert!(held.is_empty());
     }
 
-    /// A save heard once its folder had moved, and another had its name, is due
-    /// for the document in the folder that moved.
+    /// The save is heard once another folder already has the name.
     #[test]
     fn late_save_follows_its_folder() {
         let dir = crate::test_env::scratch_dir("bs-history-late-save");
@@ -930,8 +850,8 @@ mod tests {
         assert!(due[0].path == at("e/a.odt") && !due[0].has_left());
     }
 
-    /// A document back at its path when its save is due, moved out of the
-    /// watched folders and in again, still gets that save's version.
+    /// A document moved out of the watched folders and in again before its save is
+    /// due still gets that version.
     #[test]
     fn returned_document_keeps_due_save() {
         let dir = crate::test_env::scratch_dir("bs-history-returned");
@@ -949,9 +869,6 @@ mod tests {
         }
     }
 
-    /// A document gone past the grace period is forgotten; one that came back
-    /// stops counting as missing; one just gone starts its grace period. A
-    /// row with no key is gone like any other.
     #[test]
     fn missing_documents_expire_after_the_grace() {
         let dir = crate::test_env::scratch_dir("bs-history-missing");
@@ -1031,7 +948,6 @@ mod tests {
         (dir, history)
     }
 
-    /// Each row as (id, parked, missing).
     fn row_states(history: &SharedHistory) -> Vec<(i64, bool, bool)> {
         history
             .lock()
@@ -1049,9 +965,6 @@ mod tests {
             .collect()
     }
 
-    /// After a start, a row is parked when its key holds a file born before
-    /// the run that it does not record; its own file keeps it, and a gone one or a
-    /// link in its folder's place counts it missing.
     #[test]
     fn kept_paths_checked_after_start() {
         let (_dir, history) = rows_of_own("bs-history-kept-after-start");
@@ -1068,9 +981,8 @@ mod tests {
         );
     }
 
-    /// Guards: persisted data: the versions of a folder moved to another disk
-    /// behind a link never expire, that disk unplugged or not, and have the whole
-    /// grace period once the link is removed or another file parks them.
+    /// The disk of a folder moved behind a link may be unplugged, so its versions
+    /// expire only a grace period after the link is removed or the row is parked.
     #[test]
     fn versions_behind_link_kept() {
         let (dir, history) = rows_of_own("bs-history-behind-link");
@@ -1101,8 +1013,7 @@ mod tests {
         assert!((started..=now_secs()).contains(&missing_since()));
     }
 
-    /// Guards: persisted data: a document below a folder without permission is
-    /// not taken for a deleted one, whose versions are erased.
+    /// A document taken for a deleted one would lose its versions.
     #[test]
     fn unreadable_document_kept() {
         let dir = crate::test_env::scratch_dir("bs-history-unreadable");
@@ -1118,8 +1029,6 @@ mod tests {
         assert!(!gone);
     }
 
-    /// Guards: persisted data: a document found gone, below a folder that cannot
-    /// be read since, is not taken for one back in place.
     #[test]
     fn unreadable_folder_keeps_mark() {
         if crate::test_env::runs_as_root() {
@@ -1153,9 +1062,8 @@ mod tests {
         );
     }
 
-    /// Guards: persisted data: a sweep between a file's arrival where a document
-    /// was found gone and its event leaves it none of that document's versions,
-    /// and a document back in place takes its own up again.
+    /// The file that arrived gets none of the gone document's versions, and a
+    /// document back in place takes up its own.
     #[test]
     fn sweep_before_arrival_is_heard() {
         let (dir, history) = rows_of_own("bs-history-sweep-before-heard");
@@ -1177,8 +1085,6 @@ mod tests {
         );
     }
 
-    /// A thread that panicked holding the store leaves it usable to the
-    /// worker's next step and to every request.
     #[test]
     fn store_outlives_panic_under_lock() {
         let dir = crate::test_env::scratch_dir("bs-history-poisoned");
@@ -1195,8 +1101,6 @@ mod tests {
         assert!(history.versions(&[dir.join("a.odt")]).unwrap().is_empty());
     }
 
-    /// Guards: recovery: a step that panics holding the store costs that step
-    /// alone; the worker's next step still reaches the store.
     #[test]
     fn worker_outlives_panicking_step() {
         let dir = crate::test_env::scratch_dir("bs-history-step-panic");
@@ -1214,11 +1118,10 @@ mod tests {
         assert!(swept);
     }
 
-    /// A file past what may wait is asked for again once there is room.
     #[test]
     fn refused_file_offered_again() {
         let _lock = crate::test_env::env_lock();
-        // An idle-priority test waits for every other process of a busy host.
+        // At idle priority the test would wait for every other process of a busy host.
         let _priority = crate::test_env::EnvVarGuard::set("BIG_SEARCH_KEEP_PRIORITY", "1");
         let dir = crate::test_env::scratch_dir("bs-history-full-queue");
         let conn = open_store(&dir.join("history.sqlite")).unwrap();
@@ -1229,7 +1132,7 @@ mod tests {
             tx.send(HistoryEvent::Catalogued(page.collect())).unwrap();
             let has_room = AtomicBool::new(false);
             let offered = std::cell::Cell::new(0);
-            // The worker ends with its sender, so only once it is done.
+            // The worker ends with its sender, dropped once a turn has run.
             std::thread::scope(|scope| {
                 scope.spawn(|| {
                     while !has_room.load(Ordering::Relaxed) {
@@ -1244,8 +1147,6 @@ mod tests {
         }
     }
 
-    /// A document no program lets go of is tried a bounded number of times, a
-    /// quiet period apart.
     #[test]
     fn busy_document_given_up() {
         let mut pending = Pending::new();
@@ -1262,8 +1163,7 @@ mod tests {
         assert!(pending.deadlines.is_empty());
     }
 
-    /// Guards: concurrency: a request gets the store while the worker waits for
-    /// a program to let go of an ignore file.
+    /// The lease holds up the worker's read of the ignore file.
     #[test]
     fn leased_gitignore_leaves_store_free() {
         let dir = crate::test_env::scratch_dir("bs-history-leased-gitignore");

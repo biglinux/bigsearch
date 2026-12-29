@@ -1,5 +1,5 @@
-//! The folders watched and the record of the run that watched them: what
-//! lets the next start trust the saved list instead of walking.
+//! The folders watched, and the record of the run that watched them, which lets
+//! the next start trust the saved list instead of walking the sources.
 
 use crate::catalogue::State;
 use crate::daemon_status::DaemonStatus;
@@ -12,15 +12,14 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// `meta` keys of the last run's record: the [`fingerprint`] its watches were
-/// placed under and when it started. A start whose fingerprint matches watches
-/// the saved list instead of walking the sources.
+/// Keys in `meta` of the last run's record: the [`fingerprint`] its watches were
+/// placed under, and when it started.
 const RUN_FINGERPRINT: &str = "watch_fingerprint";
 const RUN_STARTED: &str = "watch_started";
 
 /// Fingerprint of the sources, the effective ignore rules and the global git
-/// ignore file: when any differs from the last run's, the next start walks. A
-/// toolchain whose hasher differs costs one walk.
+/// ignore file: when any differs from the last run's, the next start walks. So
+/// does the first start after a toolchain change that alters the hash.
 pub fn fingerprint(roots: &[PathBuf], ignore_rules: &str, git_excludes: &[u8]) -> i64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::hash::DefaultHasher::new();
@@ -46,42 +45,38 @@ pub fn saved_run_started(watch_list: &State, fingerprint: i64) -> Option<SystemT
     UNIX_EPOCH.checked_add(Duration::from_secs(secs))
 }
 
-/// Whether the state database holds a run's record: it does not after a run
-/// that failed or whose walk was cut short.
+/// Whether the state database holds a run's record: it does not after a run that
+/// failed or whose walk was cut short.
 pub(crate) fn run_is_recorded(state: &State) -> Result<bool> {
     Ok(state.meta(RUN_FINGERPRINT)?.is_some())
 }
 
-/// Drop the last run's record, so the next start walks.
 pub fn forget_saved_run(watch_list: &State) -> Result<()> {
     watch_list.set_meta(RUN_FINGERPRINT, None)
 }
 
-/// The watcher, and the folders it watches.
 pub(super) struct Watches {
     pub(super) watcher: RecommendedWatcher,
-    /// Counts the watches that could not be placed. A paused watcher drops
-    /// events, so no run it records would be covered.
+    /// Counts the watches that could not be placed, and tells a pause, during
+    /// which events are dropped and no run may be recorded.
     pub(super) status: Arc<DaemonStatus>,
-    /// Every folder watched, kept in the state database for the next start
-    /// with its inode in the size column.
+    /// Every folder watched, saved for the next start with its inode in the size
+    /// column.
     pub(super) dirs: State,
     pub(super) fingerprint: Option<i64>,
     /// Whether the database may hold a run record.
     pub(super) recorded: bool,
-    /// When the run this one recorded started, as written in the record.
+    /// When the recorded run started, as written in the record.
     pub(super) run_started: Option<SystemTime>,
-    /// A folder this run could not read or list where it had to, or could not
-    /// save: what changes in it would go unseen by a start that trusts the run.
+    /// A folder this run could not read, list or save: a start that trusted the run
+    /// would not see what changes in it.
     pub(super) missed: bool,
-    /// Listed folders this user could not read, so no watch is on them: one
-    /// made readable is watched and walked when the catch-up or an event
-    /// reaches it.
+    /// Listed folders this user could not read, which hold no watch. One made
+    /// readable is watched and walked when the catch-up or an event reaches it.
     pub(super) unreadable: HashSet<PathBuf>,
 }
 
 impl Watches {
-    /// No watch placed yet; `dirs` holds the list saved for the next start.
     pub(super) fn new(
         watcher: RecommendedWatcher,
         status: &Arc<DaemonStatus>,
@@ -100,13 +95,12 @@ impl Watches {
         }
     }
 
-    /// Watch a folder a walk or an event reached, and list it, also when this
-    /// user cannot read it (see [`Self::unreadable`]).
+    /// Watch and list a folder; one this user cannot read is only listed.
     pub(super) fn watch(&mut self, dir: &Path) -> bool {
         use std::os::unix::fs::MetadataExt;
         let placed = self.place(dir);
-        // The list keys paths as text: a name that is not UTF-8 would be saved
-        // as another path, so a run holding one leaves the next start a walk.
+        // The list keys paths as text: a name that is not UTF-8 would be saved as
+        // another path, so a run holding one makes the next start walk.
         if dir.to_str().is_none() {
             self.missed = true;
             return placed;
@@ -121,8 +115,8 @@ impl Watches {
         placed
     }
 
-    /// Whether `dir` is a folder listed with another inode: one renamed over
-    /// the folder that was watched there.
+    /// Whether `dir` is a folder listed with another inode: one renamed over the
+    /// folder watched there.
     pub(super) fn listed_as_other(&self, dir: &Path, metadata: &std::fs::Metadata) -> Result<bool> {
         use std::os::unix::fs::MetadataExt;
         Ok(metadata.is_dir()
@@ -133,8 +127,8 @@ impl Watches {
     }
 
     /// Place the watch on `dir`. An unreadable folder stays listed for the
-    /// catch-up; any other failure but a vanished folder keeps this run from
-    /// being recorded, and only the first is logged.
+    /// catch-up. Any other failure but a vanished folder keeps this run from being
+    /// recorded, and only the first is logged.
     pub(super) fn place(&mut self, dir: &Path) -> bool {
         let Err(error) = self.watcher.watch(dir, RecursiveMode::NonRecursive) else {
             self.unreadable.remove(dir);
@@ -161,9 +155,9 @@ impl Watches {
         false
     }
 
-    /// Unlist `dir` and the folders under it, still on disk but out of the
-    /// index, and drop their watches: the kernel keeps a watch until its
-    /// folder is deleted, and with it a share of `max_user_watches`.
+    /// Unlist `dir` and the folders under it, still on disk but out of the index,
+    /// and drop their watches: the kernel keeps a watch, and its share of
+    /// `max_user_watches`, until the folder is deleted.
     pub(super) fn forget_tree(&mut self, dir: &Path) {
         match self.dirs.tree(dir) {
             Ok(listed) => {
@@ -179,9 +173,9 @@ impl Watches {
         self.dirs.remove_tree(dir);
     }
 
-    /// Run `walk`, which watches each folder it reaches, as the whole list
-    /// under `tops`: a listed folder it does not reach loses its watch, except
-    /// one below a folder this user cannot read, where the walk could not look.
+    /// Run `walk`, which watches each folder it reaches, as the whole list under
+    /// `tops`. A listed folder it does not reach loses its watch, except one below a
+    /// folder this user cannot read, where the walk could not look.
     pub(super) fn relist<'a, T>(
         &mut self,
         tops: impl IntoIterator<Item = &'a Path>,
@@ -213,8 +207,6 @@ impl Watches {
         Ok(walked)
     }
 
-    /// Drop the watch on `dir`. A folder deleted, moved or never watched has
-    /// no watch left to drop.
     pub(super) fn unwatch(&mut self, dir: &Path) {
         if let Err(error) = self.watcher.unwatch(dir)
             && !matches!(error.kind, notify::ErrorKind::WatchNotFound)
@@ -223,20 +215,17 @@ impl Watches {
         }
     }
 
-    /// Save the folder list, before the catalogue at every persist site, two
-    /// transactions a kill can come between. A folder listed but not
-    /// catalogued is walked whole by the next start's catch-up; one catalogued
-    /// but not listed would look known to it and stay unwatched. After a
-    /// failed watch or a missed folder it first drops the run record, so a
-    /// kill after that leaves a walk, never a list short of a folder.
+    /// Save the folder list. Every caller does it before the catalogue: after a kill
+    /// between the two, a folder only listed is walked by the next catch-up, while one only
+    /// catalogued would stay unwatched. A failed watch or a missed folder drops the run
+    /// record first, so the next start walks.
     pub(super) fn persist(&mut self) -> Result<()> {
         if self.status.unwatched_dirs.load(Ordering::Relaxed) > 0 || self.missed {
             self.forget_run()?;
         }
         self.dirs.persist()?;
-        // A clock set back since the run started: the record's start moves back
-        // with it, or the next start's catch-up would miss what changes from
-        // now until the clock reaches it again.
+        // After a clock set back, the record's start moves back with it, or the next
+        // catch-up would miss what changes until the clock reaches it again.
         let now = SystemTime::now();
         if self.recorded && self.run_started.is_some_and(|started| now < started) {
             self.dirs.set_meta(RUN_STARTED, Some(epoch_secs(now)))?;
@@ -246,8 +235,7 @@ impl Watches {
     }
 
     /// Record for the next start that every folder is watched since `started`,
-    /// unless a watch failed or a folder was missed in this run, or indexing is
-    /// paused.
+    /// unless a watch failed, a folder was missed or indexing is paused.
     pub(super) fn record_run(&mut self, started: SystemTime) -> Result<()> {
         let Some(fingerprint) = self.fingerprint else {
             return Ok(());
@@ -265,17 +253,16 @@ impl Watches {
         Ok(())
     }
 
-    /// Before a walk: it places every watch and reads every folder again, so
-    /// the failures counted so far are counted again by it.
+    /// Before a walk, which places every watch and reads every folder again: the
+    /// failures counted so far start over.
     pub(super) fn walk_begins(&mut self) -> Result<()> {
         self.status.unwatched_dirs.store(0, Ordering::Relaxed);
         self.missed = false;
         self.forget_run()
     }
 
-    /// Drop the run record, before a walk too: the walk commits the catalogue
-    /// before the folder list is saved, and a start after a walk cut short
-    /// between the two must walk.
+    /// Drop the run record. A walk commits the catalogue before the folder list is
+    /// saved, so the start after one cut short between the two must walk.
     pub(super) fn forget_run(&mut self) -> Result<()> {
         if self.recorded {
             forget_saved_run(&self.dirs)?;
