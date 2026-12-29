@@ -27,7 +27,7 @@
 //! * Never delays the search. A failure here is a version that does not exist,
 //!   and nothing else.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -87,6 +87,16 @@ impl Reason {
     }
 }
 
+/// What became of a state offered to the store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveOutcome {
+    Kept,
+    /// It earns no version, or none can be made of it.
+    NotKept,
+    /// Another program holds the file: a later try may keep it.
+    Busy,
+}
+
 // The reason lives in `big-indexd-client`, with the screens that have to turn it
 // into a sentence: one type, one list of reasons, no catch-all arms.
 pub use big_indexd_client::Unavailable;
@@ -137,6 +147,17 @@ struct VersionToCopy {
     name: String,
     metadata: std::fs::Metadata,
     reason: Reason,
+    /// When the state was judged, as restores are timed and as versions are
+    /// dated.
+    judged_at: Instant,
+    saved_at: i64,
+}
+
+/// A document heard leaving its path.
+struct Departure {
+    /// What was heard leaving: the document or a folder above it.
+    left: PathBuf,
+    heard: Instant,
 }
 
 /// Delete a copy somebody asked to forget: its row stays while it is on disk.
@@ -213,12 +234,14 @@ pub struct History {
     /// while nothing watched.
     started_at: i64,
     /// Rows whose document was heard leaving its path, until a file is heard
-    /// or kept there, each with what was heard leaving: the document or a folder
-    /// above it. A file that arrives with no row of its own is the same
+    /// or kept there. A file that arrives with no row of its own is the same
     /// document saved again, as an editor that deletes first saves it.
-    gone: HashMap<i64, PathBuf>,
+    gone: HashMap<i64, Departure>,
     /// When a restore last kept its undo in each row.
     restored: HashMap<i64, Instant>,
+    /// The row each copy under way was judged for, by the copy's name, until a
+    /// forget erases that row, whose id a new one may be given.
+    copying: HashMap<String, i64>,
 }
 
 impl History {
@@ -245,6 +268,7 @@ impl History {
             started_at: now_nanos(),
             gone: HashMap::new(),
             restored: HashMap::new(),
+            copying: HashMap::new(),
         };
         let disabled = |reason| store(None, Support::Unavailable(reason), 0);
         if !settings.enabled {
@@ -319,6 +343,7 @@ impl History {
             .query_map([], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         let erased = self.erase_rows(conn, &every_row);
+        self.copying.clear();
         crate::catalogue::erase_deleted_rows(conn)?;
         erased?;
         self.paused_for_space = false;
@@ -356,6 +381,7 @@ impl History {
         file_ids.sort_unstable();
         file_ids.dedup();
         let erased = self.erase_rows(conn, &file_ids);
+        self.copying.retain(|_, id| !file_ids.contains(id));
         // The document's name goes from the disk with it, also when its row
         // went before: by housekeeping, or by a forget that failed here.
         crate::catalogue::erase_deleted_rows(conn)?;
@@ -391,12 +417,28 @@ impl History {
         outcome
     }
 
+    /// Whether a restore kept its undo in row `id` at `time` or later.
+    fn restored_since(&self, id: i64, time: Instant) -> bool {
+        self.restored
+            .get(&id)
+            .is_some_and(|restored| *restored >= time)
+    }
+
     /// Whether the document of row `id` was heard leaving a place below `folder`
     /// before the folder itself moved.
     fn left_before(&self, id: i64, folder: &Path) -> bool {
         self.gone
             .get(&id)
-            .is_some_and(|left| left != folder && left.starts_with(folder))
+            .is_some_and(|departure| departure.left != folder && departure.left.starts_with(folder))
+    }
+
+    /// How late the document of a row left its path, to compare two rows: one
+    /// known behind a link last, then by when it was heard leaving, then by when
+    /// it was found gone.
+    fn departure_order(&self, kept: &Kept) -> (bool, Option<Instant>, Option<i64>) {
+        let heard = self.gone.get(&kept.id).map(|departure| departure.heard);
+        let behind_link = kept.missing_since == Some(BEHIND_LINK);
+        (behind_link, heard, kept.missing_since)
     }
 
     /// The rows a rename moves, each with the path its file would be at; and
@@ -429,12 +471,11 @@ impl History {
             return Ok(());
         };
         for (_, Kept { id, .. }) in kept_under(conn, path)? {
-            let arrived_since = self
-                .restored
-                .get(&id)
-                .is_some_and(|restored| *restored >= heard);
-            if !arrived_since {
-                self.gone.entry(id).or_insert_with(|| path.to_path_buf());
+            if !self.restored_since(id, heard) {
+                self.gone.entry(id).or_insert_with(|| Departure {
+                    left: path.to_path_buf(),
+                    heard,
+                });
             }
         }
         Ok(())
@@ -474,6 +515,15 @@ impl History {
             .collect();
         // One deleted before its folder moved is not in the folder that arrived.
         moves.retain(|(id, _, _)| settled.contains_key(id) || !self.left_before(*id, from));
+        // Where a document had left both names of a link, the link stands for
+        // the last to leave.
+        let at_destination: BTreeMap<PathBuf, Kept> = kept_under(conn, to)?.into_iter().collect();
+        moves.retain(|(id, _, moved)| {
+            !at_destination.get(moved).is_some_and(|there| {
+                settled.get(&there.id) == Some(&Some(BEHIND_LINK))
+                    && self.departure_order(there) > self.departure_order(&rows[id])
+            })
+        });
         // Only to a place the versions could be asked for again. A document
         // renamed into a hidden name is on its way out: a file manager deletes
         // for good with one rename to `.something-delete-...` and then an
@@ -483,7 +533,11 @@ impl History {
             if eligible_name(moved).is_ok() {
                 self.gone.remove(id);
             } else {
-                self.gone.insert(*id, from.to_path_buf());
+                let departure = Departure {
+                    left: from.to_path_buf(),
+                    heard: Instant::now(),
+                };
+                self.gone.insert(*id, departure);
             }
         }
         moves.retain(|(id, _, _)| !self.gone.contains_key(id));
@@ -493,7 +547,7 @@ impl History {
         // folder and was restored before the rename was heard here. Below a
         // link it is a moved document's, which the link leads to.
         let transaction = conn.unchecked_transaction()?;
-        for (path, kept) in kept_under(&transaction, to)? {
+        for (path, kept) in at_destination {
             // A document's row, its versions join those of what arrived over it.
             if path == to && moves.iter().any(|(_, _, moved)| moved == to) {
                 continue;
@@ -624,62 +678,86 @@ impl History {
             return Ok(None);
         }
         let name = object_name()?;
+        self.copying.insert(name.clone(), file_id);
         Ok(Some(VersionToCopy {
             object: self.objects.join(&name),
             name,
             path: path.to_path_buf(),
             metadata,
             reason,
+            judged_at: Instant::now(),
+            saved_at: now_secs(),
         }))
     }
 
-    /// Record a version once its copy was attempted, under the row its path
-    /// has now, if that row records the copied file: a request may have moved
-    /// or forgotten the row during the copy, and another document may have
-    /// taken the path.
+    /// Record a version once its copy was attempted, or remove the copy.
     fn finish_version(
         &mut self,
         version: VersionToCopy,
         copied: std::result::Result<(), Refusal>,
-    ) -> Result<bool> {
+    ) -> Result<SaveOutcome> {
+        let judged_for = self.copying.remove(&version.name);
         if let Err(refusal) = copied {
+            let (outcome, why) = match refusal {
+                Refusal::Busy => (SaveOutcome::Busy, "it is busy, try again later"),
+                Refusal::Device(_) | Refusal::File | Refusal::OutOfSpace => {
+                    (SaveOutcome::NotKept, "the copy was refused")
+                }
+            };
             self.note_refusal(&version.metadata, refusal);
             return if version.reason == Reason::BeforeRestore {
-                Err(not_kept_error("the copy was refused"))
+                Err(not_kept_error(why))
             } else {
-                Ok(false)
+                Ok(outcome)
             };
         }
         // Also after a refusal: another filesystem was asked first.
         self.support = Support::Ready;
-        let conn = self.conn.as_ref().expect("checked by the caller");
-        let kept = kept_at(conn, &version.path)?.filter(|kept| kept.records(&version.metadata));
-        let Some(file_id) = kept.map(|kept| kept.id) else {
-            let _ = std::fs::remove_file(&version.object);
-            return if version.reason == Reason::BeforeRestore {
-                Err(not_kept_error(
-                    "its versions were forgotten during the copy",
-                ))
-            } else {
-                Ok(false)
-            };
+        let recorded = match judged_for {
+            Some(judged_for) => self.record_copy(&version, judged_for),
+            None => Ok(false),
         };
-        if let Err(error) = self.record_version(
-            file_id,
-            &version.path,
-            &version.metadata,
-            &version.name,
-            version.reason,
-        ) {
+        if !matches!(recorded, Ok(true)) {
             // No row leads to the copy, so no forget would reach it.
             let _ = std::fs::remove_file(&version.object);
-            return Err(error);
         }
+        if recorded? {
+            Ok(SaveOutcome::Kept)
+        } else if version.reason == Reason::BeforeRestore {
+            Err(not_kept_error(
+                "its versions were forgotten during the copy",
+            ))
+        } else {
+            Ok(SaveOutcome::NotKept)
+        }
+    }
+
+    /// Record a copy under the row its path has now, if that is the row it was
+    /// `judged_for` or records the copied file: a restore may have put a newer
+    /// file in the row during the copy, and another document may have taken the
+    /// path. Returns whether it was recorded.
+    fn record_copy(&mut self, version: &VersionToCopy, judged_for: i64) -> Result<bool> {
+        let conn = self.conn.as_ref().expect("checked by the caller");
+        let Some(file_id) = kept_at(conn, &version.path)?
+            .filter(|kept| kept.id == judged_for || kept.records(&version.metadata))
+            .map(|kept| kept.id)
+        else {
+            return Ok(false);
+        };
+        let before_restore = version.reason == Reason::BeforeRestore;
+        let overtaken = !before_restore && self.restored_since(file_id, version.judged_at);
+        if overtaken && self.matches_newest_version(file_id, &version.metadata)? {
+            return Ok(false);
+        }
+        // The undo of that restore holds a later state: the copy is dated before.
+        let saved_at = version.saved_at - i64::from(overtaken);
+        self.record_version(file_id, version, saved_at)?;
         self.budget_unchecked = true;
         // The person is about to put one of the older versions back: the next
         // save thins them.
-        if version.reason != Reason::BeforeRestore
-            && let Err(error) = self.prune_file(file_id, store::now_secs())
+        if !before_restore
+            && !overtaken
+            && let Err(error) = self.prune_file(file_id, now_secs())
         {
             log::warn!(
                 "kept a version of {}, but could not thin its older ones: {error:#}",
@@ -798,16 +876,10 @@ impl History {
         Ok(id)
     }
 
-    fn record_version(
-        &self,
-        file_id: i64,
-        path: &Path,
-        metadata: &std::fs::Metadata,
-        object: &str,
-        reason: Reason,
-    ) -> Result<()> {
+    fn record_version(&self, file_id: i64, version: &VersionToCopy, saved_at: i64) -> Result<()> {
         let conn = self.conn.as_ref().expect("checked by the caller");
-        let name = path
+        let name = version
+            .path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned());
         conn.execute(
@@ -815,12 +887,12 @@ impl History {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 file_id,
-                now_secs(),
-                metadata.mtime(),
-                metadata.mtime_nsec(),
-                metadata.len() as i64,
-                object,
-                reason.as_str(),
+                saved_at,
+                version.metadata.mtime(),
+                version.metadata.mtime_nsec(),
+                version.metadata.len() as i64,
+                version.name,
+                version.reason.as_str(),
                 name,
             ],
         )?;
@@ -839,8 +911,9 @@ impl History {
                 }
             }
             // This one file cannot be cloned (`nodatacow`, an immutable flag,
-            // a file being executed). Everything else on the disk still can.
-            Refusal::File => {}
+            // a file being executed), or not now. Everything else on the disk
+            // still can.
+            Refusal::File | Refusal::Busy => {}
             Refusal::OutOfSpace => self.paused_for_space = true,
         }
     }

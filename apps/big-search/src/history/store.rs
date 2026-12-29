@@ -13,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 
+use super::Departure;
 use super::disk::FileIdentity;
 
 /// Whether this is a live session, where nothing survives the reboot: the root
@@ -204,7 +205,7 @@ pub(super) fn follow_renames<'a>(
     conn: &rusqlite::Transaction<'_>,
     moves: impl IntoIterator<Item = (&'a Path, &'a Path)>,
     settled: &HashMap<i64, Option<i64>>,
-    gone: &HashMap<i64, PathBuf>,
+    gone: &HashMap<i64, Departure>,
 ) -> Result<()> {
     for (from, to) in moves {
         let Some(moved) = kept_at(conn, from)? else {

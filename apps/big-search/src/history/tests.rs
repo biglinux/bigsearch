@@ -20,6 +20,7 @@ pub(super) fn store_with(conn: Connection, dir: &Path) -> History {
         started_at: 0,
         gone: HashMap::new(),
         restored: HashMap::new(),
+        copying: HashMap::new(),
     }
 }
 
@@ -323,13 +324,20 @@ fn unreadable_shard_keeps_versions() {
 fn uncopied_state_stops_a_restore() {
     let (dir, mut store, real, _) = alias_fixture("bs-history-uncopied");
     std::fs::write(&real, "unsaved work").unwrap();
-    let mut finish = |reason| {
+    let mut finish = |reason, refusal| {
         let mut version = copy_in_flight(&mut store, &dir, &real, "ff/copy");
         version.reason = reason;
-        store.finish_version(version, Err(Refusal::File))
+        store.finish_version(version, Err(refusal))
     };
-    assert!(!finish(Reason::Saved).unwrap());
-    assert!(finish(Reason::BeforeRestore).is_err());
+    for (refusal, outcome) in [
+        (Refusal::File, SaveOutcome::NotKept),
+        (Refusal::Busy, SaveOutcome::Busy),
+    ] {
+        assert_eq!(finish(Reason::Saved, refusal).unwrap(), outcome);
+    }
+    for refusal in [Refusal::File, Refusal::Busy] {
+        assert!(finish(Reason::BeforeRestore, refusal).is_err());
+    }
 }
 
 /// A store beside `real/a.txt` and `alias`, a link to `real`; returns the
@@ -459,12 +467,16 @@ fn copy_in_flight(store: &mut History, dir: &Path, real: &Path, name: &str) -> V
     std::fs::create_dir_all(object.parent().unwrap()).unwrap();
     std::fs::write(&object, "copied").unwrap();
     store.budget_unchecked = false;
+    let judged_for = store.row_at(real).unwrap().map_or(0, |kept| kept.id);
+    store.copying.insert(name.to_string(), judged_for);
     VersionToCopy {
         path: real.to_path_buf(),
         object,
         name: name.to_string(),
         metadata: std::fs::metadata(real).unwrap(),
         reason: Reason::Saved,
+        judged_at: Instant::now(),
+        saved_at: now_secs(),
     }
 }
 
@@ -495,7 +507,10 @@ fn copy_follows_rows_changed_meanwhile() {
     )
     .unwrap();
     transaction.commit().unwrap();
-    assert!(store.finish_version(version, Ok(())).unwrap());
+    assert_eq!(
+        store.finish_version(version, Ok(())).unwrap(),
+        SaveOutcome::Kept
+    );
     let owner: i64 = store
         .conn
         .as_ref()
@@ -511,7 +526,10 @@ fn copy_follows_rows_changed_meanwhile() {
     let version = copy_in_flight(&mut store, &dir, &real, "ff/forgotten");
     let object = version.object.clone();
     store.forget(&[&real], None, None).unwrap();
-    assert!(!store.finish_version(version, Ok(())).unwrap());
+    assert_eq!(
+        store.finish_version(version, Ok(())).unwrap(),
+        SaveOutcome::NotKept
+    );
     assert!(!object.exists());
     assert_eq!(kept_objects(&store), Vec::<String>::new());
 
@@ -520,9 +538,109 @@ fn copy_follows_rows_changed_meanwhile() {
     let other = dir.join("real/other.txt");
     std::fs::write(&other, "another document").unwrap();
     insert_kept(store.conn.as_ref().unwrap(), &real, 3, &other);
-    assert!(!store.finish_version(version, Ok(())).unwrap());
+    assert_eq!(
+        store.finish_version(version, Ok(())).unwrap(),
+        SaveOutcome::NotKept
+    );
     assert!(!object.exists());
     assert_eq!(kept_objects(&store), ["object-3"]);
+}
+
+/// Keep the undo of a restore over `real`, as a request does while the worker
+/// copies.
+fn restore_meanwhile(store: &mut History, real: &Path) -> String {
+    let metadata = std::fs::symlink_metadata(real).unwrap();
+    let file = identity(real, &metadata).unwrap();
+    let kept = store.row_at(real).unwrap();
+    let undo = store
+        .prepare_version(real, kept, metadata, file, Reason::BeforeRestore)
+        .unwrap()
+        .expect("no version holds this state yet");
+    std::fs::create_dir_all(undo.object.parent().unwrap()).unwrap();
+    std::fs::write(&undo.object, "undo").unwrap();
+    let name = undo.name.clone();
+    store.finish_version(undo, Ok(())).unwrap();
+    name
+}
+
+/// The objects of `real`'s versions, newest first.
+fn listed_objects(store: &History, real: &Path) -> Vec<String> {
+    let (_, versions) = store.kept_versions(&[real]).unwrap().expect("versions");
+    let below = |object: PathBuf| object.strip_prefix(&store.objects).unwrap().to_owned();
+    versions
+        .into_iter()
+        .map(|(version, _)| below(version.object).to_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Guards: persisted data: a restore during an ordinary copy, of a document
+/// saved again since or not, loses neither the copied state nor the version
+/// chosen, and is listed after that state, once.
+#[test]
+fn copy_kept_beside_restore() {
+    for (save_again, outcome) in [
+        ("replaced", SaveOutcome::Kept),
+        ("in place", SaveOutcome::Kept),
+        ("not saved", SaveOutcome::NotKept),
+    ] {
+        let (dir, mut store, real, _) = alias_fixture("bs-history-restore-during-copy");
+        store.keep_versions = 10;
+        store.keep_days = 30;
+        let conn = store.conn.as_ref().unwrap();
+        insert_kept(conn, &real, 1, &real);
+        conn.execute(
+            "INSERT INTO versions(file_id, saved_at, mtime_s, mtime_ns, size, object, reason)
+             VALUES (1, ?1, 0, 0, 1, 'chosen', 'saved')",
+            params![now_secs() - 5],
+        )
+        .unwrap();
+        let copied = copy_in_flight(&mut store, &dir, &real, "ff/copied");
+        let object = copied.object.clone();
+        if save_again == "replaced" {
+            let new = dir.join("real/new.txt");
+            std::fs::write(&new, "saved again").unwrap();
+            std::fs::rename(&new, &real).unwrap();
+        } else if save_again == "in place" {
+            std::fs::write(&real, "saved again").unwrap();
+        }
+        let undo = restore_meanwhile(&mut store, &real);
+        assert_eq!(
+            store.finish_version(copied, Ok(())).unwrap(),
+            outcome,
+            "{save_again}"
+        );
+        let mut expected = vec![undo.as_str(), "ff/copied", "chosen", "object-1"];
+        if outcome == SaveOutcome::NotKept {
+            expected.remove(1);
+        }
+        assert_eq!(listed_objects(&store, &real), expected, "{save_again}");
+        assert_eq!(
+            object.exists(),
+            outcome == SaveOutcome::Kept,
+            "{save_again}"
+        );
+    }
+}
+
+/// Guards: privacy action: a document forgotten while the worker copied it, then
+/// saved in place and restored, keeps nothing of the copy: the new row may
+/// have the old one's id and records the same file.
+#[test]
+fn forgotten_copy_dropped_after_restore() {
+    let (dir, mut store, real, _) = alias_fixture("bs-history-forget-during-copy");
+    insert_kept(store.conn.as_ref().unwrap(), &real, 1, &real);
+    let copied = copy_in_flight(&mut store, &dir, &real, "ff/copied");
+    let object = copied.object.clone();
+    store.forget(&[&real], None, None).unwrap();
+    std::fs::write(&real, "saved again").unwrap();
+    let undo = restore_meanwhile(&mut store, &real);
+    assert_eq!(row_ids(store.conn.as_ref().unwrap()), [1]);
+    assert_eq!(
+        store.finish_version(copied, Ok(())).unwrap(),
+        SaveOutcome::NotKept
+    );
+    assert_eq!(kept_objects(&store), [undo]);
+    assert!(!object.exists());
 }
 
 /// Guards: privacy action: a copy the database refused to record is removed,
@@ -556,7 +674,10 @@ fn version_kept_when_thinning_fails() {
             .unwrap();
     }
     let version = copy_in_flight(&mut store, &dir, &real, "ff/kept");
-    assert!(store.finish_version(version, Ok(())).unwrap());
+    assert_eq!(
+        store.finish_version(version, Ok(())).unwrap(),
+        SaveOutcome::Kept
+    );
     assert!(store.budget_unchecked);
     let kept: i64 = store
         .conn
@@ -721,7 +842,10 @@ fn restore_keeps_the_chosen_version() {
     .unwrap();
     let mut version = copy_in_flight(&mut store, &dir, &real, "ff/undo");
     version.reason = Reason::BeforeRestore;
-    assert!(store.finish_version(version, Ok(())).unwrap());
+    assert_eq!(
+        store.finish_version(version, Ok(())).unwrap(),
+        SaveOutcome::Kept
+    );
     assert_eq!(kept_objects(&store), ["chosen", "ff/undo", "object-1"]);
 }
 

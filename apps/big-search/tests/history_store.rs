@@ -17,9 +17,21 @@
 )]
 
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use big_search::history::{History, Reason, SharedHistory, Support, Unavailable, check_kept_paths};
+use big_search::history::{
+    History, HistoryEvent, Reason, SaveOutcome, SharedHistory, Support, Unavailable,
+    check_kept_paths, run_worker,
+};
+
+#[path = "../src/test_env.rs"]
+#[allow(
+    dead_code,
+    unused_imports,
+    clippy::unwrap_used,
+    reason = "the unit tests' module; this suite takes a write lease through it"
+)]
+mod test_env;
 
 /// A scratch home on the same filesystem as the build directory.
 ///
@@ -67,9 +79,11 @@ fn versions_survive_replacing_saves() {
     created_where_a_document_left(&mut history, &home);
     parked_versions_forgotten(&mut history, &home);
     renamed_link_keeps_versions(&history, &home);
+    renamed_link_lists_last_to_leave(&history, &home);
     file_in_place_of_link(&history, &home);
     linked_folder_never_kept(&history, &home);
     non_documents_never_kept(&history, &home);
+    leased_document_kept_once_released(&history, &home);
 }
 
 /// The service started again: its store opened anew and the paths it keeps
@@ -84,7 +98,7 @@ fn restarted() -> SharedHistory {
 /// the path settled at once, the version kept once the file is quiet.
 fn heard_save(history: &SharedHistory, path: &Path) -> bool {
     history.note_change(path).expect("note the change");
-    history.save_version(path, Reason::Saved).expect("save")
+    history.save_version(path, Reason::Saved).expect("save") == SaveOutcome::Kept
 }
 
 /// Open the store in the scratch home and keep a first version of a document.
@@ -96,6 +110,8 @@ fn open_with_a_first_version(home: &Path) -> Option<(SharedHistory, PathBuf)> {
         std::env::set_var("HOME", home);
         std::env::set_var("XDG_DATA_HOME", home.join("data"));
         std::env::set_var("XDG_CONFIG_HOME", home.join("config"));
+        // An idle-priority worker waits for every other process of a busy host.
+        std::env::set_var("BIG_SEARCH_KEEP_PRIORITY", "1");
     }
 
     let document = home.join("Documentos/contrato.odt");
@@ -486,6 +502,34 @@ fn renamed_link_keeps_versions(history: &SharedHistory, home: &Path) {
     assert!(kept.iter().all(|object| listed.contains(object)));
 }
 
+/// Guards: persisted data: where a document had left both names of a renamed
+/// link, the new name lists the one that left last, as a folder the link stands
+/// for does, checked in between or not; the other's versions are not erased.
+fn renamed_link_lists_last_to_leave(history: &SharedHistory, home: &Path) {
+    for (first, last, checked) in [
+        ("provisorio", "pasta", false),
+        ("provisorio", "pasta", true),
+        ("pasta", "provisorio", false),
+        ("pasta", "provisorio", true),
+    ] {
+        let docs = home.join(format!("Documentos/nomes-{first}-{checked}"));
+        let left_first = moved_to_another_disk(history, &docs.join(first));
+        if checked {
+            check_kept_paths(history).expect("check the kept paths");
+        }
+        let left_last = moved_to_another_disk(history, &docs.join(last));
+        let (link, folder) = (docs.join("provisorio"), docs.join("pasta"));
+        std::os::unix::fs::symlink(home.join("unplugged"), &link).expect("link");
+        heard_rename(history, &link, &folder);
+        assert_eq!(
+            listed_objects(history, &folder.join("a.odt")),
+            left_last,
+            "{first} left first, checked: {checked}"
+        );
+        assert!(left_first.iter().all(|object| object.exists()));
+    }
+}
+
 /// Guards: persisted data: a file that takes the place of a link gets none of
 /// the versions behind it, its folder renamed since or not, the link's folder
 /// on another disk or not.
@@ -555,10 +599,11 @@ fn undo_kept_before_a_move_is_heard(history: &SharedHistory, home: &Path) {
         }
         std::fs::rename(&from, &to).expect("move");
         write_by_replacing(&document, "unsaved until the restore");
-        assert!(
+        assert_eq!(
             history
                 .save_version(&document, Reason::BeforeRestore)
-                .expect("keep the undo")
+                .expect("keep the undo"),
+            SaveOutcome::Kept
         );
         write_by_replacing(&document, "restored");
         history
@@ -722,4 +767,58 @@ fn non_documents_never_kept(history: &SharedHistory, home: &Path) {
         std::fs::write(&path, if name == "vazio.odt" { "" } else { "conteúdo" }).expect("write");
         assert!(!heard_save(history, &path), "{name} should never be kept");
     }
+}
+
+/// Wait up to half a minute for `done`.
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !done() {
+        assert!(Instant::now() < deadline, "waited in vain for {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Guards: persisted data: a document another program holds under a write lease
+/// when its version is due gets it once let go, and a restore over it
+/// meanwhile is refused.
+fn leased_document_kept_once_released(history: &SharedHistory, home: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    let document = home.join("Documentos/emprestado.odt");
+    std::fs::write(&document, "emprestado").expect("write");
+    let metadata = std::fs::metadata(&document).expect("stat");
+    let is_kept = || {
+        let state = (document.clone(), metadata.mtime(), metadata.len());
+        history.lock().unkept(vec![state]).is_empty()
+    };
+    let mut holder = test_env::hold_write_lease(&document);
+    let tried = format!(" {} ", holder.id());
+    std::thread::scope(|scope| {
+        let (events, heard) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            run_worker(
+                history,
+                heard,
+                &std::sync::atomic::AtomicBool::new(false),
+                || {},
+            );
+        });
+        events
+            .send(HistoryEvent::Changed(document.clone()))
+            .expect("the worker listens");
+        wait_until("the worker's first try", || {
+            std::fs::read_to_string("/proc/locks")
+                .expect("read the leases")
+                .lines()
+                .any(|lease| lease.contains("BREAKING") && lease.contains(&tried))
+        });
+        assert!(
+            history
+                .save_version(&document, Reason::BeforeRestore)
+                .is_err()
+        );
+        assert!(!is_kept());
+        holder.kill().expect("release the lease");
+        holder.wait().expect("reap the holder");
+        wait_until("the version", is_kept);
+    });
 }
