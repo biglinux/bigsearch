@@ -316,6 +316,173 @@ fn leased_file_waits_for_next_pass() {
     assert_eq!(hits.len(), 1);
 }
 
+/// `/proc/self/mem` opens as a regular file and refuses its first byte with EIO,
+/// as a failing disk does.
+#[test]
+fn failed_read_is_no_answer() {
+    let _lock = env_lock();
+    let base = crate::test_env::scratch_dir("lsearch-content-eio");
+    for name in [
+        "a.txt", "a.html", "a.docx", "a.epub", "a.eml", "a.rtf", "a.doc", "a.pdf", "a.png",
+        "a.mp3", "a",
+    ] {
+        let path = base.join(name);
+        std::os::unix::fs::symlink("/proc/self/mem", &path).unwrap();
+        let read = extract::unless_faulted(|| extract_body(&path));
+        assert!(
+            matches!(read, Err(extract::Unopened::Unreadable)),
+            "{name}: a failed read"
+        );
+        // Read whole, a file without text is an answer.
+        for bytes in [
+            &b""[..],
+            b"PK\x03\x04 cut short",
+            b"\x89PNG\r\n\x1a\n",
+            b"ID3\x04",
+        ] {
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+            let read = extract::unless_faulted(|| extract_body(&path));
+            assert!(read.is_ok(), "{name}: {bytes:?}");
+        }
+    }
+}
+
+/// A document whose disk is pulled out while the extractor reads it answers with
+/// the text it had, and stays pending.
+#[test]
+fn pulled_disk_keeps_the_text() {
+    let script = r#"#!/bin/sh
+disk=${3%/*}
+[ -e "$disk.pulled" ] || exec echo zebra
+mv "$disk" "$disk.away"
+exit 1
+"#;
+    crate::extract_pdf::tests::with_fake_pdftotext("pulled-disk", script, |path| {
+        let base = path.parent().unwrap();
+        let _env = [
+            EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap()),
+            EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap()),
+        ];
+        let document = base.join("disk/a.pdf");
+        std::fs::create_dir(base.join("disk")).unwrap();
+        std::fs::write(&document, "%PDF first").unwrap();
+        let index = crate::index::open_content_or_create(&base.join("idx")).unwrap();
+        assert_eq!(index_files(&index, vec![document.clone()]).unwrap(), 1);
+
+        std::fs::write(&document, "%PDF second, longer").unwrap();
+        let (mtime, size) = catalogue::meta(&document).unwrap();
+        std::fs::write(base.join("disk.pulled"), "").unwrap();
+        assert_eq!(index_files(&index, vec![document.clone()]).unwrap(), 0);
+
+        let hits = crate::query::search_content(&index.reader().unwrap(), "zebra", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        let rows = catalogue::State::open(
+            &crate::config::state_db_path(),
+            crate::catalogue::CONTENT_NAMESPACE,
+        )
+        .unwrap();
+        assert!(!rows.unchanged(&document, mtime, size).unwrap());
+    });
+}
+
+/// A note and a letter that say "zebra", in `dir`.
+fn readable_files(dir: &Path) -> [PathBuf; 2] {
+    use std::io::Write as _;
+    let (note, letter) = (dir.join("note.txt"), dir.join("letter.docx"));
+    std::fs::write(&note, "zebra").unwrap();
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&letter).unwrap());
+    let options = zip::write::SimpleFileOptions::default();
+    zip.start_file("word/document.xml", options).unwrap();
+    zip.write_all(b"<w:document><w:p><w:t>zebra</w:t></w:p></w:document>")
+        .unwrap();
+    zip.finish().unwrap();
+    [note, letter]
+}
+
+/// Whether a worker found `path` busy, or else read "zebra" in it.
+fn found_busy(path: &Path) -> bool {
+    let queue = Mutex::new(vec![path.to_path_buf()].into_iter());
+    let (tx, rx) = mpsc::sync_channel(1);
+    let busy = run_extraction_worker(&queue, &tx);
+    let sent = rx.try_recv().ok();
+    let body = sent.as_ref().map(|sent| sent.body.as_deref());
+    match (busy.len(), body) {
+        (1, None) => true,
+        (0, Some(Some(body))) if body.contains("zebra") => false,
+        other => panic!("{}: {other:?}", path.display()),
+    }
+}
+
+/// However few descriptors are left, a file is read whole or found busy. The
+/// limit holds for a whole process, so the test runs again in one of its own.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "the shell lowers the limit of this test program, outside the crate"
+)]
+fn few_descriptors_leave_files_busy() {
+    const LIMITED: &str = "BIG_SEARCH_TEST_FEW_DESCRIPTORS";
+    if std::env::var_os(LIMITED).is_none() {
+        let limited = std::process::Command::new("sh")
+            .args(["-c", r#"ulimit -n 64 && exec "$0" --exact "$1""#])
+            .arg(std::env::current_exe().unwrap())
+            .arg("content::tests::few_descriptors_leave_files_busy")
+            .env(LIMITED, "1")
+            .env("BIG_SEARCH_KEEP_PRIORITY", "1")
+            .output()
+            .unwrap();
+        let report = String::from_utf8_lossy(&limited.stdout);
+        assert!(report.contains("1 passed"), "{report}");
+        return;
+    }
+    let script = "#!/bin/sh\necho zebra\n";
+    crate::extract_pdf::tests::with_fake_pdftotext("few-descriptors", script, |pdf| {
+        let [note, letter] = readable_files(pdf.parent().unwrap());
+        let files = [&note, &letter, pdf];
+        let busy = || files.iter().filter(|path| found_busy(path)).count();
+        assert_eq!(busy(), 0);
+        let mut taken: Vec<_> =
+            std::iter::from_fn(|| std::fs::File::open("/dev/null").ok()).collect();
+        let mut delayed = 0;
+        for _ in 0..20 {
+            delayed += busy();
+            taken.pop();
+        }
+        assert!(delayed > files.len(), "none was busy past the first open");
+        assert_eq!(busy(), 0);
+    });
+}
+
+/// The service can stop between the commit of a document and its row.
+#[test]
+fn emptied_file_without_row_stops_answering() {
+    let _lock = env_lock();
+    let base = crate::test_env::scratch_dir("lsearch-content-rowless");
+    let _env = [
+        EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap()),
+        EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap()),
+    ];
+    let note = base.join("note.md");
+    std::fs::write(&note, "zebra").unwrap();
+    let index = crate::index::open_content_or_create(&base.join("idx")).unwrap();
+    assert_eq!(index_files(&index, vec![note.clone()]).unwrap(), 1);
+    let mut rows = catalogue::State::open(
+        &crate::config::state_db_path(),
+        crate::catalogue::CONTENT_NAMESPACE,
+    )
+    .unwrap();
+    rows.remove(&note);
+    rows.persist().unwrap();
+    drop(rows);
+
+    std::fs::write(&note, "").unwrap();
+    assert_eq!(index_files(&index, vec![note]).unwrap(), 0);
+    let hits = crate::query::search_content(&index.reader().unwrap(), "zebra", 10).unwrap();
+    assert!(hits.is_empty());
+}
+
 #[test]
 fn content_knobs_resolve_overrides() {
     let _lock = env_lock();

@@ -207,7 +207,7 @@ fn text_skips_oversized_input() {
     let file = std::fs::File::create(&path).unwrap();
     file.set_len(2 * 1024 * 1024).unwrap();
     drop(file);
-    assert!(text_input_size(&path).is_none());
+    assert!(text_input_size(&open_regular(&path).unwrap()).is_none());
     assert!(content(&path).is_none());
 }
 
