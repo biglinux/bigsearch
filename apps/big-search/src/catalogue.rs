@@ -332,8 +332,6 @@ impl State {
         Ok(())
     }
 
-    /// The next `limit` catalogued paths after `after` that the current pass has not
-    /// seen.
     pub(crate) fn unseen_paths_after(
         &self,
         after: Option<&str>,
@@ -363,8 +361,6 @@ impl State {
         )
     }
 
-    /// The next `limit` paths of this namespace after `after` that `other_namespace`
-    /// does not have.
     pub(crate) fn paths_missing_from(
         &self,
         other_namespace: &str,
@@ -759,7 +755,8 @@ pub(crate) fn meta_pair(m: &std::fs::Metadata) -> (i64, u64) {
     (m.mtime().max(0), m.len())
 }
 
-/// [`meta_pair`] of `path` itself, a link not followed; `None` when it cannot be read.
+/// The `(mtime, size)` of `path` itself, a link not followed; `None` when it cannot be
+/// read.
 pub fn meta(path: &Path) -> Option<(i64, u64)> {
     Some(meta_pair(&std::fs::symlink_metadata(path).ok()?))
 }

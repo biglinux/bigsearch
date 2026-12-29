@@ -72,10 +72,9 @@ fn readable(title: &str) -> String {
     sentence_case(out.trim_start_matches(['.', '-', ' ']))
 }
 
-/// Tames a title in capitals. Up to six words, usually a name, it takes title case
-/// ("KAUAN RODRIGUES DE LIMA" → "Kauan Rodrigues de Lima"); a longer one takes sentence
-/// case. Words with digits, parts without vowels (PBM, the "NFS" of "NFS-e"),
-/// abbreviations (S.A.) and a title mostly in lower case stay as written.
+/// Tames a title in capitals: title case up to six words, usually a name, and sentence
+/// case for a longer one. Words with digits, parts without vowels (PBM, the "NFS" of
+/// "NFS-e"), abbreviations (S.A.) and a title mostly in lower case stay as written.
 fn sentence_case(title: &str) -> String {
     // "º" counts as lower case but has no capital: it does not make "Nº" mixed.
     let cased_lower = |c: &char| c.is_lowercase() && c.to_uppercase().next() != Some(*c);

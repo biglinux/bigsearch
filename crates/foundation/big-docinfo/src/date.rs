@@ -403,7 +403,6 @@ fn span(c: &regex::Captures<'_>) -> (usize, usize) {
     c.get(0).map_or((0, 0), |m| (m.start(), m.len()))
 }
 
-/// Adds the date if its day exists.
 fn push_calendar_date(
     out: &mut Vec<Found>,
     year: &str,
@@ -451,7 +450,6 @@ fn numeric_candidates(text: &str, out: &mut Vec<Found>) {
     }
 }
 
-/// Dates written out in words: "aos onze dias do mês de maio de dois mil e dezoito".
 fn formal_candidates(text: &str, out: &mut Vec<Found>) {
     for c in DAYS_OF.captures_iter(text) {
         let whole = c.get(0).map_or(0..0, |m| m.range());
@@ -685,8 +683,6 @@ impl LineCursor {
     }
 }
 
-/// Evidence from the words around the date for and against it being the
-/// document's own.
 fn role_score(
     text: &str,
     found: &Found,
@@ -815,7 +811,6 @@ mod tests {
         }
     }
 
-    /// In English "04/10/2026" is April or October depending on the country.
     #[test]
     fn english_swappable_dates_stay_unknown() {
         let us = "This agreement is made by and between the parties for the lease of the apartment. Signed on 04/10/2026.";
@@ -848,7 +843,6 @@ mod tests {
         }
     }
 
-    /// A law's date dates the law, unless the document is that law.
     #[test]
     fn cited_acts_date_own_title() {
         let cites = "Política de privacidade da escola. Coletamos nome, endereço e telefone dos responsáveis para matrícula e comunicação com as famílias durante o ano letivo.\nBase legal: Lei nº 13.709, de 14 de agosto de 2018.";

@@ -20,11 +20,9 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::Sender;
 use tantivy::IndexReader;
 
-/// What the service answers from, shared by every connection.
 pub struct Server {
     pub names: IndexReader,
     pub contents: IndexReader,
-    /// Where the watcher takes its commands.
     pub commands: Sender<WatchMessage>,
     pub status: Arc<DaemonStatus>,
     pub origin_db: PathBuf,
@@ -62,7 +60,6 @@ fn refusal(code: ErrorCode, message: impl Into<String>) -> Reply {
     }
 }
 
-/// The reply to a request that could not be carried out.
 fn failure(message: impl Into<String>) -> Reply {
     refusal(ErrorCode::Failed, message)
 }
@@ -212,7 +209,6 @@ fn refuse_busy(mut s: UnixStream) {
     let _ = s.write_all(b"\n");
 }
 
-/// The user the connected peer runs as (`SO_PEERCRED`).
 fn peer_uid(stream: &UnixStream) -> Option<libc::uid_t> {
     // SAFETY: an all-zero `ucred` is a valid value of the C struct.
     let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
@@ -288,7 +284,6 @@ impl Connection {
         }
     }
 
-    /// Answers requests until the client closes `stream`.
     fn serve(&self, stream: UnixStream) -> Result<()> {
         let mut reader = BufReader::new(stream.try_clone()?);
         // `serde_json::to_writer` writes every brace, key and comma apart: thousands of
@@ -503,7 +498,6 @@ fn save_version_reply(history: &SharedHistory, request: PathRequest) -> Reply {
     }))
 }
 
-/// `content` is off for a source when `names_only` is set or the source turns it off.
 fn indexed_roots() -> Vec<IndexedRoot> {
     let names_only = settings::names_only();
     sources::configured()

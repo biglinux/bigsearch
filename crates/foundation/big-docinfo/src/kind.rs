@@ -241,12 +241,10 @@ pub fn by_rules(text: &str) -> Option<(&'static str, &'static str)> {
     })
 }
 
-/// Whether a normalized line names some kind ("Ofício nº 027/2026" does).
 pub fn names_a_kind(normalized: &str) -> bool {
     COMBINED.is_match(normalized)
 }
 
-/// Whether a normalized line opens with a kind ("real decreto 105 2025 de…").
 pub fn opens_with_kind(normalized: &str) -> bool {
     COMBINED.find(normalized).is_some_and(|m| m.start() == 0)
 }

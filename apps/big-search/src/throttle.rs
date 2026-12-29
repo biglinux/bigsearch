@@ -154,19 +154,13 @@ struct IdleCgroup {
 
 static IDLE_CGROUP: std::sync::OnceLock<IdleCgroup> = std::sync::OnceLock::new();
 
-/// Makes the indexer a cgroup of its own that runs on CPU time the query threads leave.
-/// `cpu.idle` ranks a group only against its siblings: against other programs the unit,
-/// indexing included, competes at its own CPU weight. Returns how, for the log; `None`
-/// leaves every thread where it is.
+/// Makes the indexer a cgroup of its own, `main/index`, that runs on CPU time the query
+/// threads in `main` leave: by `cpu.idle` (Linux 5.15), or the lowest weight on older
+/// kernels. Returns how, for the log; `None` leaves every thread where it is.
 ///
-/// Only under systemd delegation: `Delegate=cpu` and `DelegateSubgroup=main` put the
-/// service in `<unit>.service/main`, a group made for it alone, which reads `/main`
-/// under `ProtectControlGroups=private`. Started any other way, its cgroup belongs to
-/// another program.
-///
-/// cgroup v2's threaded mode lets the threads of one process sit in different groups:
-/// `main` keeps the query threads, and `main/index` gets `cpu.idle` (Linux 5.15), or
-/// the lowest weight on older kernels.
+/// Only under systemd delegation (`Delegate=cpu`, `DelegateSubgroup=main`), which makes
+/// a group for the service alone: started any other way, its cgroup belongs to another
+/// program.
 pub fn prepare_idle_cgroup() -> Option<&'static str> {
     let own = delegated_cgroup()?;
     let unit = own.parent()?;
@@ -258,10 +252,8 @@ pub fn release_idle_memory() {
     }
 }
 
-/// Where systemd mounts the cgroup v2 hierarchy.
 pub const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 
-/// This process's cgroup v2 directory, from the `0::` line of `/proc/self/cgroup`.
 pub(crate) fn own_cgroup_dir() -> Option<std::path::PathBuf> {
     let text = std::fs::read_to_string("/proc/self/cgroup").ok()?;
     let relative = text.lines().find_map(|line| line.strip_prefix("0::"))?;

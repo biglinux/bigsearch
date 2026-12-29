@@ -161,7 +161,6 @@ fn run() -> Result<()> {
     }
 }
 
-/// Settles the log, the data folder's privacy and where SQLite spills.
 fn prepare_data_dir() {
     // tantivy logs every segment it maps at info.
     env_logger::Builder::from_env(
@@ -238,7 +237,6 @@ fn daemon_client() -> Result<Client> {
     Ok(Client::new(socket))
 }
 
-/// What to tell the person when the service did not do what a command asked.
 fn daemon_error(error: ClientError) -> anyhow::Error {
     use std::io::ErrorKind::{ConnectionRefused, NotFound};
     match error {
@@ -548,7 +546,6 @@ fn cmd_search(tokens: &[String], mode: Mode) -> Result<()> {
     Ok(())
 }
 
-/// Says on stderr what a search left out.
 fn print_search_notes(words: &str, outcome: &big_indexd_client::QueryOutcome, content_off: bool) {
     if words.chars().nth(MAX_QUERY_CHARS).is_some() {
         print_note(&format!(

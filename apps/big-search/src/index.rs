@@ -323,14 +323,12 @@ fn is_non_empty_dir(dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Deletes the name index in `dir` and creates an empty one.
 pub(crate) fn recreate_on_disk(dir: &Path) -> Result<Index> {
     let index = recreate(dir, build_name_schema)?;
     register_name_tokenizer(&index);
     Ok(index)
 }
 
-/// Deletes the content index in `dir` and creates an empty one.
 pub fn recreate_content_on_disk(dir: &Path) -> Result<Index> {
     let index = recreate(dir, build_content_schema)?;
     register_body_tokenizer(&index);
@@ -341,7 +339,6 @@ pub fn is_content_state_synced(dir: &Path) -> bool {
     content_state_sync_marker(dir).exists()
 }
 
-/// Records that the content rows match the content index in `dir`.
 pub fn mark_content_state_synced(dir: &Path) -> Result<()> {
     let marker = content_state_sync_marker(dir);
     if marker.exists() {
@@ -371,7 +368,6 @@ pub(crate) fn mark_unreferenced_pruned(dir: &Path) -> Result<()> {
         .with_context(|| format!("write unreferenced-prune marker {}", dir.display()))
 }
 
-/// The documents left without a content row must be swept again.
 pub(crate) fn clear_unreferenced_pruned(dir: &Path) {
     let _ = std::fs::remove_file(unreferenced_prune_marker(dir));
 }

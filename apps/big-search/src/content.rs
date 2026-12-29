@@ -26,9 +26,8 @@ pub(crate) struct PendingContentBatch {
     pub deferred: Vec<PathBuf>,
     /// Time until the earliest deferred file leaves its cooldown.
     pub retry_in: Option<Duration>,
-    /// Catalogue entries `(path, mtime, size)` with nothing to extract. The caller
-    /// records them with [`record_skipped_candidates`], or every pass would list them
-    /// again.
+    /// Catalogue entries `(path, mtime, size)` with nothing to extract, for
+    /// [`record_skipped_candidates`]: without a row, every pass would list them again.
     pub non_candidates: Vec<(PathBuf, i64, u64)>,
 }
 
@@ -69,11 +68,9 @@ pub(crate) fn record_skipped_candidates(entries: &[(PathBuf, i64, u64)]) -> Resu
 pub(crate) type CatalogCursor = Option<String>;
 
 /// Deletes the documents whose path the name catalogue does not have, and returns how
-/// many went. It walks every live document, so it is a repair at the start.
-///
-/// [`prune_orphaned_content`] finds documents by their content rows, which
-/// [`clear_content_state`] drops while the documents stay: without this, they would
-/// answer searches for files that are gone.
+/// many went: those [`clear_content_state`] left without the row
+/// [`prune_orphaned_content`] finds a document by. It walks every live document, so it
+/// is a repair at the start.
 pub fn prune_unreferenced_content_docs(index: &Index) -> Result<usize> {
     let index_dir = crate::paths::content_index_dir();
     if crate::index::is_unreferenced_pruned(&index_dir) {
@@ -114,12 +111,10 @@ const ORPHAN_PRUNE_BATCH: usize = 2048;
 /// the watcher. The prune at a start has none.
 pub(crate) const ORPHAN_PRUNE_STEADY_LIMIT: usize = 8192;
 
-/// Drops the content documents and rows of paths missing from the catalogue, `limit` of
-/// them at most. Returns how many went and whether more remain.
-///
-/// A document is deleted before its row. A crash in between leaves a row that the next
-/// run deletes again; the reverse order would leave a document with nothing to find it
-/// by, answering searches until a rebuild.
+/// Drops the content documents and rows of paths missing from the catalogue, at most
+/// `limit`; returns how many went and whether more remain. A document goes before its
+/// row: a crash in between leaves a row that the next run deletes again, and the
+/// reverse order a document that answers searches until a rebuild.
 pub fn prune_orphaned_content(index: &Index, limit: usize) -> Result<(usize, bool)> {
     const FLUSH_EVERY: usize = 16 * ORPHAN_PRUNE_BATCH;
 
@@ -187,7 +182,6 @@ pub(crate) fn default_workers() -> usize {
     )
 }
 
-/// `requested` wins over the default, up to 4.
 fn pool_width(cores: usize, low_memory: bool, requested: Option<&str>) -> usize {
     let default = if low_memory || cores <= 2 { 1 } else { 2 };
     requested
@@ -371,8 +365,7 @@ fn extract_body(path: &Path) -> Option<String> {
     })
 }
 
-/// Applies the workers' results and records each file in the content state; returns how
-/// many bodies were indexed.
+/// Returns how many bodies were indexed.
 fn write_content_results(
     writer: &mut IndexWriter,
     f: &ContentFields,
@@ -503,8 +496,7 @@ pub(crate) fn prune_gone_paths(
         removed += 1;
     }
     if removed > 0 {
-        // Documents first: a row persisted before its document's deletion commits would
-        // leave the document with nothing to find it by.
+        // Documents first, as in [`prune_orphaned_content`].
         writer.commit().context("commit gone content prune")?;
         content_state.persist()?;
     }
@@ -548,7 +540,7 @@ const REREAD_EXTENSIONS: [&str; 13] = [
     "xlsx",
 ];
 
-/// Marks stale the documents read under an older [`READERS_VERSION`]. Each keeps
+/// Marks stale the documents read under an older `READERS_VERSION`. Each keeps
 /// answering searches with the text it has until it is read again.
 pub fn mark_older_readings_stale() -> Result<()> {
     const PAGE: usize = 2048;
@@ -723,10 +715,9 @@ impl CatalogSelection {
     /// where the next one must continue.
     fn take(&mut self, path: PathBuf, mtime: i64, size: u64) -> bool {
         let path_key = path.to_string_lossy().into_owned();
-        // A vanished file gets its row here; without one, every later pass lists it
-        // again. The catalogue holds every file type: a folder's mtime moves with its
-        // entries, and opening a FIFO would block the worker, so neither goes to
-        // extraction.
+        // A vanished file gets its row here, or every later pass would list it again. A
+        // folder's mtime moves with its entries, and opening a FIFO would block the
+        // worker, so neither goes to extraction.
         let settled = match std::fs::symlink_metadata(&path) {
             Ok(md) => !md.is_file(),
             Err(e) if matches!(e.kind(), NotFound | NotADirectory) && !self.is_offline(&path) => {
@@ -765,7 +756,6 @@ impl CatalogSelection {
             || (!self.files.is_empty()
                 && self.estimated_bytes.saturating_add(estimated) > self.byte_limit)
         {
-            // The cursor stays before this entry, for the next batch to take it.
             self.has_more = true;
             return false;
         }

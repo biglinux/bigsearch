@@ -29,8 +29,6 @@ use names::{count_names, indexed_mime};
 
 pub use big_indexd_client::{EntryKind, Filter, Hit, MatchKind, Mode, Page, QueryOutcome};
 
-// The ceiling bounds the candidates, and so the `stat` calls, of one request. It also
-// caps `QueryOutcome::total`, so clients can tell an exact count from a floor.
 use big_indexd_client::{CANDIDATE_CEILING, MAX_QUERY_CHARS};
 
 pub struct QueryIndexes<'a> {
@@ -294,7 +292,6 @@ fn keep_type_matches(
     }
 }
 
-/// Reads the metadata of each hit.
 fn keep_stat_matches(kept: &mut Vec<Hit>, filter: &Filter) {
     if filter.mtime.is_some() || filter.size.is_some() {
         kept.retain(|h| {

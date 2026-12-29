@@ -156,7 +156,6 @@ fn is_name_separator(c: char) -> bool {
         )
 }
 
-/// Registers [`BODY`] and [`BODY_QUERY`].
 pub(crate) fn register_body_tokenizer(index: &Index) {
     for (name, unigrams) in [(BODY, true), (BODY_QUERY, false)] {
         index.tokenizers().register(

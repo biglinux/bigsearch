@@ -67,7 +67,6 @@ fn pressure_delay(memory: Option<Pressure>, io: Option<Pressure>) -> Duration {
     }
 }
 
-/// How contended the machine is, for background extraction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Load {
     Calm,
@@ -76,7 +75,6 @@ pub enum Load {
     Heavy,
 }
 
-/// What the machine looked like over the last backfill cycle.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Signals {
     /// I/O stall of this service's own tasks (cgroup PSI, `some avg10`).
@@ -90,7 +88,6 @@ struct Signals {
     /// hardware threads (SMT); see [`topology`].
     cores: f64,
     smt: bool,
-    /// Extraction workers that will run at once.
     workers: f64,
     on_battery: bool,
 }

@@ -238,7 +238,6 @@ fn pick(vecs: &[Sparse], centroid: &[f64], sents: &[String]) -> Option<String> {
     (!shown.is_empty()).then(|| shown.join(" "))
 }
 
-/// Dot product of two term-sorted sparse rows.
 fn dot(a: &Sparse, b: &Sparse) -> f64 {
     let (mut i, mut j, mut sum) = (0, 0, 0.0);
     while i < a.len() && j < b.len() {

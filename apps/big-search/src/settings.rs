@@ -154,7 +154,6 @@ fn cgroup_limit_bytes(text: &str) -> Option<u64> {
     text.trim().parse().ok()
 }
 
-/// The most text kept of one file.
 pub fn extract_max_bytes() -> usize {
     let configured_mb = configured_extract_max_mb();
     let mb = if configured_mb > 0 {

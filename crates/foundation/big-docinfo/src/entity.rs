@@ -92,7 +92,6 @@ static COPYRIGHT: LazyLock<Regex> = LazyLock::new(|| {
 /// ("2.1 O que são diretórios" heads a chapter file and stays a title.)
 static SECTION_NUMBER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?:[A-Z]\d?|[IVX]+)\s*[-–.)]\s").expect("valid"));
-/// An author's affiliation: "From the Department of Laboratory Medicine…".
 static AFFILIATION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(?:from the )?(?:department|division) of\b|^(?:departamento|divis[aã]o) de\b")
         .expect("valid")
@@ -158,7 +157,6 @@ static TRANSLATION_BANNER: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid")
 });
 
-/// Only the opening of a document is read for its entity and title.
 const HEAD_CHARS: usize = 20_000;
 
 pub fn main_entity(text: &str, kind: Option<&str>) -> Option<String> {
@@ -199,7 +197,6 @@ pub fn main_entity(text: &str, kind: Option<&str>) -> Option<String> {
     None
 }
 
-/// What `line` names after the label of a company, a party or a sender.
 fn labeled_party(line: &str) -> Option<&str> {
     let value = |label: &Regex| Some(label.captures(line)?.get(1)?.as_str());
     let ends = [' ', '.', ',', ';'];
@@ -301,8 +298,6 @@ pub fn title(text: &str, prominent: &[String]) -> Option<String> {
     Some(title)
 }
 
-/// The first line set in large type past labels and banners, when it reads as
-/// a title.
 fn prominent_title(prominent: &[String]) -> Option<&str> {
     prominent
         .iter()
@@ -367,7 +362,6 @@ fn continuation<'a>(lines: &[&'a str], at: usize) -> Option<&'a str> {
         .then_some(*next)
 }
 
-/// The sections of a paper or poster, in the languages read here.
 const SECTION_WORDS: &[&str] = &[
     "population",
     "patients",
@@ -538,13 +532,13 @@ fn is_above_title(line: &str) -> bool {
         || is_letter_spaced(line)
 }
 
-/// Authors with their affiliation numbers: "Manoj Verma1Swati Pandey2, Bina Gidwani3".
+/// Authors with their affiliation numbers: "Ana Souza1Rui Lima2, Eva Reis3".
 fn is_author_line(line: &str) -> bool {
     line.split_whitespace()
         .filter(|word| {
             let mut chars = word.chars();
             chars.next().is_some_and(char::is_uppercase) && {
-                // "Verma1Swati", "Dargaud,1,2": a name, then its affiliation number.
+                // "Souza1Rui", "Souza,1,2": a name, then its affiliation number.
                 let rest: String = chars.collect();
                 let rest = rest.replacen(',', "", 1);
                 rest.find(|c: char| c.is_ascii_digit())
@@ -597,12 +591,11 @@ fn looks_like_title(line: &str, at_top: bool) -> bool {
         && line.chars().count() <= if at_top { 200 } else { 120 }
         && letters * 2 >= visible.len()
         && !line.ends_with([',', ';', ':'])
-        // ":BRUNO…" is the value of a field whose label is the line above
+        // ":ANA…" is the value of a field whose label is the line above
         && !line.starts_with(['[', '(', '{', '<', '.', '…', '•', '▪', '◦', '-', '–', '*', ':'])
         && !line.contains(" = ")
         && !COPYRIGHT.is_match(line)
         && !is_author_line(line)
-        // a long line has to read as a title from its first letter
         && (word_count(line) <= 15 || line.starts_with(char::is_uppercase))
         // "Nome: Maria" is a field; "Consultative hematology 1: perioperative
         // management concepts" a title and its subtitle.
@@ -620,7 +613,6 @@ fn looks_like_title(line: &str, at_top: bool) -> bool {
         && !TRANSLATION_BANNER.is_match(line)
 }
 
-/// A long line cut mid-sentence: many words and no closing punctuation.
 fn is_wrapped_prose(line: &str) -> bool {
     word_count(line) >= 10 && line.ends_with(char::is_lowercase)
 }

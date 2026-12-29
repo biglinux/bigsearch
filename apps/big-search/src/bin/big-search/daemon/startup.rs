@@ -6,7 +6,6 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 use tantivy::Index;
 
-/// What the startup sync hands to the watcher.
 pub struct StartupSync {
     pub roots: Vec<PathBuf>,
     pub state: catalogue::State,
