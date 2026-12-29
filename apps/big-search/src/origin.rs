@@ -276,7 +276,7 @@ impl OriginWriter {
 
         // The file is at `dst` by now. After a rename nobody registered, its record
         // is under an older name and only its identity finds it.
-        let moved = match select_record(conn, &src_key)? {
+        let moved = match select_by_path(conn, &src_key)? {
             Some(record) => Some(record),
             None => select_by_identity(conn, &dst)?,
         };

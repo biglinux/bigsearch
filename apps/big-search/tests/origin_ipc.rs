@@ -53,6 +53,11 @@ fn register_created_then_query_origin() {
     assert_eq!(reply["origin"], serde_json::Value::Null, "{reply}");
     let reply = ask(&sandbox.sock, &path_cmd("origin", &climbing));
     assert_eq!(reply["code"], "outside_sources", "{reply}");
+    // Nor does a move from that name take the origin of the file inside.
+    let arrived = sandbox.docs.join("arrived.txt");
+    std::fs::write(&arrived, "another file").unwrap();
+    let moved = serde_json::json!({"v": 2, "cmd": "register_move", "src": twin, "dst": arrived});
+    assert_eq!(ask(&sandbox.sock, &moved)["kind"], "ok");
 
     let origin = format!(r#"{{"v":2,"cmd":"origin","path":"{}"}}"#, note_path);
     let origin_reply = send_daemon_request(&sandbox.sock, &origin);
