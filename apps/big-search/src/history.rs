@@ -179,8 +179,9 @@ pub struct History {
     keep_days: u32,
     /// Set when space ran out, cleared by the next successful eviction.
     paused_for_space: bool,
-    /// A version was written since the budget was last enforced. Enforcing it
-    /// sums the whole `versions` table, so housekeeping does it once per turn.
+    /// The store was opened, maybe with a lower budget, or a version was written since
+    /// the budget was last enforced. Enforcing it sums the whole `versions` table, so
+    /// housekeeping does it once per turn.
     budget_unchecked: bool,
     git: GitPolicy,
     /// When this run opened the store, in the nanoseconds [`born`] counts in: a
@@ -209,7 +210,7 @@ impl History {
             keep_versions: settings.keep_versions,
             keep_days: settings.keep_days,
             paused_for_space: false,
-            budget_unchecked: false,
+            budget_unchecked: true,
             git: GitPolicy {
                 skip_repositories: settings.skip_git_repositories,
                 respect_gitignore: settings.respect_gitignore,

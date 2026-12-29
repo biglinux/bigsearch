@@ -733,6 +733,25 @@ fn working_day_kept_by_the_hour() {
     );
 }
 
+/// Four saves within one clock hour.
+#[test]
+fn copy_before_last_save_kept() {
+    let saves = ["10:00", "10:10", "10:20", "10:30"];
+    let (_dir, mut store) = store_with_versions("bs-history-same-hour", &saves);
+    store.keep_versions = 10;
+    let ten = 500_000 * 60 * 60;
+    let conn = store.conn.as_ref().unwrap();
+    for (minutes, object) in (0..).step_by(10).zip(saves) {
+        conn.execute(
+            "UPDATE versions SET saved_at = ?2 WHERE object = ?1",
+            params![object, ten + minutes * 60],
+        )
+        .unwrap();
+    }
+    store.prune_file(1, ten + 30 * 60).unwrap();
+    assert_eq!(kept_objects(&store), ["10:00", "10:20", "10:30"]);
+}
+
 /// Five days in a row, saved from 09:00 to 17:00.
 #[test]
 fn working_days_each_keep_one() {

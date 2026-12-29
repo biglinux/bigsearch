@@ -23,7 +23,8 @@ const NOT_THE_NEWEST: &str = "v.id <> (SELECT id FROM versions
 impl History {
     /// Thin one document's versions by time, then by count: one per clock hour for the
     /// last day, one per day for the last week, then one per week. The hours take at most
-    /// half of the count, or a day of work would push out the days before it.
+    /// half of the count, or a day of work would push out the days before it. The newest
+    /// version is the live file's: it counts, but leaves its hour to the one before it.
     pub(super) fn prune_file(&self, file_id: i64, now: i64) -> Result<()> {
         let Some(conn) = &self.conn else {
             return Ok(());
@@ -75,9 +76,11 @@ impl History {
                         || is_the_undo
                         || (!too_many && !seen_buckets.contains(&bucket))))
             {
-                seen_buckets.push(bucket);
-                if ends_its_day {
-                    seen_buckets.push(day_bucket(saved_at));
+                if !newest {
+                    seen_buckets.push(bucket);
+                    if ends_its_day {
+                        seen_buckets.push(day_bucket(saved_at));
+                    }
                 }
                 kept_hours += u32::from(is_an_hour);
                 kept += 1;
@@ -188,8 +191,8 @@ impl History {
         Ok(chosen)
     }
 
-    /// Remove versions, objects first: a crash in between leaves rows that
-    /// [`Self::sweep_orphans`] removes.
+    /// Remove versions, objects first. [`Self::sweep_orphans`] removes what a crash in
+    /// between or an object that could not be deleted leaves.
     pub(super) fn drop_versions(&self, versions: &[(i64, String)]) -> Result<()> {
         let Some(conn) = &self.conn else {
             return Ok(());

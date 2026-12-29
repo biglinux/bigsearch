@@ -187,14 +187,11 @@ fn rename_carries_the_history(history: &SharedHistory, home: &Path, document: &P
         !after_rename.is_empty(),
         "the history did not follow the renamed document: {after_rename:?}"
     );
-    // Two saves within an hour share a slot, so thinning dropped the middle state
-    // and kept the first.
-    assert_eq!(after_rename.len(), 1, "{after_rename:?}");
-    let first = after_rename.last().expect("the oldest version");
-    assert_eq!(
-        std::fs::read_to_string(&first.object).expect("read"),
-        "versão A"
-    );
+    let texts: Vec<String> = after_rename
+        .iter()
+        .map(|version| std::fs::read_to_string(&version.object).expect("read"))
+        .collect();
+    assert_eq!(texts, ["versão B", "versão A"]);
     renamed
 }
 
@@ -502,7 +499,7 @@ fn renamed_link_lists_last_to_leave(history: &SharedHistory, home: &Path) {
 /// The versions behind the link belong to no file that takes its place.
 fn file_in_place_of_link(history: &SharedHistory, home: &Path) {
     let docs = home.join("Documentos");
-    for (name, renamed) in [("troca", false), ("troca-renomeada", true)] {
+    for (name, renamed) in [("trocada", false), ("troca-renomeada", true)] {
         let folder = docs.join(name);
         moved_to_another_disk(history, &folder);
         std::os::unix::fs::symlink(home.join("unplugged"), &folder).expect("link");
