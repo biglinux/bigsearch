@@ -44,7 +44,7 @@ pub(super) fn ranked_names(
     let searcher = reader.searcher();
     let index = searcher.index();
     let f = fields(index)?;
-    let words = crate::index::name_words(q);
+    let words = crate::analysis::name_words(q);
     if words.is_empty() {
         return Ok(Vec::new());
     }
@@ -151,7 +151,7 @@ fn newest_first_on_ties(
 ///
 /// Each word is matched on its own, so a name holds all of them in any order
 /// (`raio bruno` finds `Raio-X Bruno ….pdf`). The grams are cut from the same
-/// text the field indexes (`index::name_text`), spaces at word edges included.
+/// text the field indexes (`analysis::name_text`), spaces at word edges included.
 /// Should clauses rank, they never widen: an exact name, then words that
 /// start or end where the query does, are lifted above the rest, so they are
 /// among the candidates even when only a page of them is read.
@@ -225,7 +225,7 @@ pub(super) fn count_names(
 ) -> Result<usize> {
     let searcher = reader.searcher();
     let f = fields(searcher.index())?;
-    match name_query(&f, &crate::index::name_words(q), filter) {
+    match name_query(&f, &crate::analysis::name_words(q), filter) {
         Some(query) => count_capped(&searcher, &query, cap),
         None => Ok(0),
     }
@@ -258,7 +258,7 @@ pub(super) struct NameMatch {
 /// `None` when the name does not hold every query word the way it must: a
 /// short word as a word of its own, a longer one anywhere.
 pub(super) fn name_match(name: &str, words: &[String]) -> Option<NameMatch> {
-    let text = crate::index::name_text(name);
+    let text = crate::analysis::name_text(name);
     let name_words: Vec<&str> = text.split(' ').filter(|w| !w.is_empty()).collect();
     let mut quality = 0;
     for word in words {
@@ -277,7 +277,7 @@ pub(super) fn name_match(name: &str, words: &[String]) -> Option<NameMatch> {
     Some(NameMatch {
         // The key the index stores for the name, so a hit ranks as whole
         // exactly when the stem query would find it.
-        whole_name: crate::index::stem_key(name) == words.join(" "),
+        whole_name: crate::analysis::stem_key(name) == words.join(" "),
         words: quality,
     })
 }

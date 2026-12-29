@@ -10,12 +10,14 @@
 //!   they are checked against, and how the two are brought back in line.
 //! - `content`, `extract`, `meta`, `mime`, `regular_file`: reading what files say.
 //! - `fold`: the one form names, pages and content words are compared in.
-//! - `cjk_tokenizer`, `simplified_chinese`: indexing scripts written without spaces.
+//! - `analysis`, `cjk_tokenizer`, `simplified_chinese`: the terms names and text are
+//!   cut into, scripts written without spaces included.
 //! - `query`, `ipc`: answering searches, in-process and over the socket.
 //! - `origin`, `browser_downloads`, `history`: where a file came from and its
 //!   earlier versions.
 //! - `daemon_status`: what the running service says it is doing.
 //! - `throttle`: staying out of the person's way.
+mod analysis;
 pub mod browser_downloads;
 pub mod catalogue;
 pub mod cjk_tokenizer;

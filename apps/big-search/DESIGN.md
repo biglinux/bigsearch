@@ -84,7 +84,8 @@ A query never waits for extraction, and indexing yields the CPU to queries
 | `content.rs` | the background content pass |
 | `regular_file.rs`, `mime.rs`, `meta.rs` | opening, media type and metadata of an untrusted file |
 | `extract.rs`, `extract/` | its text, a module per format, and the lines it sets as its title; `external.rs` runs `pdftotext` and `antiword` |
-| `index.rs`, `nosync_dir.rs`, `cjk_tokenizer.rs` | the two tantivy indexes, their analyzers and directory |
+| `index.rs`, `nosync_dir.rs` | the two tantivy indexes and their directory |
+| `analysis.rs`, `cjk_tokenizer.rs` | the terms names and text are cut into |
 | `fold.rs`, `simplified_chinese.rs` | case and script folding; Traditional to Simplified Chinese |
 | `query.rs` | name, content and combined search, ranking, page lookup |
 | `catalogue.rs` | the `path -> (mtime, size)` catalogue |
@@ -177,7 +178,7 @@ tantivy.
 
 ### Name search
 
-Names are folded once, before the grams (`index::name_text` over
+Names are folded once, before the grams (`analysis::name_text` over
 `fold::fold_lower`: precomposed or decomposed accents, Latin through
 tantivy's `AsciiFoldingFilter`, ё to е, Greek tonos and final sigma, separators
 as spaces and a space at each end). The post-filter reads the same text, so
@@ -262,15 +263,15 @@ nearly all of it, is not copied. On a translation-catalog test in 13 languages
 this finds 100 % of Korean NFD documents (0 % without), and of Japanese NFD and
 halfwidth documents (79 % and 37 % without), with no other result changed.
 
-Content words are folded at index time like names (`index::ScriptFold` over
+Content words are folded at index time like names (`analysis::ScriptFold` over
 `fold::fold_script_into`, then ASCII folding): combining marks, ё, Greek
 accents and final sigma, Arabic hamza alef, alef maqsura and Persian yeh,
 Persian kaf, ta marbuta as heh, vowel signs, tatweel and the article. The
 tokenizer keeps combining marks inside a word, so a decomposed accent does not
 split it. Folding at index time means a change to the fold re-indexes content:
-the analyzer's name changes with what it emits (`index::BODY`, `index::NGRAM`),
+the analyzer's name changes with what it emits (`analysis::BODY`, `analysis::NGRAM`),
 so the on-disk schema differs and the index rebuilds; 88,055 documents took
-about 13 minutes on the notebook, part of it under heavy load. `index::BODY`
+about 13 minutes on the notebook, part of it under heavy load. `analysis::BODY`
 also changes when extraction does, since a file read once is not read again
 until it changes. A 42-query test
 in 12 languages finds 41 with folding and the Chinese table below, against 23
@@ -281,7 +282,7 @@ CJK, Thai, Lao, Khmer and Myanmar text is written without spaces between words,
 so a word tokenizer would index a sentence as one token. The index holds every
 character of such a run alone as well as its overlapping bigrams, in content
 (`CjkFriendlyTokenizer { unigrams: true }`) and in names (`index::NameGrams`).
-Queries of two characters or more ask for bigrams only (`index::BODY_QUERY`).
+Queries of two characters or more ask for bigrams only (`analysis::BODY_QUERY`).
 Indexing single characters finds every document holding a typed character; the
 alternative, expanding one typed character to the indexed bigrams it begins
 under a cap, found all of them for only 35 to 65 % of queries, and none for a

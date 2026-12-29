@@ -1,36 +1,6 @@
 use super::*;
 use tantivy::schema::FieldType;
 
-fn grams(text: &str) -> Vec<String> {
-    let mut tokenizer = NameGrams;
-    let mut stream = tokenizer.token_stream(text);
-    let mut out = Vec::new();
-    while stream.advance() {
-        out.push(stream.token().text.clone());
-    }
-    out
-}
-
-/// The name grams are tantivy's 2- and 3-grams, plus each CJK character.
-#[test]
-fn name_grams_add_cjk_characters() {
-    for text in [" relatorio final ", " go ", " a ", "", " ab"] {
-        let mut ngram = tantivy::tokenizer::NgramTokenizer::all_ngrams(2, 3).unwrap();
-        let mut stream = ngram.token_stream(text);
-        let mut expected = Vec::new();
-        while stream.advance() {
-            expected.push(stream.token().text.clone());
-        }
-        assert_eq!(grams(text), expected, "for {text:?}");
-    }
-    assert_eq!(
-        grams(" 报告 x"),
-        [
-            " 报", " 报告", "报", "报告", "报告 ", "告", "告 ", "告 x", " x"
-        ]
-    );
-}
-
 #[test]
 fn compacts_after_a_tenth_changes() {
     assert!(!worth_compacting(&[]));

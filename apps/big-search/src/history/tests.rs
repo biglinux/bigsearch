@@ -1,5 +1,6 @@
 use super::disk::filesystem_id;
 use super::shared_history::identity_at;
+use super::store::{BEHIND_LINK, follow_renames};
 use super::*;
 
 pub(super) fn store_with(conn: Connection, dir: &Path) -> History {

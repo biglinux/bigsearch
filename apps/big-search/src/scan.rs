@@ -57,8 +57,8 @@ pub(crate) fn add_name_only(
         };
         let mut document = TantivyDocument::default();
         document.add_text(f.path, path.to_string_lossy());
-        document.add_text(f.name, crate::index::name_text(name));
-        document.add_text(f.stem, crate::index::stem_key(name));
+        document.add_text(f.name, crate::analysis::name_text(name));
+        document.add_text(f.stem, crate::analysis::stem_key(name));
         document.add_text(f.source, crate::sources::name_of(path));
         // The root holds everything: a term for it would only cost postings.
         for dir in path

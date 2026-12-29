@@ -1,6 +1,7 @@
 //! Content search: words of the query matched against the `body` field.
 use super::{Hit, MatchKind, count_capped, file_name, stored_documents};
-use crate::index::{BODY_QUERY, content_fields};
+use crate::analysis::BODY_QUERY;
+use crate::index::content_fields;
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::path::Path;
@@ -161,10 +162,10 @@ fn word_query(
         forms.extend(words_beginning(searcher, field, word, |rest| {
             !rest.is_empty()
         })?);
-        // Indexed Arabic words lost their article (`index::ScriptFold`), which
+        // Indexed Arabic words lost their article (`analysis::ScriptFold`), which
         // a word still being typed keeps: "الات" is on its way to "الاتصال",
         // indexed as "اتصال".
-        if let Some(rest) = crate::index::ARABIC_ARTICLES
+        if let Some(rest) = crate::analysis::ARABIC_ARTICLES
             .iter()
             .find_map(|article| word.strip_prefix(article))
             .filter(|rest| rest.chars().count() >= 2)
