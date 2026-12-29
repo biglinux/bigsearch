@@ -4,14 +4,15 @@
 //! Markup is matched by bytes with ASCII case ignored. Every byte looked for is ASCII,
 //! so each position found is a char boundary.
 
-/// The text of the first `<tag>` element, on one line.
-pub(super) fn html_element(html: &str, tag: &str) -> Option<String> {
+/// The text of the first `name` element, on one line.
+pub(super) fn html_element(html: &str, name: &str) -> Option<String> {
     let bytes = html.as_bytes();
-    let open = find_ignore_ascii_case(bytes, format!("<{tag}").as_bytes())?;
+    let open =
+        memchr::memchr_iter(b'<', bytes).find(|&at| is_named(&bytes[at + 1..], name.as_bytes()))?;
     let start = open + memchr::memchr(b'>', &bytes[open..])? + 1;
-    let end = start + find_ignore_ascii_case(&bytes[start..], format!("</{tag}").as_bytes())?;
+    let end = start + content_length(&bytes[start..], name.as_bytes())?;
     let content = &html[start..end];
-    let text = if tag == "title" {
+    let text = if name == "title" {
         decode_entities(content.to_owned())
     } else {
         html_text(content)
@@ -78,13 +79,30 @@ const BLOCK_TAG_OPENINGS: &[&[u8]] = &[
     b"<p", b"</p", b"<br", b"<div", b"</div", b"<h", b"</h", b"<li", b"<tr", b"<title", b"</title",
 ];
 
-/// Elements whose content is not text, by lowercase opening and closing prefix.
-const SKIPPED_ELEMENTS: [(&[u8], &[u8]); 2] = [(b"<script", b"</script"), (b"<style", b"</style")];
+/// Elements whose content is not text.
+const SKIPPED_ELEMENTS: [&[u8]; 2] = [b"script", b"style"];
 
-/// Elements whose content holds no markup, by lowercase opening (cut to the eight bytes
-/// compared) and closing prefix.
-const PLAIN_TEXT_ELEMENTS: [(&[u8], &[u8]); 2] =
-    [(b"<title", b"</title"), (b"<textare", b"</textarea")];
+/// Elements whose content is text up to their closing tag, whatever markup it names.
+const PLAIN_TEXT_ELEMENTS: [&[u8]; 2] = [b"title", b"textarea"];
+
+/// Whether `tag`, what follows a `<` or `</`, is of the element `name`: `title-bar` is
+/// another element than `title`.
+fn is_named(tag: &[u8], name: &[u8]) -> bool {
+    tag.get(..name.len())
+        .is_some_and(|found| found.eq_ignore_ascii_case(name))
+        && tag
+            .get(name.len())
+            .is_none_or(|&next| next.is_ascii_whitespace() || matches!(next, b'/' | b'>'))
+}
+
+/// How far `bytes` go before the closing tag of the element `name`.
+fn content_length(bytes: &[u8], name: &[u8]) -> Option<usize> {
+    memchr::memchr_iter(b'<', bytes).find(|&at| {
+        bytes[at + 1..]
+            .strip_prefix(b"/")
+            .is_some_and(|tag| is_named(tag, name))
+    })
+}
 
 /// Past the `-->` or `--!>` of the comment opened at `open`, whose dashes `<!--` may
 /// share; the end of the page when nothing closes it.
@@ -143,12 +161,13 @@ pub fn html_text(html: &str) -> String {
         head[..head_len].copy_from_slice(&tag[..head_len]);
         head.make_ascii_lowercase();
         // An unclosed script or style runs to the end, as in a browser.
-        let skip_to = SKIPPED_ELEMENTS.iter().find_map(|&(opening, closing)| {
-            head.starts_with(opening).then(|| {
-                find_ignore_ascii_case(&bytes[tag_end..], closing)
-                    .map_or(html.len(), |i| tag_end + i)
-            })
-        });
+        let skip_to = SKIPPED_ELEMENTS
+            .iter()
+            .find(|name| is_named(&tag[1..], name))
+            .map(|name| {
+                content_length(&bytes[tag_end..], name)
+                    .map_or(html.len(), |length| tag_end + length)
+            });
         let block = BLOCK_TAG_OPENINGS
             .iter()
             .any(|opening| head.starts_with(opening));
@@ -159,12 +178,12 @@ pub fn html_text(html: &str) -> String {
             out.push(' ');
         }
         at = skip_to.unwrap_or(tag_end);
-        for (&(opening, closing), unclosed) in PLAIN_TEXT_ELEMENTS.iter().zip(&mut plain_unclosed) {
+        for (name, unclosed) in PLAIN_TEXT_ELEMENTS.iter().zip(&mut plain_unclosed) {
             // XHTML closes an empty one in its own tag.
-            if *unclosed || !head.starts_with(opening) || tag.ends_with(b"/>") {
+            if *unclosed || !is_named(&tag[1..], name) || tag.ends_with(b"/>") {
                 continue;
             }
-            match find_ignore_ascii_case(&bytes[tag_end..], closing) {
+            match content_length(&bytes[tag_end..], name) {
                 Some(length) => {
                     at = tag_end + length;
                     out.push_str(&html[tag_end..at]);

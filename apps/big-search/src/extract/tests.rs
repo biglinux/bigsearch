@@ -106,6 +106,9 @@ fn html_comments_dropped_text_kept() {
             "\nThe <style> element\n\nbody",
         ),
         ("<title>never closed<p>a<title>b", "\nnever closed\na\nb"),
+        ("<title>a</title-x> b</TITLE >c", "\na</title-x> b\nc"),
+        ("<title-bar><script>x</script>a</title-bar>b", "\n a\nb"),
+        ("<styled-box>a</styled-box>b", " a b"),
         ("<title/>a<!-- note -->b", "\nab"),
         (
             "&#0;&#xD800;&#x110000;&#99999999999;",
