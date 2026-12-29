@@ -685,3 +685,51 @@ fn only_the_name_namespace_lists_changes() {
 
     assert!(changes.set.is_empty());
 }
+
+/// A start counts the names and reads no content row: only the check finds these.
+#[test]
+fn damaged_content_rows_are_replaced() {
+    use std::os::unix::fs::FileExt;
+    let dir = crate::test_env::scratch_dir("bs-state-damaged");
+    let file = dir.join("state.sqlite");
+    for (namespace, rows) in [(CONTENT_NAMESPACE, 2000), (NAME_NAMESPACE, 1)] {
+        let mut state = State::open(&file, namespace).unwrap();
+        for n in 0..rows {
+            state.set(
+                Path::new(&format!("/x/a folder of many files/{n}.txt")),
+                1,
+                1,
+            );
+        }
+        state.persist().unwrap();
+    }
+    let damaged_page: u32 = {
+        let state = State::open(&file, NAME_NAMESPACE).unwrap();
+        state.check().unwrap();
+        state
+            .conn
+            .query_row(
+                "SELECT pageno FROM dbstat WHERE name = 'file_state' AND pagetype = 'leaf' LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .write_all_at(&[b'x'; 4096], u64::from(damaged_page - 1) * 4096)
+        .unwrap();
+
+    let state = State::open(&file, NAME_NAMESPACE).unwrap();
+    assert_eq!(state.len().unwrap(), 1);
+    assert!(is_damage(&state.check().unwrap_err()));
+    drop(state);
+    let aside = set_aside(&file).unwrap();
+    assert!(aside.exists() && !file.exists());
+    assert_eq!(
+        State::open(&file, NAME_NAMESPACE).unwrap().len().unwrap(),
+        0
+    );
+}

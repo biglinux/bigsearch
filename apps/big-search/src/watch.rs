@@ -32,7 +32,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime};
 use tantivy::{Index, IndexWriter};
 use watches::{Watches, epoch_secs};
-pub use watches::{fingerprint, forget_saved_run, saved_run_started};
+pub use watches::{fingerprint, forget_saved_run, run_is_recorded, saved_run_started};
 
 const DEBOUNCE: Duration = Duration::from_millis(250);
 /// How often an idle watcher offers the versions worker another catalogue page.
@@ -513,7 +513,7 @@ impl WatchLoop<'_> {
                     anyhow::bail!("every sender of the watcher's messages is gone")
                 }
                 Err(RecvTimeoutError::Timeout) if settle_wait.is_some() => {}
-                Err(RecvTimeoutError::Timeout) if backfill => self.idle_backfill_turn(),
+                Err(RecvTimeoutError::Timeout) if backfill => self.idle_backfill_turn()?,
                 Err(RecvTimeoutError::Timeout) if history_page => {
                     self.offer_history_page();
                 }
@@ -531,7 +531,8 @@ impl WatchLoop<'_> {
 
     /// Nothing arrived before the next backfill batch was due: one page of the
     /// versions pass, one content batch, and compaction once a pass is done.
-    fn idle_backfill_turn(&mut self) {
+    /// Only a damaged state database is an error: the next start replaces it.
+    fn idle_backfill_turn(&mut self) -> Result<()> {
         self.content_backfill.snooze_until = None; // slept through the cooldown
         self.content_backfill.next_batch_at = None;
         // One page of the catalogue per idle turn, and only while
@@ -559,6 +560,7 @@ impl WatchLoop<'_> {
                 }
             }
             Ok(_) => self.content_backfill.failures = 0,
+            Err(e) if crate::catalogue::is_damage(&e) => return Err(e),
             Err(e) => {
                 log::error!("content backfill failed: {e:#}");
                 // A writer that failed mid-batch is not trusted for the next one.
@@ -569,6 +571,7 @@ impl WatchLoop<'_> {
         self.runtime
             .activity
             .store(ACTIVITY_IDLE, Ordering::Relaxed);
+        Ok(())
     }
 
     fn handle(&mut self, message: WatchMessage) -> Result<()> {

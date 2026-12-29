@@ -726,25 +726,55 @@ fn unopenable_catalogue_keeps_names() {
     assert_eq!(sandbox.name_hits("first"), 1);
 }
 
-/// Guards: recovery: a damaged state database does not keep the service from
-/// starting: the names are read from the disk again.
+/// The start replaces the database, and the run it records in the new one
+/// spares the next start the walk.
 #[test]
 fn damaged_catalogue_rebuilds_names() {
+    use std::os::unix::fs::FileExt;
     let sandbox = Sandbox::new("bs-restart-damaged");
+    let database = sandbox.data.join("big-search/state.sqlite");
     let daemon = sandbox.start();
     assert!(sandbox.await_idle());
     sandbox.stop(daemon);
-    std::fs::write(sandbox.docs.join("second.txt"), "beta").unwrap();
-    for end in ["-wal", "-shm"] {
-        let _ = std::fs::remove_file(sandbox.data.join(format!("big-search/state.sqlite{end}")));
+    for (damage, added) in [("header", "second"), ("rows", "third")] {
+        std::fs::write(sandbox.docs.join(format!("{added}.txt")), "beta").unwrap();
+        let connection = rusqlite::Connection::open(&database).unwrap();
+        let page_of_rows: u32 = connection
+            .query_row(
+                "SELECT rootpage FROM sqlite_schema WHERE name = 'file_state'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        // The last connection leaves no log behind.
+        connection.close().unwrap();
+        let page = if damage == "header" {
+            0
+        } else {
+            page_of_rows - 1
+        };
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&database)
+            .unwrap()
+            .write_all_at(&[b'x'; 4096], u64::from(page) * 4096)
+            .unwrap();
+        if damage == "rows" {
+            // Met by the walk, which ends this run; the next start checks.
+            let failed = sandbox
+                .command(&["daemon"])
+                .env("BIG_SEARCH_FAILURE_WAIT_MS", "0")
+                .status()
+                .unwrap();
+            assert_eq!(failed.code(), Some(1));
+            let _ = std::fs::remove_file(&sandbox.sock);
+        }
+        let daemon = sandbox.start();
+        assert!(sandbox.await_idle(), "{damage}: the start never finished");
+        assert_eq!(sandbox.name_hits("first"), 1, "{damage}");
+        assert_eq!(sandbox.name_hits(added), 1, "{damage}");
+        assert!(database.with_added_extension("damaged").exists());
+        sandbox.stop(daemon);
+        std::fs::remove_file(database.with_added_extension("damaged")).unwrap();
     }
-    std::fs::write(
-        sandbox.data.join("big-search/state.sqlite"),
-        "x".repeat(8192),
-    )
-    .unwrap();
-    let _daemon = sandbox.start();
-    assert!(sandbox.await_idle());
-    assert_eq!(sandbox.name_hits("first"), 1);
-    assert_eq!(sandbox.name_hits("second"), 1);
 }

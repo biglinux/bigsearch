@@ -667,6 +667,22 @@ impl State {
             .is_ok()
     }
 
+    /// Read every page of the database, the other namespaces' included.
+    ///
+    /// # Errors
+    ///
+    /// The database cannot be read, or is damaged (see [`is_damage`]).
+    pub fn check(&self) -> Result<()> {
+        let verdict: String = self
+            .conn
+            .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+        if verdict != "ok" {
+            let corrupt = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT);
+            return Err(rusqlite::Error::SqliteFailure(corrupt, Some(verdict)).into());
+        }
+        Ok(())
+    }
+
     /// Persist changed rows in one SQLite transaction.
     ///
     /// # Errors
@@ -749,6 +765,44 @@ impl State {
                 .is_some_and(|rest| rest.starts_with('/'))
         })
     }
+}
+
+/// Whether `error` says the state database is damaged or is no database, unlike
+/// one that cannot be reached, as on a full disk.
+pub fn is_damage(error: &anyhow::Error) -> bool {
+    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
+    error.chain().any(|cause| {
+        let code = cause
+            .downcast_ref()
+            .and_then(rusqlite::Error::sqlite_error_code);
+        matches!(code, Some(DatabaseCorrupt | NotADatabase))
+    })
+}
+
+/// Rename the state database at `db_path` to `*.damaged`, over an earlier one,
+/// and return its new path. No connection to it may be open.
+///
+/// # Errors
+///
+/// A file cannot be renamed.
+pub fn set_aside(db_path: &Path) -> Result<PathBuf> {
+    let aside = db_path.with_added_extension("damaged");
+    let done_or_missing = |result: std::io::Result<()>| match result {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    };
+    // The database first: SQLite drops a log left beside a missing database.
+    for end in ["", "-wal", "-shm"] {
+        let [from, to] = [db_path, &aside].map(|path| {
+            let mut name = path.as_os_str().to_owned();
+            name.push(end);
+            name
+        });
+        done_or_missing(std::fs::remove_file(&to))
+            .and_then(|()| done_or_missing(std::fs::rename(&from, &to)))
+            .with_context(|| format!("set {} aside", from.display()))?;
+    }
+    Ok(aside)
 }
 
 /// The order of a catalogue listing.

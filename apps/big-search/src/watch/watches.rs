@@ -44,6 +44,16 @@ pub fn saved_run_started(watch_list: &State, fingerprint: i64) -> Option<SystemT
     UNIX_EPOCH.checked_add(Duration::from_secs(secs))
 }
 
+/// Whether the state database holds a run's record: it does not after a run
+/// that failed or whose walk was cut short.
+///
+/// # Errors
+///
+/// The database cannot be read.
+pub fn run_is_recorded(state: &State) -> Result<bool> {
+    Ok(state.meta(RUN_FINGERPRINT)?.is_some())
+}
+
 /// Seconds since 1970 of `time`; 0, which makes every folder look changed,
 /// for an earlier one.
 pub(super) fn epoch_secs(time: SystemTime) -> i64 {

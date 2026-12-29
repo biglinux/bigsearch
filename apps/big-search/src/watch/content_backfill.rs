@@ -458,7 +458,10 @@ fn prune_orphans_after_deletion(
                     content_backfill.request();
                 }
             }
-            Err(e) => log::warn!("content prune failed: {e:#}"),
+            Err(e) => {
+                content_backfill.deletion_seen = true;
+                return Err(e.context("prune the content of deleted files"));
+            }
         }
     }
     Ok(())

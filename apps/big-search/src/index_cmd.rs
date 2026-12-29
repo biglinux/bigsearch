@@ -34,18 +34,16 @@ pub(super) fn cmd_reindex(tokens: &[String]) -> Result<()> {
     // The daemon's folder list does not follow this walk; its next start walks.
     // The first state write, so a database that will not open refuses the
     // reindex before any index is touched.
-    watch::forget_saved_run(&catalogue::State::open(
-        &config::state_db_path(),
-        catalogue::WATCH_NAMESPACE,
-    )?)?;
+    let (cached_paths, mut state) = open_sound_name_state(true)?;
+    watch::forget_saved_run(&state)?;
     let mut index = index::open_or_create(&config::index_dir())?;
     let mut content_index = index::open_content_or_create(&config::content_index_dir())?;
     scan::write_effective_ignore()?;
 
-    let (scan_roots, mut state, rebuild_content_from_state) = if explicit_roots.is_empty() {
-        reconcile_plan(&mut index, &mut content_index)?
+    let (scan_roots, rebuild_content_from_state) = if explicit_roots.is_empty() {
+        reconcile_plan(&mut index, &mut content_index, cached_paths, &mut state)?
     } else {
-        explicit_rebuild_plan(explicit_roots, &index, &mut content_index)?
+        explicit_rebuild_plan(explicit_roots, &index, &mut content_index, &mut state)?
     };
     content::mark_older_readings_stale()?;
 
@@ -112,8 +110,10 @@ fn print_reindex_summary(t0: Instant, names: u64, c: u64) {
 fn reconcile_plan(
     index: &mut tantivy::Index,
     content_index: &mut tantivy::Index,
-) -> Result<(Vec<PathBuf>, catalogue::State, bool)> {
-    recover_inflated_index(index)?;
+    cached_paths: u64,
+    state: &mut catalogue::State,
+) -> Result<(Vec<PathBuf>, bool)> {
+    recover_inflated_index(index, cached_paths, state)?;
     // Config-driven: reconcile the available sources, keeping offline
     // removable/network sources catalogued (a reindex while a device is
     // unplugged must not drop it). A fresh/recreated index starts empty.
@@ -127,25 +127,15 @@ fn reconcile_plan(
         available,
         sources.all().len()
     );
-    let index_empty = index::document_count(&index.reader()?) == 0;
-    let state = if index_empty {
-        let state = catalogue::State::empty(
-            &crate::config::state_db_path(),
-            crate::catalogue::NAME_NAMESPACE,
-        )?;
+    if index::document_count(&index.reader()?) == 0 {
+        state.clear();
         *content_index = index::recreate_content_on_disk(&config::content_index_dir())?;
         content::clear_content_state(&[])?;
-        state
     } else {
         ensure_content_state_matches_index(content_index)?;
-        catalogue::State::open(
-            &crate::config::state_db_path(),
-            crate::catalogue::NAME_NAMESPACE,
-        )?
-    };
+    }
     Ok((
         available,
-        state,
         !index::is_content_state_synced(&config::content_index_dir()),
     ))
 }
@@ -155,18 +145,16 @@ fn explicit_rebuild_plan(
     explicit: Vec<PathBuf>,
     index: &tantivy::Index,
     content_index: &mut tantivy::Index,
-) -> Result<(Vec<PathBuf>, catalogue::State, bool)> {
+    state: &mut catalogue::State,
+) -> Result<(Vec<PathBuf>, bool)> {
     log::info!("scan roots (explicit): {explicit:?}");
-    let state = catalogue::State::empty(
-        &crate::config::state_db_path(),
-        crate::catalogue::NAME_NAMESPACE,
-    )?;
+    state.clear();
     let mut writer = index::bulk_writer(index)?;
     writer.delete_all_documents()?;
     writer.commit()?;
     *content_index = index::recreate_content_on_disk(&config::content_index_dir())?;
     content::clear_content_state(&[])?;
-    Ok((explicit, state, false))
+    Ok((explicit, false))
 }
 
 fn clear_content_sidecar(content_index: &tantivy::Index) -> Result<()> {
@@ -323,10 +311,15 @@ pub(super) fn cmd_daemon() -> Result<()> {
         index_lock.context("a reindex holds the indexes, or another daemon is starting")?;
     let mut index = index::open_or_create(&config::index_dir())?;
     let content_index = index::open_content_or_create(&config::content_index_dir())?;
-    if !settings::content_index_enabled() {
-        clear_content_sidecar(&content_index)?;
+    match open_sound_name_state(false) {
+        Ok((cached_paths, mut state)) => {
+            recover_inflated_index(&mut index, cached_paths, &mut state)?;
+        }
+        // The watcher meets the same failure; searches are answered until it exits.
+        Err(error) => {
+            log::warn!("name index left as it is, its catalogue cannot be read: {error:#}");
+        }
     }
-    recover_inflated_index(&mut index)?;
 
     // `paused` and `activity` mirror indexing state for `status`; the channel
     // carries both fs events and lifecycle commands so the watcher reacts without
@@ -610,6 +603,9 @@ fn startup_sync(
     activity: &std::sync::atomic::AtomicU8,
 ) -> Result<StartupSync> {
     let started = std::time::SystemTime::now();
+    if !settings::content_index_enabled() {
+        clear_content_sidecar(content_index)?;
+    }
     let roots: Vec<PathBuf> = available.iter().map(|s| s.path.clone()).collect();
     log::debug!("scan sources: {roots:?}");
     let fingerprint = run_fingerprint(&roots)?;
@@ -774,27 +770,40 @@ fn startup_name_state(empty: bool, content_index: &tantivy::Index) -> Result<cat
     if let Err(e) = content::mark_older_readings_stale() {
         log::warn!("mark documents to read again: {e:#}");
     }
-    let mut state = open_name_state()?;
+    let mut state = catalogue::State::open(&config::state_db_path(), catalogue::NAME_NAMESPACE)?;
     if empty {
         state.clear();
     }
     Ok(state)
 }
 
-/// The name catalogue, or an empty one that saves nothing when the file is no
-/// database or its schema is damaged. Any other failure to open it, as on a
-/// full disk, is an error: an empty catalogue would have the name index erased.
-fn open_name_state() -> Result<catalogue::State> {
-    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
-    let (db_path, namespace) = (config::state_db_path(), catalogue::NAME_NAMESPACE);
-    catalogue::State::open(&db_path, namespace).or_else(|error| {
-        let code = error
-            .downcast_ref()
-            .and_then(rusqlite::Error::sqlite_error_code);
-        match code {
-            Some(DatabaseCorrupt | NotADatabase) => Ok(catalogue::State::load(&db_path, namespace)),
-            _ => Err(error),
+/// The name catalogue and how many paths it holds. A damaged database is set
+/// aside for a new one: it holds nothing a walk does not find again. Called with
+/// the index lock held, before anything else opens the database.
+///
+/// Every page is read when `read_all` asks, and after a run that left no
+/// record: damage may be what it failed on.
+fn open_sound_name_state(read_all: bool) -> Result<(u64, catalogue::State)> {
+    let db_path = config::state_db_path();
+    let open = || {
+        let state = catalogue::State::open(&db_path, catalogue::NAME_NAMESPACE)?;
+        if read_all || !watch::run_is_recorded(&state)? {
+            state.check()?;
         }
+        Ok((state.len()? as u64, state))
+    };
+    open().or_else(|error| {
+        if !catalogue::is_damage(&error) {
+            return Err(error);
+        }
+        let aside = catalogue::set_aside(&db_path)?;
+        // The content documents have no rows left to find them by.
+        index::clear_unreferenced_pruned(&config::content_index_dir());
+        log::warn!(
+            "the state database was damaged ({error:#}); it is now {}, and every source is read again",
+            aside.display()
+        );
+        open()
     })
 }
 
@@ -925,6 +934,8 @@ fn sync_with_retry(
         match index::bulk_writer(index).and_then(|mut writer| scan::sync(&mut writer, roots, state))
         {
             Ok(count) => return Ok(count),
+            // The next start replaces the database; trying again would not.
+            Err(e) if catalogue::is_damage(&e) => return Err(e),
             Err(e) => {
                 log::warn!("sync attempt {attempt}/{ATTEMPTS} failed: {e:#}");
                 last_error = Some(e);
@@ -937,15 +948,11 @@ fn sync_with_retry(
     Err(last_error.expect("at least one sync attempt ran"))
 }
 
-fn recover_inflated_index(index: &mut tantivy::Index) -> Result<()> {
-    let opened = open_name_state().and_then(|state| Ok((state.len()?, state)));
-    let (cached_paths, mut cached_state) = match opened {
-        Ok((paths, state)) => (paths as u64, state),
-        Err(error) => {
-            log::warn!("name index left as it is, its catalogue cannot be read: {error:#}");
-            return Ok(());
-        }
-    };
+fn recover_inflated_index(
+    index: &mut tantivy::Index,
+    cached_paths: u64,
+    cached_state: &mut catalogue::State,
+) -> Result<()> {
     let indexed_documents = index::document_count(&index.reader()?);
     if !index::is_divergent_document_count(indexed_documents, cached_paths) {
         return Ok(());
@@ -957,7 +964,7 @@ fn recover_inflated_index(index: &mut tantivy::Index) -> Result<()> {
             log::warn!(
                 "index/cache deficit detected: {deficit} missing name docs; repairing index"
             );
-            index::repair_deflated_against_state(index, &mut cached_state)?;
+            index::repair_deflated_against_state(index, cached_state)?;
             return Ok(());
         }
     }
