@@ -10,7 +10,12 @@ pub(super) fn html_element(html: &str, tag: &str) -> Option<String> {
     let open = find_ignore_ascii_case(bytes, format!("<{tag}").as_bytes())?;
     let start = open + memchr::memchr(b'>', &bytes[open..])? + 1;
     let end = start + find_ignore_ascii_case(&bytes[start..], format!("</{tag}").as_bytes())?;
-    let text = html_text(&html[start..end]);
+    let content = &html[start..end];
+    let text = if tag == "title" {
+        decode_entities(content.to_owned())
+    } else {
+        html_text(content)
+    };
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     (!text.is_empty()).then_some(text)
 }
@@ -111,21 +116,21 @@ pub fn html_text(html: &str) -> String {
     // The text is cut from the page, so its length nearly always fits.
     let mut out = String::with_capacity(html.len());
     let mut at = 0;
-    // Where the title or text area being read ends: no comment opens inside one.
-    let mut plain_until = 0;
+    // Set once a search to the end of the page found no closing tag: another from every
+    // later opener would make the scan quadratic.
+    let mut plain_unclosed = [false; PLAIN_TEXT_ELEMENTS.len()];
     while let Some(open) = memchr::memchr(b'<', &bytes[at..]).map(|i| at + i) {
-        let is_comment = bytes[open..].starts_with(b"<!--");
         // Any other `<` is text, as in `a < b`.
         let is_markup = bytes
             .get(open + 1)
             .is_some_and(|&next| next.is_ascii_alphabetic() || matches!(next, b'/' | b'!' | b'?'));
-        if !is_markup || (is_comment && open < plain_until) {
+        if !is_markup {
             out.push_str(&html[at..=open]);
             at = open + 1;
             continue;
         }
         out.push_str(&html[at..open]);
-        if is_comment {
+        if bytes[open..].starts_with(b"<!--") {
             at = comment_end(bytes, open);
             continue;
         }
@@ -137,21 +142,13 @@ pub fn html_text(html: &str) -> String {
         let head_len = tag.len().min(head.len());
         head[..head_len].copy_from_slice(&tag[..head_len]);
         head.make_ascii_lowercase();
-        // An unclosed script or style runs to the end, as in a browser; searching again
-        // from every later opener would make the scan quadratic.
+        // An unclosed script or style runs to the end, as in a browser.
         let skip_to = SKIPPED_ELEMENTS.iter().find_map(|&(opening, closing)| {
             head.starts_with(opening).then(|| {
                 find_ignore_ascii_case(&bytes[tag_end..], closing)
                     .map_or(html.len(), |i| tag_end + i)
             })
         });
-        for (opening, closing) in PLAIN_TEXT_ELEMENTS {
-            // XHTML closes an empty one in its own tag.
-            if open >= plain_until && head.starts_with(opening) && !tag.ends_with(b"/>") {
-                plain_until = find_ignore_ascii_case(&bytes[tag_end..], closing)
-                    .map_or(html.len(), |i| tag_end + i);
-            }
-        }
         let block = BLOCK_TAG_OPENINGS
             .iter()
             .any(|opening| head.starts_with(opening));
@@ -161,9 +158,22 @@ pub fn html_text(html: &str) -> String {
         } else if skip_to.is_none() && separates_words(tag) {
             out.push(' ');
         }
-        at = skip_to.unwrap_or(tag_end).min(html.len());
+        at = skip_to.unwrap_or(tag_end);
+        for (&(opening, closing), unclosed) in PLAIN_TEXT_ELEMENTS.iter().zip(&mut plain_unclosed) {
+            // XHTML closes an empty one in its own tag.
+            if *unclosed || !head.starts_with(opening) || tag.ends_with(b"/>") {
+                continue;
+            }
+            match find_ignore_ascii_case(&bytes[tag_end..], closing) {
+                Some(length) => {
+                    at = tag_end + length;
+                    out.push_str(&html[tag_end..at]);
+                }
+                None => *unclosed = true,
+            }
+        }
     }
-    out.push_str(&html[at.min(html.len())..]);
+    out.push_str(&html[at..]);
     decode_entities(out)
 }
 

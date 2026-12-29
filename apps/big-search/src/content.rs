@@ -533,7 +533,7 @@ pub(crate) fn mark_content_stale(path: &Path) -> Result<()> {
 
 /// Raise it when the readers of [`REREAD_EXTENSIONS`] find text they missed before: the
 /// next start reads those documents again, once.
-const READERS_VERSION: i64 = 1;
+const READERS_VERSION: i64 = 2;
 const READERS_VERSION_KEY: &str = "content_readers_version";
 const REREAD_EXTENSIONS: [&str; 13] = [
     "doc", "docx", "eml", "epub", "htm", "html", "odp", "ods", "odt", "pptx", "rtf", "xhtml",

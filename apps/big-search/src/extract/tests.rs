@@ -37,6 +37,10 @@ fn pages_and_markdown_name_titles() {
         Some("Shader Setup — Nsight")
     );
     assert_eq!(html_element(html, "h1").as_deref(), Some("Shader Setup"));
+    assert_eq!(
+        html_element("<title>The <style> element</title>", "title").as_deref(),
+        Some("The <style> element")
+    );
     let text = html_text(html);
     assert!(text.contains("Use the <debugger>.") && !text.contains("p{}") && !text.contains("x<y"));
     assert_eq!(
@@ -97,6 +101,11 @@ fn html_comments_dropped_text_kept() {
             "\nUsing <!-- in HTML\n\nbody",
         ),
         ("<textarea><!--</textarea>c", " <!-- c"),
+        (
+            "<title>The <style> element</title><p>body",
+            "\nThe <style> element\n\nbody",
+        ),
+        ("<title>never closed<p>a<title>b", "\nnever closed\na\nb"),
         ("<title/>a<!-- note -->b", "\nab"),
         (
             "&#0;&#xD800;&#x110000;&#99999999999;",
