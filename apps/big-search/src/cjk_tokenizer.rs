@@ -6,7 +6,7 @@
 //! bigrams (中文内容 → 中文, 文内, 内容), so a query of ≥2 chars matches by
 //! substring, the same effect the ngram name field already gives. An isolated
 //! char is a unigram, and the index also holds every char of a run alone (see
-//! [`CjkFriendlyTokenizer`]). Everything else is split into alphanumeric words
+//! `CjkFriendlyTokenizer`). Everything else is split into alphanumeric words
 //! exactly like `SimpleTokenizer`, so Latin / Cyrillic / Hebrew / Arabic / etc.
 //! (all space-separated) behave unchanged.
 use tantivy::tokenizer::{Token, TokenStream, Tokenizer};

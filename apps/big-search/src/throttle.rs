@@ -1,5 +1,5 @@
 //! Keeps indexing out of the way of queries and of other programs: the
-//! indexer's threads take a lower class and a cgroup of their own, and [`pace`]
+//! indexer's threads take a lower class and a cgroup of their own, and `pace`
 //! says how long they wait. Policy, nice and I/O priority belong to a thread,
 //! so the query threads keep theirs.
 

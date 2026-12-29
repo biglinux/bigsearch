@@ -388,7 +388,7 @@ symlink_policy = \"personal-local\" # personal-local follows a link only to what
 # respect_gitignore = true     # otherwise skip there what .gitignore excludes
 ";
 
-/// Write [`CONFIG_TEMPLATE`] where the configuration goes, unless a file is there.
+/// Write the documented `config.toml` unless a file is there.
 pub fn seed_config_template() -> std::io::Result<()> {
     big_search_config::seed(&crate::paths::config_file(), CONFIG_TEMPLATE)
 }

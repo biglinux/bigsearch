@@ -80,7 +80,7 @@ impl History {
         Ok(())
     }
 
-    /// [`SharedHistory::note_rename`], given the `missing_since` that the disk
+    /// [`super::SharedHistory::note_rename`], given the `missing_since` that the disk
     /// says of the [`Self::rows_met_by_rename`]: none for one whose own file
     /// arrived, [`BEHIND_LINK`] for one whose path leads through a link. A row
     /// saved since it was read is for another file than the disk was asked of.

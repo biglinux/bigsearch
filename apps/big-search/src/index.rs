@@ -231,7 +231,7 @@ fn content_record_of(schema: &Schema) -> Option<IndexRecordOption> {
 }
 
 /// The posting detail `index` holds, which in `auto` mode may differ from what
-/// [`content_record_option`] resolves now; `None` when it is no content index.
+/// the settings resolve to now; `None` when it is no content index.
 pub fn stored_content_mode(index: &Index) -> Option<ResolvedContentIndexMode> {
     content_record_of(&index.schema()).map(|record| {
         if record == IndexRecordOption::Basic {

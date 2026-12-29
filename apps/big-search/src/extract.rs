@@ -221,7 +221,7 @@ pub fn content(path: &Path) -> Option<String> {
 pub struct Described {
     pub text: String,
     pub declared_title: Option<String>,
-    /// Largest type first; see [`prominent`].
+    /// Largest type first.
     pub prominent: Vec<String>,
 }
 

@@ -176,7 +176,7 @@ impl ReconcileOutcome {
 pub struct SyncOutcome {
     /// Every directory walked, for the watches.
     pub visible_dirs: Vec<PathBuf>,
-    /// See [`ReconcileOutcome::unread`].
+    /// Folders the walk could not read, whose rows it kept.
     pub unread: bool,
 }
 

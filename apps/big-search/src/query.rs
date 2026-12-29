@@ -85,7 +85,7 @@ fn searched_words(q: &str) -> &str {
 ///
 /// The `list` and `largest` modes instead read the catalogue, newest or
 /// largest first, with an exact `total`; see
-/// [`crate::catalogue::CatalogueReader::list`].
+/// `CatalogueReader::list`.
 pub fn run_query(
     indexes: QueryIndexes<'_>,
     q: &str,
