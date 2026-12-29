@@ -532,11 +532,15 @@ fn exchange(
     connection: &mut PersistentConnection,
     request_bytes: &[u8],
 ) -> Result<Reply, ClientError> {
-    connection.stream.write_all(request_bytes)?;
-    connection.stream.flush()?;
-
+    let sent = connection.stream.write_all(request_bytes);
     let mut line = String::new();
-    read_reply_line(&mut connection.reader, &mut line)?;
+    let answered = read_reply_line(&mut connection.reader, &mut line);
+    match sent {
+        Ok(()) => answered?,
+        // A busy daemon says so and hangs up before it reads the request.
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe && answered.is_ok() => {}
+        Err(error) => return Err(error.into()),
+    }
     match serde_json::from_str(line.trim())? {
         Reply::Error { code, message, .. } => Err(ClientError::Daemon { code, message }),
         reply => Ok(reply),
@@ -564,6 +568,29 @@ mod tests {
         let refused = read_reply_line(&mut past_cap.as_slice(), &mut line);
         assert!(
             matches!(&refused, Err(ClientError::Io(error)) if error.kind() == io::ErrorKind::InvalidData),
+            "{refused:?}"
+        );
+    }
+
+    /// A daemon that hung up before the request came still said why.
+    #[test]
+    fn refusal_read_after_hangup() {
+        let (stream, mut daemon) = UnixStream::pair().unwrap();
+        let reader = BufReader::new(stream.try_clone().unwrap());
+        daemon
+            .write_all(b"{\"kind\":\"error\",\"v\":2,\"code\":\"busy\",\"message\":\"full\"}\n")
+            .unwrap();
+        drop(daemon);
+        let mut connection = PersistentConnection { stream, reader };
+        let refused = exchange(&mut connection, b"{}\n");
+        assert!(
+            matches!(
+                refused,
+                Err(ClientError::Daemon {
+                    code: crate::ErrorCode::Busy,
+                    ..
+                })
+            ),
             "{refused:?}"
         );
     }
