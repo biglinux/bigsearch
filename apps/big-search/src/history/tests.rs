@@ -323,13 +323,20 @@ fn unreadable_shard_keeps_versions() {
 fn uncopied_state_stops_a_restore() {
     let (dir, mut store, real, _) = alias_fixture("bs-history-uncopied");
     std::fs::write(&real, "unsaved work").unwrap();
-    let mut finish = |reason| {
+    let mut finish = |reason, refusal| {
         let mut version = copy_in_flight(&mut store, &dir, &real, "ff/copy");
         version.reason = reason;
-        store.finish_version(version, Err(Refusal::File))
+        store.finish_version(version, Err(refusal))
     };
-    assert!(!finish(Reason::Saved).unwrap());
-    assert!(finish(Reason::BeforeRestore).is_err());
+    for (refusal, outcome) in [
+        (Refusal::File, SaveOutcome::NotKept),
+        (Refusal::Busy, SaveOutcome::Busy),
+    ] {
+        assert_eq!(finish(Reason::Saved, refusal).unwrap(), outcome);
+    }
+    for refusal in [Refusal::File, Refusal::Busy] {
+        assert!(finish(Reason::BeforeRestore, refusal).is_err());
+    }
 }
 
 /// A store beside `real/a.txt` and `alias`, a link to `real`; returns the
@@ -495,7 +502,10 @@ fn copy_follows_rows_changed_meanwhile() {
     )
     .unwrap();
     transaction.commit().unwrap();
-    assert!(store.finish_version(version, Ok(())).unwrap());
+    assert_eq!(
+        store.finish_version(version, Ok(())).unwrap(),
+        SaveOutcome::Kept
+    );
     let owner: i64 = store
         .conn
         .as_ref()
@@ -511,7 +521,10 @@ fn copy_follows_rows_changed_meanwhile() {
     let version = copy_in_flight(&mut store, &dir, &real, "ff/forgotten");
     let object = version.object.clone();
     store.forget(&[&real], None, None).unwrap();
-    assert!(!store.finish_version(version, Ok(())).unwrap());
+    assert_eq!(
+        store.finish_version(version, Ok(())).unwrap(),
+        SaveOutcome::NotKept
+    );
     assert!(!object.exists());
     assert_eq!(kept_objects(&store), Vec::<String>::new());
 
@@ -520,7 +533,10 @@ fn copy_follows_rows_changed_meanwhile() {
     let other = dir.join("real/other.txt");
     std::fs::write(&other, "another document").unwrap();
     insert_kept(store.conn.as_ref().unwrap(), &real, 3, &other);
-    assert!(!store.finish_version(version, Ok(())).unwrap());
+    assert_eq!(
+        store.finish_version(version, Ok(())).unwrap(),
+        SaveOutcome::NotKept
+    );
     assert!(!object.exists());
     assert_eq!(kept_objects(&store), ["object-3"]);
 }
@@ -556,7 +572,10 @@ fn version_kept_when_thinning_fails() {
             .unwrap();
     }
     let version = copy_in_flight(&mut store, &dir, &real, "ff/kept");
-    assert!(store.finish_version(version, Ok(())).unwrap());
+    assert_eq!(
+        store.finish_version(version, Ok(())).unwrap(),
+        SaveOutcome::Kept
+    );
     assert!(store.budget_unchecked);
     let kept: i64 = store
         .conn
@@ -721,7 +740,10 @@ fn restore_keeps_the_chosen_version() {
     .unwrap();
     let mut version = copy_in_flight(&mut store, &dir, &real, "ff/undo");
     version.reason = Reason::BeforeRestore;
-    assert!(store.finish_version(version, Ok(())).unwrap());
+    assert_eq!(
+        store.finish_version(version, Ok(())).unwrap(),
+        SaveOutcome::Kept
+    );
     assert_eq!(kept_objects(&store), ["chosen", "ff/undo", "object-1"]);
 }
 

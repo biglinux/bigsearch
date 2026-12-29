@@ -14,7 +14,7 @@ use rusqlite::{OptionalExtension, params};
 
 use super::disk::{disk_capacity, low_disk_threshold, recovered_disk_target, shortfall};
 use super::store::{BEHIND_LINK, Kept, all_rows, kept_at, now_secs, park};
-use super::{Reason, SharedHistory};
+use super::{Reason, SaveOutcome, SharedHistory};
 
 /// How long a file is kept in the catalogue after its path disappears.
 const MISSING_GRACE_SECONDS: i64 = 7 * 24 * 60 * 60;
@@ -209,9 +209,21 @@ fn note_presence(
     Ok(false)
 }
 
+/// A document whose version is due.
+pub struct Due {
+    path: PathBuf,
+    /// How many more times it is tried if found busy.
+    retries: u32,
+}
+
+struct Wait {
+    until: std::time::Instant,
+    retries: u32,
+}
+
 /// What the worker is waiting to save, and until when.
 pub struct Pending {
-    deadlines: HashMap<PathBuf, std::time::Instant>,
+    deadlines: HashMap<PathBuf, Wait>,
     /// A file found no place and is not waiting.
     refused: bool,
     limit: usize,
@@ -240,8 +252,21 @@ impl Pending {
             self.refused = true;
             return;
         }
+        let until = std::time::Instant::now() + wait;
+        let retries = BUSY_RETRIES;
+        self.deadlines.insert(path, Wait { until, retries });
+    }
+
+    /// Wait another quiet period for a document found busy, unless it was
+    /// tried for the last time.
+    fn retry(&mut self, document: Due) {
+        let Some(retries) = document.retries.checked_sub(1) else {
+            log::warn!("no version of {}: it stayed busy", document.path.display());
+            return;
+        };
+        let until = std::time::Instant::now() + QUIET_PERIOD;
         self.deadlines
-            .insert(path, std::time::Instant::now() + wait);
+            .insert(document.path, Wait { until, retries });
     }
 
     /// Drop what waits at `left`, a document, or below it, a folder: a file there
@@ -257,35 +282,43 @@ impl Pending {
         self.deadlines.len() < self.limit / 2
     }
 
-    /// Ready paths, oldest first, removed only when consumed by the worker.
+    /// When the next document is due.
+    fn next_due(&self) -> Option<std::time::Instant> {
+        self.deadlines.values().map(|wait| wait.until).min()
+    }
+
+    /// Ready documents, oldest first, removed only when consumed by the worker.
     ///
     /// A time-limited batch can stop anywhere: dropping its iterator must leave
     /// every unvisited path and its original deadline queued for the next turn.
-    pub fn due(&mut self) -> impl Iterator<Item = PathBuf> + '_ {
+    pub fn due(&mut self) -> impl Iterator<Item = Due> + '_ {
         let now = std::time::Instant::now();
         let mut due: Vec<_> = self
             .deadlines
             .iter()
-            .filter(|(_, deadline)| **deadline <= now)
-            .map(|(path, deadline)| (path.clone(), *deadline))
+            .filter(|(_, wait)| wait.until <= now)
+            .map(|(path, wait)| (path.clone(), wait.until))
             .collect();
         due.sort_unstable_by(|(left_path, left_deadline), (right_path, right_deadline)| {
             left_deadline
                 .cmp(right_deadline)
                 .then_with(|| left_path.cmp(right_path))
         });
-        due.into_iter().map(|(path, _)| {
-            self.deadlines.remove(&path);
-            path
+        due.into_iter().filter_map(|(path, _)| {
+            let Wait { retries, .. } = self.deadlines.remove(&path)?;
+            Some(Due { path, retries })
         })
     }
 
     /// Everything still waiting, latest deadline first: the saves just heard
     /// come before what the pass over the catalogue queued.
-    fn into_latest_first(self) -> impl Iterator<Item = PathBuf> {
+    fn into_latest_first(self) -> impl Iterator<Item = Due> {
         let mut waiting: Vec<_> = self.deadlines.into_iter().collect();
-        waiting.sort_unstable_by_key(|(_, deadline)| std::cmp::Reverse(*deadline));
-        waiting.into_iter().map(|(path, _)| path)
+        waiting.sort_unstable_by_key(|(_, wait)| std::cmp::Reverse(wait.until));
+        waiting.into_iter().map(|(path, wait)| Due {
+            path,
+            retries: wait.retries,
+        })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -321,6 +354,10 @@ pub enum HistoryEvent {
 /// times in a row, produces one version rather than three; short enough that
 /// somebody who saves and immediately looks finds it there.
 const QUIET_PERIOD: std::time::Duration = std::time::Duration::from_secs(3);
+/// How many more times a document found busy is tried, a quiet period apart:
+/// a minute, past the 45 seconds a program may ignore the kernel asking its
+/// lease back (`/proc/sys/fs/lease-break-time`).
+const BUSY_RETRIES: u32 = 20;
 /// How often, at most, the worker looks at the disk and at documents that
 /// disappeared. Only after something happened: with nothing saved or changed
 /// there is nothing new to find, and the worker sleeps until an event.
@@ -331,7 +368,7 @@ const HOUSEKEEPING: std::time::Duration = std::time::Duration::from_secs(60);
 /// of, and what it is looking for, a file gone for a week, does not move in a
 /// minute.
 const MISSING_SWEEP: std::time::Duration = std::time::Duration::from_secs(60 * 60);
-/// How long the worker rests between bursts while it still has files waiting.
+/// How long the worker rests between bursts while it still has files due.
 ///
 /// Twice the burst, so about a third of the time is spent working. The service
 /// already runs at the lowest priority the kernel offers; this is what keeps it
@@ -468,8 +505,10 @@ pub fn run_worker(
             if let Some(event) = event {
                 queue_event(history, &mut pending, event);
             }
-            if save_versions(history, pending.due()) {
-                housekeeping_owed = true;
+            let (kept_any, busy) = save_versions(history, pending.due());
+            housekeeping_owed |= kept_any;
+            for document in busy {
+                pending.retry(document);
             }
             if housekeeping_owed && std::time::Instant::now() >= next_housekeeping {
                 housekeeping_owed = false;
@@ -506,20 +545,18 @@ fn tidy_store(history: &SharedHistory) {
     }
 }
 
-/// Wait for the next event, as long as the worker can afford to.
-///
-/// With a backlog, come back quickly; with none, sleep until there is
-/// something to do. The first version of every document is written this
-/// way, and a worker that waited out the whole quiet period between
-/// batches would take hours over what should take minutes.
+/// Wait for the next event, or until a document or the housekeeping is due.
+/// Documents already due wait [`BACKLOG_PAUSE`] and no more: the first version of
+/// every document is written in such bursts.
 fn next_event(
     events: &std::sync::mpsc::Receiver<HistoryEvent>,
     pending: &Pending,
     housekeeping_owed: bool,
     next_housekeeping: std::time::Instant,
 ) -> Result<HistoryEvent, std::sync::mpsc::RecvTimeoutError> {
-    if !pending.is_empty() {
-        events.recv_timeout(BACKLOG_PAUSE)
+    if let Some(due) = pending.next_due() {
+        let until_due = due.saturating_duration_since(std::time::Instant::now());
+        events.recv_timeout(until_due.max(BACKLOG_PAUSE))
     } else if housekeeping_owed {
         events.recv_timeout(next_housekeeping.saturating_duration_since(std::time::Instant::now()))
     } else {
@@ -582,23 +619,31 @@ fn note_change(history: &SharedHistory, path: &Path) {
     }
 }
 
-/// Save a version of each document, for at most `WORK_BUDGET`. True when at
-/// least one was kept.
-fn save_versions(history: &SharedHistory, mut documents: impl Iterator<Item = PathBuf>) -> bool {
+/// Save a version of each document, for at most `WORK_BUDGET`. Returns whether
+/// at least one was kept, and the documents found busy.
+fn save_versions(
+    history: &SharedHistory,
+    mut documents: impl Iterator<Item = Due>,
+) -> (bool, Vec<Due>) {
     let mut kept_any = false;
+    let mut busy = Vec::new();
     let until = std::time::Instant::now() + WORK_BUDGET;
     while std::time::Instant::now() < until {
-        let Some(path) = documents.next() else { break };
-        match history.save_version(&path, Reason::Saved) {
-            Ok(true) => {
+        let Some(document) = documents.next() else {
+            break;
+        };
+        let path = &document.path;
+        match history.save_version(path, Reason::Saved) {
+            Ok(SaveOutcome::Kept) => {
                 log::debug!("kept a version of {}", path.display());
                 kept_any = true;
             }
-            Ok(false) => {}
+            Ok(SaveOutcome::NotKept) => {}
+            Ok(SaveOutcome::Busy) => busy.push(document),
             Err(error) => log::warn!("no version of {}: {error:#}", path.display()),
         }
     }
-    kept_any
+    (kept_any, busy)
 }
 
 /// One housekeeping turn: free space, the budget, and, once per
@@ -635,6 +680,10 @@ mod tests {
     use crate::history::store::open_store;
     use crate::history::tests::store_with;
 
+    fn due_paths(pending: &mut Pending) -> Vec<PathBuf> {
+        pending.due().map(|document| document.path).collect()
+    }
+
     /// Guards: persisted data: a save still due when its document left is not
     /// made of the file that took the name since, whose own rename is heard next.
     #[test]
@@ -655,8 +704,7 @@ mod tests {
         }
         let renamed = HistoryEvent::Renamed("/d/c.odt".into(), "/d/.c.odt-delete-1".into());
         queue_event(&history, &mut pending, renamed);
-        let due: Vec<_> = pending.due().collect();
-        assert_eq!(due, [PathBuf::from("/d/kept.odt")]);
+        assert_eq!(due_paths(&mut pending), [PathBuf::from("/d/kept.odt")]);
     }
 
     /// A document gone past the grace period is forgotten; one that came back
@@ -910,6 +958,24 @@ mod tests {
         }
     }
 
+    /// A document no program lets go of is tried a bounded number of times, a
+    /// quiet period apart.
+    #[test]
+    fn busy_document_given_up() {
+        let mut pending = Pending::new();
+        pending.note("a".into(), std::time::Duration::ZERO);
+        for _ in 0..BUSY_RETRIES {
+            let document = pending.due().next().unwrap();
+            pending.retry(document);
+            assert_eq!(pending.due().count(), 0, "tried again at once");
+            let wait = pending.deadlines.get_mut(Path::new("a")).unwrap();
+            wait.until = std::time::Instant::now();
+        }
+        let document = pending.due().next().unwrap();
+        pending.retry(document);
+        assert!(pending.is_empty());
+    }
+
     /// Guards: concurrency: a request gets the store while the worker waits for
     /// a program to let go of an ignore file.
     #[test]
@@ -930,7 +996,8 @@ mod tests {
             let waiting = !saving.is_finished();
             holder.kill().unwrap();
             holder.wait().unwrap();
-            assert!(!saving.join().unwrap().unwrap(), "git looks after it");
+            let outcome = saving.join().unwrap().unwrap();
+            assert_eq!(outcome, SaveOutcome::NotKept, "git looks after it");
             assert!(store_free && waiting);
         });
     }
@@ -941,8 +1008,8 @@ mod tests {
         for name in ["a", "b", "c"] {
             pending.note(name.into(), std::time::Duration::ZERO);
         }
-        let first = pending.due().next().unwrap();
-        let rest: Vec<_> = pending.due().collect();
+        let first = pending.due().next().unwrap().path;
+        let rest = due_paths(&mut pending);
         assert_eq!(rest.len(), 2);
         assert!(!rest.contains(&first));
         assert!(pending.is_empty());
@@ -961,17 +1028,16 @@ mod tests {
     fn due_paths_run_oldest_first() {
         let mut pending = Pending::new();
         let now = std::time::Instant::now();
-        pending.deadlines.insert("newest".into(), now);
         let oldest = now.checked_sub(std::time::Duration::from_secs(2)).unwrap();
-        pending.deadlines.insert("oldest".into(), oldest);
-        pending
-            .deadlines
-            .insert("future".into(), now + std::time::Duration::from_secs(60));
-        assert_eq!(pending.due().next().unwrap(), PathBuf::from("oldest"));
-        assert_eq!(
-            pending.due().collect::<Vec<_>>(),
-            vec![PathBuf::from("newest")]
-        );
+        let future = now + std::time::Duration::from_secs(60);
+        for (path, until) in [("newest", now), ("oldest", oldest), ("future", future)] {
+            pending
+                .deadlines
+                .insert(path.into(), Wait { until, retries: 0 });
+        }
+        assert_eq!(pending.next_due(), Some(oldest));
+        assert_eq!(pending.due().next().unwrap().path, PathBuf::from("oldest"));
+        assert_eq!(due_paths(&mut pending), [PathBuf::from("newest")]);
         assert!(pending.deadlines.contains_key(Path::new("future")));
     }
 
@@ -980,7 +1046,7 @@ mod tests {
         let mut pending = Pending::new();
         pending.note("a".into(), std::time::Duration::ZERO);
         pending.note("b".into(), std::time::Duration::ZERO);
-        assert_eq!(pending.due().next().unwrap(), PathBuf::from("a"));
+        assert_eq!(pending.due().next().unwrap().path, PathBuf::from("a"));
         pending.note("b".into(), std::time::Duration::from_secs(60));
         assert_eq!(pending.due().count(), 0);
         assert_eq!(pending.deadlines.len(), 1);
@@ -995,8 +1061,8 @@ mod tests {
         drop(pending.due());
         pending.note("c".into(), std::time::Duration::ZERO);
         assert_eq!(
-            pending.due().collect::<Vec<_>>(),
-            vec![PathBuf::from("a"), PathBuf::from("b")]
+            due_paths(&mut pending),
+            [PathBuf::from("a"), PathBuf::from("b")]
         );
         assert!(pending.is_empty());
     }

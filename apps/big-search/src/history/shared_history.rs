@@ -17,7 +17,7 @@ use super::disk::{FileIdentity, clone_file, identity};
 use super::eligibility::eligible_metadata;
 use super::store::BEHIND_LINK;
 use super::worker::is_below_link;
-use super::{History, Reason, Version, not_kept_error, state_of};
+use super::{History, Reason, SaveOutcome, Version, not_kept_error, state_of};
 
 /// The one versions store, as everything that touches it holds it.
 ///
@@ -66,8 +66,8 @@ impl SharedHistory {
 
     /// Keep the state `path` is in now, if it earns a version.
     ///
-    /// `Ok(false)` is the ordinary answer for a file that is not a document, has
-    /// not changed, or lives on a disk that cannot share blocks.
+    /// [`SaveOutcome::NotKept`] is the ordinary answer for a file that is not a
+    /// document, has not changed, or lives on a disk that cannot share blocks.
     ///
     /// Before a restore, a state that exists but could not be kept is an error:
     /// the caller is about to overwrite it, and `Ok` would let it.
@@ -76,13 +76,13 @@ impl SharedHistory {
     ///
     /// Returns an error when the versions database or store cannot be written,
     /// and before a restore when the current state exists but cannot be kept.
-    pub fn save_version(&self, path: &Path, reason: Reason) -> Result<bool> {
+    pub fn save_version(&self, path: &Path, reason: Reason) -> Result<SaveOutcome> {
         let before_restore = reason == Reason::BeforeRestore;
         // A restore still keeps its undo: the person is putting back a version
         // this store already holds, whatever the setting says now.
         let git = self.lock().git;
         if !before_restore && git.keeps_history_of(path) {
-            return Ok(false);
+            return Ok(SaveOutcome::NotKept);
         }
         loop {
             let kept = self.lock().row_at(path)?;
@@ -91,14 +91,14 @@ impl SharedHistory {
                 Err(why) if before_restore && holds_something(path) => {
                     return Err(not_kept_error(why));
                 }
-                Err(_) => return Ok(false),
+                Err(_) => return Ok(SaveOutcome::NotKept),
             };
             let refusal = self.lock().refusal(&metadata, reason);
             if let Some(why) = refusal {
                 return if before_restore {
                     Err(not_kept_error(why))
                 } else {
-                    Ok(false)
+                    Ok(SaveOutcome::NotKept)
                 };
             }
             let file =
@@ -115,7 +115,7 @@ impl SharedHistory {
                 return if before_restore && changed_since(path, &metadata) {
                     Err(not_kept_error("it was saved again meanwhile"))
                 } else {
-                    Ok(false)
+                    Ok(SaveOutcome::NotKept)
                 };
             };
             if before_restore {

@@ -53,6 +53,9 @@ pub(crate) enum Refusal {
     Device(Unavailable),
     /// This one file cannot.
     File,
+    /// Another program holds this file, or no descriptor or memory is free: a
+    /// later try may clone it.
+    Busy,
     /// No space, or over quota.
     OutOfSpace,
 }
@@ -151,7 +154,12 @@ pub(crate) fn clone_file(
     // version of whatever it points at, filters and all.
     let file =
         crate::extract::open_regular_with(source, libc::O_NOFOLLOW, crate::extract::OnLease::Fail)
-            .map_err(|_unopened| Refusal::File)?;
+            .map_err(|unopened| match unopened {
+                crate::extract::Unopened::Busy => Refusal::Busy,
+                crate::extract::Unopened::NotAFile | crate::extract::Unopened::Unreadable => {
+                    Refusal::File
+                }
+            })?;
     if let Some(parent) = destination.parent() {
         std::fs::create_dir_all(parent).map_err(|error| classify(&error))?;
     }
@@ -212,6 +220,7 @@ fn classify(error: &io::Error) -> Refusal {
             Unavailable::OldKernel
         }),
         Some(libc::ENOSPC) | Some(libc::EDQUOT) => Refusal::OutOfSpace,
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM) => Refusal::Busy,
         // `EINVAL` is what a file with copy-on-write turned off answers. The
         // disk is fine; this file is not.
         _ => Refusal::File,
@@ -237,6 +246,7 @@ mod tests {
         ));
         assert!(matches!(of(libc::ENOSPC), Refusal::OutOfSpace));
         assert!(matches!(of(libc::EDQUOT), Refusal::OutOfSpace));
+        assert!(matches!(of(libc::EMFILE), Refusal::Busy));
         assert!(matches!(of(libc::EINVAL), Refusal::File));
         assert!(matches!(of(libc::EPERM), Refusal::File));
     }

@@ -87,6 +87,16 @@ impl Reason {
     }
 }
 
+/// What became of a state offered to the store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveOutcome {
+    Kept,
+    /// It earns no version, or none can be made of it.
+    NotKept,
+    /// Another program holds the file: a later try may keep it.
+    Busy,
+}
+
 // The reason lives in `big-indexd-client`, with the screens that have to turn it
 // into a sentence: one type, one list of reasons, no catch-all arms.
 pub use big_indexd_client::Unavailable;
@@ -641,13 +651,19 @@ impl History {
         &mut self,
         version: VersionToCopy,
         copied: std::result::Result<(), Refusal>,
-    ) -> Result<bool> {
+    ) -> Result<SaveOutcome> {
         if let Err(refusal) = copied {
+            let (outcome, why) = match refusal {
+                Refusal::Busy => (SaveOutcome::Busy, "it is busy, try again later"),
+                Refusal::Device(_) | Refusal::File | Refusal::OutOfSpace => {
+                    (SaveOutcome::NotKept, "the copy was refused")
+                }
+            };
             self.note_refusal(&version.metadata, refusal);
             return if version.reason == Reason::BeforeRestore {
-                Err(not_kept_error("the copy was refused"))
+                Err(not_kept_error(why))
             } else {
-                Ok(false)
+                Ok(outcome)
             };
         }
         // Also after a refusal: another filesystem was asked first.
@@ -661,7 +677,7 @@ impl History {
                     "its versions were forgotten during the copy",
                 ))
             } else {
-                Ok(false)
+                Ok(SaveOutcome::NotKept)
             };
         };
         if let Err(error) = self.record_version(
@@ -686,7 +702,7 @@ impl History {
                 version.path.display()
             );
         }
-        Ok(true)
+        Ok(SaveOutcome::Kept)
     }
 
     /// Call the newest kept version what it is about to become: the way back.
@@ -839,8 +855,9 @@ impl History {
                 }
             }
             // This one file cannot be cloned (`nodatacow`, an immutable flag,
-            // a file being executed). Everything else on the disk still can.
-            Refusal::File => {}
+            // a file being executed), or not now. Everything else on the disk
+            // still can.
+            Refusal::File | Refusal::Busy => {}
             Refusal::OutOfSpace => self.paused_for_space = true,
         }
     }
