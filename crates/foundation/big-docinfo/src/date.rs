@@ -665,11 +665,10 @@ impl LineCursor {
         self.scanned = at;
     }
 
-    /// Where the words that give the date its role start.
+    /// Where the words that give the date its role start: on its line ("Data: …"),
+    /// or on the line above when at most two words precede it ("nascido" / "em 13
+    /// de março").
     fn role_scope(&mut self, before_raw: &str) -> usize {
-        // The words that give the date its role sit on its line ("Data: …",
-        // "Vencimento …") or, when the date opens its line, on the line above…
-        // …or when only a word or two precede it ("nascido" / "em 13 de março").
         if self.words > 2 {
             return self.line_start;
         }
@@ -748,7 +747,7 @@ fn role_score(
     score
 }
 
-/// Tuple order: score, then position, then the ISO string.
+/// Whether `a` outranks `b`: a higher score, the earlier place, the later date.
 fn greater(a: &(i32, f64, String), b: &(i32, f64, String)) -> bool {
     match a.0.cmp(&b.0) {
         std::cmp::Ordering::Equal => match a.1.partial_cmp(&b.1) {

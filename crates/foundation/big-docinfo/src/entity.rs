@@ -69,8 +69,6 @@ const FALLBACK_TITLE_LINES: usize = 8;
 const OPENING_LINES: usize = 30;
 /// How much of the text must bear out a declared title: its first page or so.
 const DECLARED_TITLE_CHARS: usize = 8_000;
-/// Up to three words and a colon open a field rather than a title ("CPF:179…",
-/// "Local de pagamento: …"; "Compressão zstd em Btrfs: impacto…" is a title).
 /// A sentence that ends inside or at the end of the line is running text
 /// ("…ao todo. Alguém lembrou…", "…disseram na época."); "S.A." at the end is
 /// still a name.
@@ -101,7 +99,8 @@ static AFFILIATION: LazyLock<Regex> = LazyLock::new(|| {
 });
 /// A filing or billing code ("6730–02–P", "1–13–25"): number, dash, number, dash.
 static CODE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d+[-–]\d+[-–]\w").expect("valid"));
-/// A label of up to three words and its value: "Nome: Maria", "Médico :JOANA".
+/// A label of up to three words and its value: "Nome: Maria", "Médico :JOANA";
+/// "Compressão zstd em Btrfs: impacto…" is a title.
 static FIELD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(\S+\s+){0,2}\S+\s*:\s*\S").expect("valid"));
 /// The opening of a letterhead, normalized: "GOVERNO DO DISTRITO FEDERAL",
@@ -518,9 +517,8 @@ fn without_article_type(line: &str) -> &str {
         .map_or(line, |(at, _)| line[at..].trim_start())
 }
 
-/// What a journal prints above a title (its section, its name), a lone
-/// capitalized word ("TRANSPLANTATION"), and a poster's section headings set
-/// side by side ("Introduction Results", "Population and Methods").
+/// A paper's section, or a poster's set side by side ("Introduction Results",
+/// "Population and Methods").
 fn is_section_heading(line: &str) -> bool {
     line.split_whitespace().all(|word| {
         SECTION_WORDS
@@ -528,6 +526,8 @@ fn is_section_heading(line: &str) -> bool {
     })
 }
 
+/// What stands above a title and is none: an issuer's letterhead, a journal's
+/// section or name, a lone word in capitals ("TRANSPLANTATION").
 fn is_above_title(line: &str) -> bool {
     // A letterhead, in capitals or short, names the issuer, not the document.
     let cased_lower = line
