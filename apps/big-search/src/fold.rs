@@ -1,20 +1,12 @@
-//! Case and script folding: the one form names, pages and content words are
-//! compared in.
+//! Case and script folding: the one form names, pages and content words are compared
+//! in. Its tables and its order are part of what the indexes hold, so a change renames
+//! the analyzers in `analysis`.
 use crate::extract::max_extract_bytes;
 
-/// Lowercase and fold `s` the way every comparison of names, pages and
-/// content words does, so a person types a word the way they would write it
-/// by hand:
-///
-/// - the text is first composed as `compose` says;
-/// - accents and other marks go, whether the text carries them precomposed
-///   ("relatório") or decomposed, as names unpacked from macOS archives do
-///   ("relato\u{301}rio"); so does the dot that "İ" lowercases with;
-/// - Latin letters fold through tantivy's `AsciiFoldingFilter`, the table the
-///   content analyzer uses: "ß" is "ss", "Ł" is "l", "Æ" is "ae";
-/// - the other scripts fold as `fold_script_into` says.
-///
-/// ASCII text is only lowercased.
+/// Lowercases and folds `s` so that a word typed by hand finds it: composed as
+/// [`compose`] says, accents dropped whether precomposed or not, Latin letters through
+/// tantivy's `AsciiFoldingFilter` ("ß" is "ss", "Ł" is "l"), other scripts as
+/// [`fold_script_into`] says.
 #[must_use]
 pub(crate) fn fold_lower(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -22,8 +14,7 @@ pub(crate) fn fold_lower(s: &str) -> String {
     out
 }
 
-/// The same, into a buffer the caller reuses: page after page, that is one
-/// allocation instead of one per page.
+/// [`fold_lower`] appended to a buffer the caller reuses.
 pub(crate) fn fold_lower_into(s: &str, out: &mut String) {
     if s.is_ascii() {
         out.extend(s.chars().map(|c| c.to_ascii_lowercase()));
@@ -41,19 +32,14 @@ pub(crate) fn fold_lower_into(s: &str, out: &mut String) {
     });
 }
 
-/// `text` in NFKC, the form every comparison and every tokenizer starts from:
-/// Korean syllables decomposed into jamo and kana with a separate voicing mark
-/// (as macOS writes names), halfwidth katakana, Arabic presentation forms,
-/// compatibility ideographs, fullwidth Latin and ligatures ("ﬁ") become the
-/// characters people type. Text already in that form, nearly all of it, is not
-/// copied.
+/// `text` in NFKC, which every comparison and every tokenizer starts from: jamo,
+/// halfwidth kana, Arabic presentation forms, fullwidth Latin and ligatures become the
+/// characters people type. Text already in that form is not copied, and a copy stops at
+/// [`max_extract_bytes`], since one character can expand eighteenfold ("ﷺ").
 ///
-/// A copy stops at [`max_extract_bytes`]: one character can expand eighteenfold
-/// ("ﷺ"), and the extraction cap counts bytes before normalization.
-///
-/// Only the runs of non-ASCII text are checked and normalized, each with the
-/// ASCII character before it: NFKC leaves ASCII as it is and composes nothing
-/// into an ASCII character from its left, so a cut before one changes nothing.
+/// Only runs of non-ASCII text are normalized, each with the ASCII character before it:
+/// NFKC composes nothing into an ASCII character from its left, so a cut before one
+/// changes nothing.
 pub(crate) fn compose(text: &str) -> std::borrow::Cow<'_, str> {
     use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfkc_quick};
     let bytes = text.as_bytes();
@@ -90,7 +76,7 @@ pub(crate) fn compose(text: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// [`push_within_cap`] for text already normalized: whole when it fits.
+/// [`push_within_cap`] for normalized text, copied whole when it fits.
 fn push_str_within_cap(out: &mut String, text: &str, cap: usize) -> bool {
     if out.len() + text.len() <= cap {
         out.push_str(text);
@@ -99,8 +85,7 @@ fn push_str_within_cap(out: &mut String, text: &str, cap: usize) -> bool {
     push_within_cap(out, text.chars(), cap)
 }
 
-/// Pushes `chars` while they fit in `cap` bytes; false at the first that does
-/// not, which is left out with all after it.
+/// Pushes `chars` while they fit in `cap` bytes; false at the first that does not.
 fn push_within_cap(out: &mut String, chars: impl Iterator<Item = char>, cap: usize) -> bool {
     for c in chars {
         if out.len() + c.len_utf8() > cap {
@@ -111,8 +96,7 @@ fn push_within_cap(out: &mut String, chars: impl Iterator<Item = char>, cap: usi
     true
 }
 
-/// The index of the first byte of `bytes` above ASCII, 16 bytes at a time
-/// until the block that holds it.
+/// The index of the first byte above ASCII, searched 16 bytes at a time.
 fn first_non_ascii(bytes: &[u8]) -> Option<usize> {
     let (blocks, _) = bytes.as_chunks::<16>();
     let ascii_blocks = blocks
@@ -126,12 +110,10 @@ fn first_non_ascii(bytes: &[u8]) -> Option<usize> {
         .map(|i| skipped + i)
 }
 
-/// The folding of lowercase text that `AsciiFoldingFilter` leaves to others:
-/// combining marks dropped; Russian "ё" written "е", as it mostly is; Greek
-/// without its accents and with final "ς" as "σ"; Arabic alef without hamza,
-/// "ى" and Persian "ی" as "ي", Persian "ک" as "ك", "ة" as "ه" (each typed for
-/// the other, by keyboard or by habit), and no vowel signs or tatweel;
-/// traditional Chinese characters as their simplified forms ("會議" is "会议").
+/// Folds what `AsciiFoldingFilter` leaves: combining marks, vowel signs and tatweel
+/// dropped; "ё" as "е"; Greek without accents and "ς" as "σ"; Arabic and Persian
+/// letters typed for one another as one; traditional Chinese characters as simplified.
+/// `lowered` must be lowercase.
 pub(crate) fn fold_script_into(lowered: &str, out: &mut String) {
     for c in lowered.chars() {
         match c {
@@ -155,7 +137,7 @@ pub(crate) fn fold_script_into(lowered: &str, out: &mut String) {
 }
 
 thread_local! {
-    /// The whole text as one token through `AsciiFoldingFilter`.
+    /// Gives the whole text as one token through `AsciiFoldingFilter`.
     static ASCII_FOLDING: std::cell::RefCell<tantivy::tokenizer::TextAnalyzer> =
         std::cell::RefCell::new(
             tantivy::tokenizer::TextAnalyzer::builder(tantivy::tokenizer::RawTokenizer::default())
@@ -168,9 +150,9 @@ thread_local! {
 mod tests {
     use super::*;
 
-    /// Oracle: `nfkc()` over the whole text, which `compose` cuts into runs.
-    /// Every string of up to four characters from marks of several combining
-    /// classes, Hangul jamo, compatibility characters and ASCII.
+    /// The oracle is `nfkc()` over the whole text, for every string of up to four
+    /// characters from marks of several combining classes, jamo, compatibility
+    /// characters and ASCII.
     #[test]
     fn composed_runs_equal_whole_text_nfkc() {
         use unicode_normalization::UnicodeNormalization;
@@ -207,8 +189,6 @@ mod tests {
         assert!(composed.len() <= cap && composed.len() > cap - 33);
     }
 
-    /// What a person types matches what the name or page writes, in every script
-    /// the folding covers; other scripts pass through untouched.
     #[test]
     fn folding_matches_what_people_type() {
         for (written, typed) in [

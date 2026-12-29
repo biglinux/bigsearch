@@ -1,4 +1,5 @@
-//! Listing the name index without words to search for.
+//! Listing the name index without words to search for: the `list` and `largest` modes
+//! with a type filter, and the `count` and `list` commands.
 use super::names::{filter_clauses, stored_mime};
 use super::{Filter, Hit, file_name, is_under};
 use crate::index::fields;
@@ -9,11 +10,9 @@ use tantivy::query::{AllQuery, BooleanQuery, Occur, Query};
 use tantivy::schema::Value;
 use tantivy::{IndexReader, TantivyDocument};
 
-/// The `list` and `largest` modes with a type filter: what the name index
-/// holds matching `filter`, up to `limit`, in no particular order. The index answers the
-/// filter itself, so the ceiling counts matches rather than a sample of the
-/// whole index: cut first and filtered after, "every video in ~/Videos" would
-/// come back empty whenever the first files of the index held none.
+/// The files matching `filter`, up to `limit`, in no particular order. The index
+/// answers the filter itself: applied after the limit, it would see only the first
+/// files of the index.
 pub(crate) fn list_matching(
     reader: &IndexReader,
     filter: &Filter,
@@ -30,7 +29,6 @@ pub(crate) fn list_matching(
     collect_paths(reader, &BooleanQuery::new(clauses), limit)
 }
 
-/// The paths `query` matches, up to `limit`, as unranked hits.
 fn collect_paths(reader: &IndexReader, query: &dyn Query, limit: usize) -> Result<Vec<Hit>> {
     let searcher = reader.searcher();
     let f = fields(searcher.index())?;
@@ -60,21 +58,19 @@ fn collect_paths(reader: &IndexReader, query: &dyn Query, limit: usize) -> Resul
     Ok(hits)
 }
 
-/// How many entries are cataloged (alive indexed documents: files and the
-/// visible directories the scan indexes, with deletions excluded).
+/// How many files and folders the name index holds.
 pub fn count(reader: &IndexReader) -> u64 {
     crate::index::document_count(reader)
 }
 
-/// Every cataloged path, sorted and deduped. `under` keeps only paths
-/// inside that directory (or equal to it); `limit` caps the output.
+/// Every catalogued path in order, at most `limit`. `under` keeps that folder and what
+/// is inside it.
 pub fn list_paths(reader: &IndexReader, limit: usize, under: Option<&str>) -> Result<Vec<String>> {
     let searcher = reader.searcher();
     let f = fields(searcher.index())?;
     let under = under.map(|d| d.trim_end_matches('/'));
     let mut paths: Vec<String> = Vec::new();
-    // Walk each segment's document store directly; `alive_bitset` skips the
-    // tombstones the content pass leaves behind when it upserts a doc.
+    // `alive_bitset` skips the documents deleted since the last merge.
     for seg in searcher.segment_readers() {
         let store = seg.get_store_reader(0)?;
         for doc in store.iter::<TantivyDocument>(seg.alive_bitset()) {

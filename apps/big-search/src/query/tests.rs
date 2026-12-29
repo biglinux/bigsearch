@@ -46,12 +46,11 @@ pub(super) fn names(hits: Vec<Hit>) -> Vec<String> {
     hits.into_iter().map(|hit| hit.name).collect()
 }
 
-/// A reader of a catalogue that does not exist, for queries that never reach it.
+/// For queries that never reach the catalogue.
 fn no_catalogue() -> CatalogueReader {
     CatalogueReader::new(Path::new("/nonexistent/big-search/state.sqlite"))
 }
 
-/// A name index holding `paths`.
 fn index_of(label: &str, paths: &[PathBuf]) -> tantivy::IndexReader {
     let owned: Vec<String> = paths
         .iter()
@@ -60,7 +59,6 @@ fn index_of(label: &str, paths: &[PathBuf]) -> tantivy::IndexReader {
     index_with(label, &owned.iter().map(String::as_str).collect::<Vec<_>>())
 }
 
-/// The page `mode` answers for `filter` without query words.
 fn wordless_page(
     index: &tantivy::IndexReader,
     catalogue: &CatalogueReader,
@@ -86,13 +84,12 @@ fn wordless_page(
     .unwrap()
 }
 
-/// The file names of a page's hits, in order.
 fn page_names(outcome: &QueryOutcome) -> Vec<String> {
     outcome.hits.iter().map(|hit| hit.name.clone()).collect()
 }
 
-/// A catalogue recording `files` with the given modification times and
-/// sizes, in a fresh directory under `dir`.
+/// A catalogue recording `files` with their mtime and size, in a new folder under
+/// `dir`.
 fn catalogue_with(dir: &Path, files: &[(&Path, i64, u64)]) -> CatalogueReader {
     let db = dir.join("state/state.sqlite");
     let mut names = State::open(&db, NAME_NAMESPACE).unwrap();
@@ -103,7 +100,6 @@ fn catalogue_with(dir: &Path, files: &[(&Path, i64, u64)]) -> CatalogueReader {
     CatalogueReader::new(&db)
 }
 
-/// `run_query` over a name index alone, without origins.
 fn run_names(
     index: &IndexReader,
     q: &str,
@@ -127,8 +123,6 @@ fn run_names(
     .unwrap()
 }
 
-/// "Every PDF in my home folder" has no words to search for, and the name
-/// search finds nothing without one.
 #[test]
 fn list_mode_answers_wordless_queries() {
     let root = crate::test_env::scratch_dir("lsearch-list");
@@ -136,8 +130,7 @@ fn list_mode_answers_wordless_queries() {
     let other = root.join("elsewhere");
     std::fs::create_dir_all(&mine).unwrap();
     std::fs::create_dir_all(&other).unwrap();
-    // Real files: a hit whose file will not `stat` is dropped as gone, so
-    // a fixture of invented paths would prove nothing either way.
+    // Real files: a hit that cannot be read is dropped as gone.
     let wanted = mine.join("a.pdf");
     let paths = [wanted.clone(), mine.join("b.png"), other.join("c.pdf")];
     for path in &paths {
@@ -164,16 +157,12 @@ fn list_mode_answers_wordless_queries() {
         [wanted.to_string_lossy().as_ref()],
         "the png and the pdf outside the folder are filtered out"
     );
-    // The same filter through the name search finds nothing, which is the
-    // whole reason the mode exists.
     assert!(run(Mode::Name).hits.is_empty());
 }
 
-/// The `largest` mode is the `list` mode ordered by recorded size.
 #[test]
 fn largest_pages_by_size() {
     let root = crate::test_env::scratch_dir("lsearch-largest");
-    // Recorded (mtime, size), in neither name nor time order.
     let recorded = [
         ("small.iso", 100, 10),
         ("huge.iso", 300, 900),
@@ -198,7 +187,6 @@ fn largest_pages_by_size() {
             .collect::<Vec<_>>(),
     );
     let index = index_of("largest", &paths);
-    // "Large and old": everything not changed since 1000.
     let filter = Filter {
         under: Some(root.to_string_lossy().into_owned()),
         mtime: Some([i64::MIN, 1_000]),
@@ -208,7 +196,6 @@ fn largest_pages_by_size() {
         |offset, limit| wordless_page(&index, &catalogue, Mode::Largest, &filter, offset, limit);
 
     let first = page(0, 3);
-    // Same size: the path breaks the tie.
     assert_eq!(page_names(&first), ["huge.iso", "tie-a.iso", "tie-b.iso"]);
     assert_eq!((first.total, first.next_offset), (4, Some(3)));
     let last = page(3, 3);
@@ -216,14 +203,13 @@ fn largest_pages_by_size() {
     assert_eq!((last.total, last.next_offset), (4, None));
 }
 
-/// A type filter finds videos by what they are, extension or not.
 #[test]
 fn type_filter_finds_videos_by_content() {
     let dir = crate::test_env::scratch_dir("lsearch-mime-query");
     let mut stream = vec![0_u8; 188 * 4];
     stream.iter_mut().step_by(188).for_each(|byte| *byte = 0x47);
-    // Only types the bytes tell: a type known by its name alone needs the
-    // system's MIME database, which mime.rs tests on its own.
+    // Only types the bytes tell: one known by its name alone needs the system's MIME
+    // database, which the tests of `mime` cover.
     let files: [(&str, &[u8]); 3] = [
         ("clip.ts", &stream),
         ("recording", &stream),
@@ -268,8 +254,6 @@ fn type_filter_finds_videos_by_content() {
     );
 }
 
-/// A content hit's type comes from its name or inode where they settle it, and
-/// from the name index where only the bytes or the link's target tell it.
 #[test]
 fn content_hits_carry_their_type() {
     let dir = crate::test_env::scratch_dir("lsearch-content-mime");
@@ -285,7 +269,7 @@ fn content_hits_carry_their_type() {
     let link = dir.join("link");
     std::os::unix::fs::symlink(&read, &link).unwrap();
     let link = link.to_string_lossy().into_owned();
-    // `emptied` is left out of the name index: only its inode can type it.
+    // Left out of the name index, so only its inode can type it.
     let name = index_with("content-mime", &[&read, &link]);
     let content = content_index_with(
         "content-mime",
@@ -324,8 +308,6 @@ fn content_hits_carry_their_type() {
     );
 }
 
-/// A folder is its type in the name index, so the index keeps folders, or
-/// leaves them out, in the name search and the listing alike.
 #[test]
 fn kind_filter_keeps_folders_or_files() {
     let dir = crate::test_env::scratch_dir("lsearch-kind");
@@ -380,29 +362,23 @@ fn list_sees_past_the_ceiling() {
         ext: vec!["mp4".into(), "mkv".into()],
         ..Default::default()
     };
-    // A ceiling smaller than the files before the videos.
     let mut found: Vec<String> = list_matching(&index, &filter, 5)
         .unwrap()
         .into_iter()
         .map(|hit| hit.path)
         .collect();
     found.sort();
-    // `almost.mp4.part` is a `.part`, whatever its name holds; `Videos2`
-    // and `Videos-old` only begin like the folder.
     assert_eq!(
         found,
         ["/home/u/Videos/show.mp4", "/home/u/Videos/sub/film.MKV"]
     );
 }
 
-/// The `list` mode answers newest first by the catalogue's recorded times,
-/// counts every match, and pages through all of them.
 #[test]
 fn list_pages_newest_first() {
     let root = crate::test_env::scratch_dir("lsearch-newest");
     let pictures = root.join("Pictures");
     std::fs::create_dir_all(&pictures).unwrap();
-    // Recorded times, not in name or creation order.
     let recorded = [
         ("c.jpg", 300),
         ("a.jpg", 500),
@@ -438,7 +414,6 @@ fn list_pages_newest_first() {
     let first = page(0, 2);
     assert_eq!(page_names(&first), ["a.jpg", "b.JPG"]);
     assert_eq!((first.total, first.next_offset), (5, Some(2)));
-    // Enriched like any page: the file's own stat and extension.
     assert!(first.hits.iter().all(|hit| hit.available && hit.size == 1));
     assert_eq!(first.hits[1].ext, "jpg");
     let second = page(2, 2);
@@ -448,8 +423,7 @@ fn list_pages_newest_first() {
     assert_eq!(page_names(&last), ["e.png"]);
     assert_eq!((last.total, last.next_offset), (5, None));
 
-    // A file deleted before the watcher noticed is dropped from its page,
-    // and the next page still starts after the rows this one covered.
+    // The next page still starts after the rows this one covered.
     std::fs::remove_file(pictures.join("b.JPG")).unwrap();
     let first = page(0, 2);
     assert_eq!(page_names(&first), ["a.jpg"]);
@@ -457,8 +431,6 @@ fn list_pages_newest_first() {
     assert_eq!(page_names(&page(2, 2)), ["c.jpg", "d.jpg"]);
 }
 
-/// `under` keeps what is inside the folder and not the folder itself, as
-/// the catalogue's range does.
 #[test]
 fn under_leaves_the_folder_out() {
     let kept = |under: &str| -> Vec<String> {
@@ -482,22 +454,16 @@ fn under_leaves_the_folder_out() {
 #[test]
 fn count_and_list_cataloged_paths() {
     let index = index_with("list", &["/c/three.rs", "/a/one.txt", "/b/two.md"]);
-    // count = every cataloged file.
     assert_eq!(count(&index), 3);
-    // list = all paths, sorted.
     let all = list_paths(&index, 100, None).unwrap();
     assert_eq!(all, vec!["/a/one.txt", "/b/two.md", "/c/three.rs"]);
-    // --under scopes to a directory subtree.
     assert_eq!(
         list_paths(&index, 100, Some("/b")).unwrap(),
         vec!["/b/two.md"]
     );
-    // -n caps the output.
     assert_eq!(list_paths(&index, 1, None).unwrap(), vec!["/a/one.txt"]);
 }
 
-/// A page holds only its own hits; the total still counts every match,
-/// from the postings, though only the page's candidates were read.
 #[test]
 fn a_page_counts_all_matches() {
     let dir = crate::test_env::scratch_dir("lsearch-paged");
@@ -525,8 +491,8 @@ fn a_page_counts_all_matches() {
     assert_eq!(outcome.next_offset, Some(5));
 }
 
-/// Guards: regression: a page of no hits, which any client can ask for,
-/// panicked the thread answering a content search.
+/// Any client can ask for a page of no hits, and tantivy panics when asked to collect
+/// none.
 #[test]
 fn empty_page_still_counts() {
     let paths = ["/n/nota a.txt", "/n/nota b.txt"];
@@ -554,8 +520,8 @@ fn empty_page_still_counts() {
     }
 }
 
-/// Guards: regression: a content search filtered by folder after the
-/// candidate ceiling found nothing in a folder holding matches, silently.
+/// A folder filter after the ceiling can miss every match in the folder, so the cut
+/// must be reported.
 #[test]
 fn ceiling_cut_reported_truncated() {
     let mut paths: Vec<String> = (0..CANDIDATE_CEILING)
@@ -599,7 +565,6 @@ fn ceiling_cut_reported_truncated() {
     );
 }
 
-/// A file found by name and by content is one hit and counts once.
 #[test]
 fn both_mode_counts_each_file_once() {
     let dir = crate::test_env::scratch_dir("lsearch-both-total");
@@ -643,9 +608,9 @@ fn run_query_filters_paginates_and_enriches() {
     let p_txt = dir.join("item_one.txt");
     let p_md = dir.join("sub/item_two.md");
     let p_big = dir.join("item_three.txt");
-    std::fs::write(&p_txt, b"12345").unwrap(); // 5 bytes
+    std::fs::write(&p_txt, b"12345").unwrap();
     std::fs::write(&p_md, b"hello").unwrap();
-    std::fs::write(&p_big, vec![0u8; 2000]).unwrap(); // 2000 bytes
+    std::fs::write(&p_big, vec![0u8; 2000]).unwrap();
     let owned: Vec<String> = [&p_txt, &p_md, &p_big]
         .iter()
         .map(|p| p.to_string_lossy().into_owned())
@@ -654,7 +619,6 @@ fn run_query_filters_paginates_and_enriches() {
     let index = index_with("rq", &refs);
     let item = |filter: &Filter, page: &Page| run_names(&index, "item", Mode::Name, filter, page);
 
-    // Base: "item" matches all three; metadata is resolved server-side.
     let all = item(&Filter::default(), &Page::default());
     assert_eq!(all.total, 3);
     let txt = all
@@ -666,14 +630,12 @@ fn run_query_filters_paginates_and_enriches() {
     assert_eq!(txt.size, 5);
     assert!(txt.mtime > 0);
 
-    // ext filter (path-only) → the two .txt files.
     let f = Filter {
         ext: vec!["txt".into()],
         ..Default::default()
     };
     assert_eq!(item(&f, &Page::default()).total, 2);
 
-    // under filter (path-only) → only the file in sub/.
     let f = Filter {
         under: Some(dir.join("sub").to_string_lossy().into_owned()),
         ..Default::default()
@@ -682,7 +644,6 @@ fn run_query_filters_paginates_and_enriches() {
     assert_eq!(u.total, 1);
     assert!(u.hits[0].path.ends_with("item_two.md"));
 
-    // size filter (stat) → excludes the 2000-byte file.
     let f = Filter {
         size: Some([0, 10]),
         ..Default::default()
@@ -692,8 +653,6 @@ fn run_query_filters_paginates_and_enriches() {
     assert_pages_of_two(&index);
 }
 
-/// Pagination over the three `item` files: limit 2 → first page has
-/// next_offset; second page ends.
 fn assert_pages_of_two(index: &IndexReader) {
     let p0 = run_names(
         index,
@@ -722,9 +681,8 @@ fn assert_pages_of_two(index: &IndexReader) {
     assert_eq!(p1.next_offset, None);
 }
 
-/// `offline · on <name>` reads as "it lives on a disk you unplugged". With
-/// no removable or network source configured, a path that will not stat is
-/// gone and is dropped.
+/// Without a removable or network source, a file that cannot be read is gone, not
+/// offline.
 #[test]
 fn deleted_file_is_dropped() {
     let dir = crate::test_env::scratch_dir("lsearch-offline");
@@ -740,7 +698,6 @@ fn deleted_file_is_dropped() {
             gone.to_string_lossy().as_ref(),
         ],
     );
-    // Both are catalogued; only one still exists on disk.
     std::fs::remove_file(&gone).unwrap();
 
     let outcome = run_names(

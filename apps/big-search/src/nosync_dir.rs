@@ -1,28 +1,13 @@
-//! Tantivy directory that never calls `fsync`.
+//! Tantivy's `MmapDirectory` without its `fsync` calls and without its polling.
 //!
-//! Both indexes are a cache derived from the filesystem, so the worst a forced
-//! reboot can cost is documents whose commits did not reach the disk. The next
-//! start re-adds name documents the catalogue still lists
-//! (`recovery::match_name_index`); `big-search rebuild` re-indexes
-//! everything else. Paying `fsync` to avoid that costs far more than the work
-//! it saves: tantivy issues two per commit (the `meta.json` temporary at
-//! `MmapDirectory::atomic_write`, then the index directory at
-//! `sync_directory`), and on btrfs each one is a log-tree transaction that
-//! amplifies a few kilobytes into many block-layer writes.
+//! Both indexes are rebuilt from the sources, so a power cut costs at most the commits
+//! that did not reach the disk: a torn index fails to open and
+//! [`crate::index::open_or_create`] recreates it, and a stale one is repaired by
+//! `recovery`. Three calls are left out: on each segment file, on the `meta.json`
+//! temporary and on the directory.
 //!
-//! After a power cut the index may be torn rather than merely stale. That is
-//! survivable because a torn index fails to open and
-//! [`crate::index::open_or_create`] recreates it.
-//!
-//! All three of tantivy's sync sites are covered: the `meta.json` temporary and
-//! the directory (most of the daemon's calls, since most commits write no new
-//! segment) plus the per-segment sync in `SafeFileWriter`, which dominates
-//! instead during a bulk reindex.
-//!
-//! It also watches `meta.json` with inotify instead of letting `MmapDirectory`
-//! poll it. Tantivy's watcher opens, reads and checksums the file every 500 ms
-//! for as long as the index is open, one thread per index: an idle daemon would
-//! wake four times a second to learn that nothing had changed.
+//! `meta.json` is watched with inotify; tantivy's own watcher reads and checksums it
+//! every 500 ms, on a thread per index.
 use notify::event::{EventKind, ModifyKind, RenameMode};
 use notify::{Config, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
 use std::io::Write;
@@ -35,8 +20,7 @@ use tantivy::directory::{
     WatchCallbackList, WatchHandle, WritePtr,
 };
 
-/// Tantivy's own `SafeFileWriter` minus the `sync_data` on terminate. The bytes
-/// still reach the page cache; only the barrier is dropped.
+/// Tantivy's `SafeFileWriter` without the `sync_data` on terminate.
 struct UnsyncedFile(std::fs::File);
 
 impl Write for UnsyncedFile {
@@ -59,8 +43,8 @@ impl TerminatingWrite for UnsyncedFile {
 pub(crate) struct NoFsyncDirectory {
     inner: MmapDirectory,
     root: PathBuf,
-    /// Started by the first reader that asks to be told about commits; `None`
-    /// when inotify could not be set up, and tantivy's polling takes over.
+    /// Started by the first reader that follows commits; `None` when inotify is
+    /// unavailable, and tantivy's polling takes over.
     meta_watch: Arc<OnceLock<Option<MetaWatch>>>,
 }
 
@@ -73,13 +57,9 @@ impl NoFsyncDirectory {
         })
     }
 
-    /// The directory a query reads through: every file mapped with
-    /// `MADV_RANDOM`, so a page fault reads the page it needs instead of the
-    /// kernel's read-ahead window. A query touches a few blocks of a term
-    /// dictionary and a few posting lists; with read-ahead, the first query on a
-    /// cold cache reads most of the index on a disk with a large read-ahead
-    /// window. Not for the writer: merges read segments front to back, and
-    /// without read-ahead a build takes about twice as long.
+    /// For queries: maps every file `MADV_RANDOM`, or the kernel's read-ahead makes the
+    /// first query on a cold cache read most of the index. The writer keeps read-ahead:
+    /// merges read segments front to back.
     pub fn open_for_queries(root: &Path) -> tantivy::Result<Self> {
         Ok(Self {
             inner: MmapDirectory::open_with_madvice(root, tantivy::directory::Advice::Random)?,
@@ -89,7 +69,7 @@ impl NoFsyncDirectory {
     }
 }
 
-/// The readers to reload, and the inotify watch that tells when to.
+/// The readers to reload, and the watch that says when.
 struct MetaWatch {
     callbacks: Arc<WatchCallbackList>,
     _watcher: notify::RecommendedWatcher,
@@ -105,16 +85,16 @@ impl MetaWatch {
     fn start(root: &Path) -> Option<Self> {
         let callbacks = Arc::new(WatchCallbackList::default());
         let fired = callbacks.clone();
-        // Only the kinds that can publish a commit: notify's default adds
-        // IN_OPEN, and every reload opens files in this folder.
+        // Only the kinds that can publish a commit: notify's default adds IN_OPEN, and
+        // every reload opens files in this folder.
         let config = Config::default().with_event_kinds(
             EventKindMask::CREATE | EventKindMask::MODIFY_DATA | EventKindMask::MODIFY_NAME,
         );
         let mut watcher = RecommendedWatcher::new(
             move |event: notify::Result<notify::Event>| {
-                // A commit may be among events the watch lost.
+                // A commit may be among the events the watch lost.
                 if event.map_or(true, |event| event.need_rescan() || is_meta_commit(&event)) {
-                    // Same as tantivy's poller: wait for the reloads before the next event.
+                    // As tantivy's poller does: the reloads end before the next event.
                     let _ = fired.broadcast().wait();
                 }
             },
@@ -133,10 +113,9 @@ impl MetaWatch {
     }
 }
 
-/// Whether `event` is a new `meta.json` landing, the rename that publishes a
-/// commit. Opens and reads are left out on purpose: a reload reads the file, and
-/// counting that as a change would reload forever. Of a rename only the arrival
-/// counts: inotify reports it again as the `Both` pair, which would reload twice.
+/// Whether `event` is the rename of a new `meta.json` into place, which publishes a
+/// commit. A read must not count, or each reload would cause another. Of a rename only
+/// the arrival counts: inotify reports it again as the `Both` pair.
 fn is_meta_commit(event: &notify::Event) -> bool {
     matches!(
         event.kind,
@@ -163,9 +142,7 @@ impl Directory for NoFsyncDirectory {
         self.inner.exists(path)
     }
 
-    /// Same as `MmapDirectory`, except the finished segment file is not synced.
-    /// Reimplemented rather than delegated because the sync lives inside the
-    /// writer tantivy hands back, so there is no way to strip it afterwards.
+    /// Reimplemented because the sync is inside the writer `MmapDirectory` returns.
     fn open_write(&self, path: &Path) -> Result<WritePtr, OpenWriteError> {
         let file = std::fs::OpenOptions::new()
             .write(true)
@@ -184,12 +161,9 @@ impl Directory for NoFsyncDirectory {
         self.inner.atomic_read(path)
     }
 
-    /// Write-then-rename, like `MmapDirectory`, minus the `fsync` of the
-    /// temporary. The rename still makes the swap atomic against a *reader*; it
-    /// is a power cut that may leave the new content unwritten.
-    ///
-    /// The temporary is target + pid in the same directory: only the writer-lock
-    /// holder writes here, and the rename must stay in-directory to be atomic.
+    /// The rename is atomic for a reader; after a power cut the new content may be
+    /// missing. The pid alone makes the temporary's name unique: only the holder of the
+    /// writer lock writes here.
     fn atomic_write(&self, path: &Path, data: &[u8]) -> std::io::Result<()> {
         let target = self.root.join(path);
         let mut temp_name = target
@@ -213,9 +187,8 @@ impl Directory for NoFsyncDirectory {
         Ok(())
     }
 
-    /// Delegated on purpose: `MmapDirectory` locks with `flock`, and the daemon's
-    /// single-writer guarantee depends on it. The trait's default is a different
-    /// (file-existence) scheme, so inheriting it would silently weaken the lock.
+    /// `MmapDirectory` locks with `flock`, which the daemon's single writer depends on.
+    /// The trait's default tests for the file's existence instead.
     fn acquire_lock(&self, lock: &Lock) -> Result<DirectoryLock, LockError> {
         self.inner.acquire_lock(lock)
     }
@@ -224,11 +197,8 @@ impl Directory for NoFsyncDirectory {
         match self.meta_watch.get_or_init(|| MetaWatch::start(&self.root)) {
             Some(meta_watch) => {
                 let handle = meta_watch.callbacks.subscribe(watch_callback);
-                // A reader loads `meta.json` before it subscribes, and a commit in
-                // between is announced to nobody (tantivy's poller hid that by
-                // firing once at start and noticing changes 500 ms later).
-                // Reloading once now closes the gap; a reload with nothing new
-                // opens nothing.
+                // A reader loads `meta.json` before it subscribes, and nobody announces
+                // a commit made in between. Reloading once closes that gap.
                 let _ = meta_watch.callbacks.broadcast().wait();
                 Ok(handle)
             }
@@ -255,7 +225,6 @@ mod tests {
             b"first"
         );
 
-        // Overwrite must replace, not append or fail on an existing target.
         directory
             .atomic_write(Path::new("meta.json"), b"second")
             .unwrap();
@@ -276,8 +245,7 @@ mod tests {
         );
     }
 
-    /// A commit wakes the readers once, and reading `meta.json` (which is what a
-    /// reload does) wakes nobody: an open counted as a change reloads forever.
+    /// A reload reads `meta.json`: a read counted as a commit would reload forever.
     #[test]
     fn only_commits_wake_the_watch() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -294,8 +262,7 @@ mod tests {
             matches!(directory.meta_watch.get(), Some(Some(_))),
             "inotify watch did not start"
         );
-        // Subscribing reloads once, synchronously, to cover a commit that landed
-        // before the subscription.
+        // Subscribing reloads once, for a commit made before it.
         assert_eq!(calls.load(Ordering::SeqCst), 1, "no reload on subscribe");
 
         directory
@@ -318,8 +285,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2, "a read woke the watch");
     }
 
-    /// A reader opened before the commits sees them without being reopened:
-    /// the daemon's query readers live for its whole life.
+    /// The daemon's query readers live as long as it does.
     #[test]
     fn a_long_lived_reader_follows_commits() {
         let dir = crate::test_env::scratch_dir("bs-nosync-reload");
@@ -339,9 +305,7 @@ mod tests {
         drop(writer);
     }
 
-    /// The daemon's layout: the watcher writes through one instance, queries read
-    /// through another mapped for random reads. The query reader must still see
-    /// each commit, and its files must carry the advice (`rr` in smaps).
+    /// The daemon writes through one instance and reads queries through another.
     #[test]
     fn query_instance_follows_the_writer() {
         let dir = crate::test_env::scratch_dir("bs-nosync-query");
@@ -364,7 +328,8 @@ mod tests {
         }
         assert_eq!(reader.searcher().num_docs(), 2);
 
-        // Each mapping header names its file; its VmFlags line follows.
+        // Each mapping's header names its file; its VmFlags line follows, with `rr` for
+        // MADV_RANDOM.
         let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
         let mut in_index = false;
         let mut random = 0;
@@ -387,9 +352,6 @@ mod tests {
         drop(writer);
     }
 
-    /// Commit repeatedly through the real index stack. Run under `strace` this is
-    /// also the fsync-count probe; as a test it guards the part that matters
-    /// either way: dropping the syncs must not drop the data.
     #[test]
     fn commits_through_the_index_stay_searchable() {
         let dir = crate::test_env::scratch_dir("bs-nosync-idx");
@@ -417,8 +379,7 @@ mod tests {
             1
         );
 
-        // Reopening must still succeed: the integrity probe in `open_existing`
-        // runs here, so a meta.json/segment mismatch would fail the test.
+        // `open_existing` opens every segment `meta.json` names.
         drop(index);
         let reopened = crate::index::open_or_create(&dir).unwrap();
         assert_eq!(

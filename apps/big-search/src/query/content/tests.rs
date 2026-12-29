@@ -16,13 +16,12 @@ fn content_word_search() {
     assert_eq!(
         search_content(&content_index, "QUICK", 10).unwrap().len(),
         1
-    ); // lowercased
+    );
     assert!(
         search_content(&content_index, "missing", 10)
             .unwrap()
             .is_empty()
     );
-    // content word is not a filename match
     assert!(
         search(&index, "quick", &Filter::default(), 10)
             .unwrap()
@@ -30,9 +29,6 @@ fn content_word_search() {
     );
 }
 
-/// The last word is read as typed so far: it finds the words it begins,
-/// and a document holding exactly that word ranks first. Earlier words, and
-/// a last word under three letters, match whole words only.
 #[test]
 fn last_content_word_is_prefix() {
     let content = content_index_with(
@@ -54,15 +50,10 @@ fn last_content_word_is_prefix() {
     assert_eq!(paths("contrato"), ["/d/plural.txt"]);
     assert_eq!(paths("os rela"), ["/d/plural.txt"]);
     assert!(paths("re").is_empty());
-    // Only the last word begins others: "rel" is no word of plural.txt.
+    // "rel" is not the last word, and no word of plural.txt.
     assert!(paths("rel contratos").is_empty());
 }
 
-/// The spellings people treat as one find each other, because content words
-/// are folded like names: Russian е/ё, Greek with or without its accent,
-/// Arabic alef with or without hamza and with or without the article, a
-/// decomposed accent, the Turkish İ; one CJK character finds the words it
-/// opens.
 #[test]
 fn content_spellings_find_each_other() {
     let content = content_index_with(
@@ -98,9 +89,6 @@ fn content_spellings_find_each_other() {
     assert_eq!(paths("istanbul"), ["/d/tr.txt"]);
 }
 
-/// One CJK character is a term of its own: it is found wherever it stands,
-/// however many different characters follow it elsewhere (expanding it to
-/// the grams it begins stopped at 64).
 #[test]
 fn single_cjk_character_is_found() {
     let mut paths: Vec<String> = (0..70)
@@ -135,8 +123,7 @@ fn single_cjk_character_is_found() {
     }
 }
 
-/// An Arabic word typed so far, article included, finds the indexed word
-/// that lost its article.
+/// The index drops the article of "الاتصال" and holds "اتصال".
 #[test]
 fn typed_arabic_word_keeps_article() {
     let content = content_index_with(
@@ -153,8 +140,6 @@ fn typed_arabic_word_keeps_article() {
     }
 }
 
-/// A Russian or Ukrainian word finds its other case endings, wherever it
-/// stands in the query, and not words that only begin like it.
 #[test]
 fn slavic_words_find_their_other_endings() {
     let content = content_index_with(
@@ -183,8 +168,6 @@ fn slavic_words_find_their_other_endings() {
     assert_eq!(slavic_stem("кварталами"), Some("квартал"));
 }
 
-/// Every word finds its plural or singular, in both directions and whatever
-/// its place; the form as typed ranks first; a short word is left alone.
 #[test]
 fn content_words_match_plural_and_singular() {
     let content = content_index_with(
@@ -213,7 +196,6 @@ fn content_words_match_plural_and_singular() {
     assert_eq!(found[0], "/d/singular.txt");
     assert!(found.contains(&"/d/plural.txt".to_string()), "{found:?}");
     assert!(paths("imagem flor").contains(&"/d/again.txt".to_string()));
-    // "mais" is no plural of "mail".
     assert!(paths("mais servidor").is_empty());
 }
 
@@ -228,7 +210,6 @@ fn accent_insensitive() {
         )],
     );
 
-    // content folds accents both ways
     assert_eq!(
         search_content(&content_index, "goncalves", 10)
             .unwrap()
@@ -239,7 +220,6 @@ fn accent_insensitive() {
         search_content(&content_index, "antônio", 10).unwrap().len(),
         1
     );
-    // name (ngram) folds too
     assert_eq!(
         search(&index, "relatorio", &Filter::default(), 10)
             .unwrap()
