@@ -687,6 +687,9 @@ impl WatchLoop<'_> {
         // Before the index, which may take long or fail: a save falls due for the
         // worker meanwhile, and the document may have left its path.
         self.send_history(batch.history_events, batch.history_missed);
+        for path in &batch.moved {
+            self.watches.note_moved(path)?;
+        }
         let mut outcome = self.reconcile_heard(&batch.paths, &batch.folders)?;
         if !batch.attributes.is_empty() {
             let reread = content::mark_content_stale(&batch.attributes)

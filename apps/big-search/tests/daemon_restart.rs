@@ -384,6 +384,70 @@ fn rebuild_keeps_unplugged_source() {
     assert_eq!(content_hits("zebra"), 1);
 }
 
+/// Unmounting leaves the empty folder the disk was mounted on.
+#[test]
+fn unmounted_disk_stays_in_search() {
+    let sandbox = Sandbox::new("bs-unmounted-live");
+    let parent = sandbox.home.join("disks");
+    let disk = parent.join("disk");
+    std::fs::create_dir_all(disk.join("sub")).unwrap();
+    std::fs::write(disk.join("sub/onusb.txt"), "zebra").unwrap();
+    std::fs::write(parent.join("beside.txt"), "giraffe").unwrap();
+    let config = sandbox.data.join("cfg/big-search/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "[[source]]\npath = \"{}\"\n\n[[source]]\npath = \"{}\"\nremovable = true\n",
+            sandbox.home.display(),
+            disk.display()
+        ),
+    )
+    .unwrap();
+    let _daemon = sandbox.start();
+    sandbox.await_docs_watched();
+    assert!(settles(|| sandbox.name_hits("onusb") == 1));
+
+    let stays_after = |step: &str| {
+        std::fs::write(sandbox.docs.join(step), "x").unwrap();
+        assert!(settles(|| sandbox.name_hits(step) == 1), "{step}");
+        assert_eq!(sandbox.name_hits("onusb"), 1, "{step}");
+    };
+    std::fs::rename(disk.join("sub"), sandbox.base.join("unmounted")).unwrap();
+    stays_after("emptied");
+    std::fs::rename(&disk, sandbox.base.join("mounted")).unwrap();
+    std::fs::create_dir(&disk).unwrap();
+    stays_after("mountpoint");
+    std::fs::rename(&parent, sandbox.base.join("replaced")).unwrap();
+    std::fs::create_dir_all(&disk).unwrap();
+    stays_after("parent");
+    assert_eq!(sandbox.name_hits("beside"), 0);
+}
+
+/// Both renames fit in one batch, after which the folder reads as it was.
+#[test]
+fn folder_moved_back_is_watched() {
+    let sandbox = Sandbox::new("bs-moved-back");
+    let folder = sandbox.docs.join("folder");
+    let away = sandbox.docs.join("away");
+    std::fs::create_dir_all(folder.join("sub")).unwrap();
+    std::fs::write(folder.join("sub/early.txt"), "x").unwrap();
+    let _daemon = sandbox.start();
+    sandbox.await_docs_watched();
+    assert!(settles(|| sandbox.name_hits("early") == 1));
+
+    std::fs::rename(&folder, &away).unwrap();
+    std::fs::rename(&away, &folder).unwrap();
+    std::fs::write(sandbox.docs.join("marker"), "x").unwrap();
+    assert!(settles(|| sandbox.name_hits("marker") == 1));
+    assert_eq!(sandbox.name_hits("early"), 1);
+
+    std::fs::write(folder.join("top.txt"), "x").unwrap();
+    std::fs::write(folder.join("sub/deep.txt"), "x").unwrap();
+    assert!(settles(|| sandbox.name_hits("top") == 1), "folder");
+    assert!(settles(|| sandbox.name_hits("deep") == 1), "folder/sub");
+}
+
 #[test]
 fn removed_source_leaves_on_restart() {
     let sandbox = Sandbox::new("bs-removed-source");

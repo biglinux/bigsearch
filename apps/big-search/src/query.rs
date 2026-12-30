@@ -350,13 +350,25 @@ impl OfflineSources {
         let Some(source) = crate::sources::configured().owner(path) else {
             return false;
         };
-        if !source.retained_when_unavailable() {
-            return false; // a missing file there is a deleted one
-        }
-        *self
-            .answered
-            .entry(source.id.clone())
-            .or_insert_with(|| !source.is_available())
+        self.keeps_unplugged(source)
+    }
+
+    /// Whether an unplugged source kept in the catalogue lies below `folder`. No other
+    /// source is asked: a share whose server is gone may never answer.
+    pub(crate) fn any_below(&mut self, folder: &Path) -> bool {
+        crate::sources::configured()
+            .all()
+            .iter()
+            .any(|source| source.path.starts_with(folder) && self.keeps_unplugged(source))
+    }
+
+    fn keeps_unplugged(&mut self, source: &crate::sources::Source) -> bool {
+        // A file missing from any other source is a deleted one.
+        source.retained_when_unavailable()
+            && *self
+                .answered
+                .entry(source.id.clone())
+                .or_insert_with(|| !source.is_available())
     }
 }
 

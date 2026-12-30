@@ -125,6 +125,15 @@ impl Watches {
             .is_some_and(|(_, inode)| !metadata.is_dir() || inode != metadata.ino()))
     }
 
+    /// List a folder that moved under no inode: its watch and those below went along, so
+    /// the folder now at `dir` is another even when it is the same one, back in place.
+    pub(super) fn note_moved(&mut self, dir: &Path) -> Result<()> {
+        if self.dirs.contains(dir)? {
+            self.dirs.set(dir, 0, 0);
+        }
+        Ok(())
+    }
+
     /// Place the watch on `dir`. An unreadable folder stays listed for the
     /// catch-up. Any other failure but a vanished folder keeps this run from being
     /// recorded, and only the first is logged.

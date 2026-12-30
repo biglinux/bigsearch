@@ -108,6 +108,9 @@ pub(super) struct WatchBatch {
     /// What had its tags or permissions changed, which shows in neither its size nor its
     /// time. At most [`MAX_PATHS`]: past it a file keeps the text it was read with.
     pub(super) attributes: HashSet<PathBuf>,
+    /// What a rename took from its path, at most [`MAX_PATHS`]: past it the folders of
+    /// the batch are walked whole. A folder may be back by the time the batch is applied.
+    pub(super) moved: HashSet<PathBuf>,
     origin_paths: Vec<PathBuf>,
     origin_overflow: bool,
     /// What left its path, in the order heard, at most [`MAX_DEPARTURES`]: past it a
@@ -132,6 +135,7 @@ impl WatchBatch {
             folders: BTreeSet::new(),
             rescan: None,
             attributes: HashSet::new(),
+            moved: HashSet::new(),
             origin_paths: Vec::new(),
             origin_overflow: false,
             origin_departures: Vec::new(),
@@ -279,6 +283,13 @@ impl WatchBatch {
             && self.attributes.len() < MAX_PATHS
         {
             self.attributes.extend(event.paths.iter().cloned());
+        }
+        if matches!(
+            event.kind,
+            EventKind::Modify(ModifyKind::Name(RenameMode::From))
+        ) && self.moved.len() < MAX_PATHS
+        {
+            self.moved.extend(event.paths.iter().cloned());
         }
         for path in event.paths {
             self.add_path(path, roots);

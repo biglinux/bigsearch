@@ -4,6 +4,7 @@
 use super::Watches;
 use crate::catalogue::{self, State};
 use crate::index::Fields;
+use crate::query::OfflineSources;
 use crate::scan;
 use anyhow::Result;
 use std::collections::HashSet;
@@ -53,7 +54,7 @@ struct ReconcilePass<'a> {
     /// Judge each path as new; its record then only tells whether to evict.
     forced: bool,
     outcome: scan::ReconcileOutcome,
-    offline_sources: Option<crate::query::OfflineSources>,
+    offline_sources: OfflineSources,
 }
 
 impl<'a> ReconcilePass<'a> {
@@ -65,7 +66,7 @@ impl<'a> ReconcilePass<'a> {
             watched: None,
             forced: false,
             outcome: scan::ReconcileOutcome::default(),
-            offline_sources: None,
+            offline_sources: OfflineSources::default(),
         }
     }
 
@@ -120,7 +121,7 @@ impl<'a> ReconcilePass<'a> {
                     &sources,
                     false,
                     &mut self.offline_sources,
-                )
+                )?
             {
                 self.outcome.removed();
             }
@@ -141,7 +142,7 @@ impl<'a> ReconcilePass<'a> {
                 path,
                 gone,
                 &mut self.offline_sources,
-            )
+            )?
         {
             self.outcome.removed();
         }
@@ -162,7 +163,7 @@ impl<'a> ReconcilePass<'a> {
         // small ext4 folder is one block: the inode tells them apart, and the old
         // folder's rows leave before the new one is read.
         if recorded.is_some() && watches.listed_as_other(path, metadata)? {
-            evict(
+            let evicted = evict(
                 self.writer,
                 self.f,
                 state,
@@ -170,7 +171,10 @@ impl<'a> ReconcilePass<'a> {
                 path,
                 false,
                 &mut self.offline_sources,
-            );
+            )?;
+            if !evicted {
+                return Ok(());
+            }
             self.outcome.removed();
             recorded = None;
         }
@@ -218,8 +222,9 @@ impl<'a> ReconcilePass<'a> {
     }
 }
 
-/// Drop a catalogued path that vanished or left the scope, with its tree. Returns
-/// `false` when it is kept: a vanished path on an unplugged source.
+/// Drop a catalogued path that vanished or left the scope, with its tree. What it held
+/// of an unplugged removable or network source stays, and `false` tells that all of it
+/// does: an unmounted disk leaves its empty mount point at the path.
 pub(super) fn evict(
     writer: &IndexWriter,
     f: &Fields,
@@ -227,25 +232,29 @@ pub(super) fn evict(
     watches: &mut Watches,
     path: &Path,
     gone: bool,
-    offline_sources: &mut Option<crate::query::OfflineSources>,
-) -> bool {
-    // An unplugged removable or network source keeps its rows.
-    if gone
-        && offline_sources
-            .get_or_insert_with(crate::query::OfflineSources::default)
-            .is_retained_offline(path)
-    {
-        return false;
+    offline_sources: &mut OfflineSources,
+) -> Result<bool> {
+    if offline_sources.is_retained_offline(path) {
+        return Ok(false);
     }
     // A folder moved away, to the trash included, is one event naming the
     // folder and none for what it held: its whole tree goes.
-    scan::delete_tree(writer, f, path);
-    state.remove_tree(path);
+    if offline_sources.any_below(path) {
+        for held in state.tree(path)? {
+            if !offline_sources.is_retained_offline(&held) {
+                scan::delete_path(writer, f, &held);
+                state.remove(&held);
+            }
+        }
+    } else {
+        scan::delete_tree(writer, f, path);
+        state.remove_tree(path);
+    }
     // notify drops the watches of a deleted or moved folder itself.
     if gone {
         watches.dirs.remove_tree(path);
     } else {
         watches.forget_tree(path);
     }
-    true
+    Ok(true)
 }
