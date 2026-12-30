@@ -2,8 +2,8 @@
 //! under the data folder. `shared_history` is what other modules call, `worker`
 //! follows the watcher's events, `pending` holds the documents it waits for, `store`
 //! is the schema, `disk` the copy, `eligibility` which files earn a version,
-//! `departures` renames and deletions, `missing` the documents found gone, `retention`
-//! what is dropped.
+//! `departures` renames and deletions, `missing` the documents found gone, `orphans`
+//! the copies that lost their record, `retention` what is dropped.
 //!
 //! A copy shares the live file's blocks until the next save, which most editors
 //! make through a new file: each superseded version then costs its full size,
@@ -25,6 +25,7 @@ mod departures;
 mod disk;
 mod eligibility;
 mod missing;
+mod orphans;
 mod pending;
 mod retention;
 mod shared_history;
@@ -263,7 +264,7 @@ impl History {
     /// Erase every version, those of a store turned off too.
     ///
     /// Objects go before rows: on a full disk a `DELETE` needs the space they
-    /// free, and the start's orphan sweep removes the rows a crash leaves behind.
+    /// free, and the sweep of the next start removes the rows a crash leaves behind.
     pub(crate) fn forget_everything(&mut self) -> Result<()> {
         let Some(conn) = &self.conn else {
             match std::fs::remove_dir_all(&self.objects) {
@@ -293,8 +294,9 @@ impl History {
             .collect::<rusqlite::Result<_>>()?;
         let erased = self.erase_rows(conn, &every_row);
         self.copying.clear();
+        let nameless_erased = self.erase_nameless(conn);
         sqlite::erase_deleted_rows(conn)?;
-        erased?;
+        erased.and(nameless_erased)?;
         self.paused_for_space = false;
         log::info!("every kept version was forgotten");
         Ok(())
@@ -312,7 +314,7 @@ impl History {
             Some(conn) => conn,
             None => {
                 let db = crate::paths::history_db_path();
-                if !db.exists() {
+                if !db.exists() && !self.objects.exists() {
                     return Ok(());
                 }
                 opened = open_store(&db)?;
@@ -331,10 +333,12 @@ impl History {
         file_ids.dedup();
         let erased = self.erase_rows(conn, &file_ids);
         self.copying.retain(|_, id| !file_ids.contains(id));
+        // One of them may be of this document.
+        let nameless_erased = self.erase_nameless(conn);
         // Also when the rows went before, by housekeeping or by a forget that
         // failed here: the document's name must leave the disk too.
         sqlite::erase_deleted_rows(conn)?;
-        erased
+        erased.and(nameless_erased)
     }
 
     /// Delete these rows with their versions, objects first as in

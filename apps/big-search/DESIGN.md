@@ -266,7 +266,9 @@ is its only way back once somebody saves over it.
 Together they use a twentieth of the disk, at most 10 GiB, and one document at
 most a tenth of that: past it only its three newest stay. They stop while the
 disk has less than 2 GiB free, or less than 10 times what they cost, and the
-oldest are dropped until free space is a quarter above that.
+ones replaced longest ago are dropped until free space is a quarter above that.
+The newest version costs nothing while its document exists; once that is gone it
+counts, from the day it was missed.
 
 A document's versions belong to a row keyed by its path, and the row follows the
 document only through what the watcher hears, in the order it hears it:
@@ -291,10 +293,11 @@ document; it can be erased through the path it left, and it expires like a
 missing document's, after 7 days. Matching rows to files by inode instead would
 hand one document's text to another when an inode is reused.
 
-A clone without a row gets a parked one at the next start instead of being
-deleted: a crash may have come before its row, but a database that was lost or
-put back from a backup leaves every clone looking the same. Nobody can tell its
-document, so only its age or `clear_history` erases it.
+A clone without a row gets one without a path at the next start instead of being
+deleted (`history/orphans.rs`): a crash may have come before its row, but a
+database that was lost or put back from a backup leaves every clone looking the
+same. Nobody can tell its document, so it expires after 7 days, and forgetting
+any document erases it, since it may be of that one.
 
 `save_version` refuses a path that lists versions but leads elsewhere through a
 link: the restore that follows would write one document over another.

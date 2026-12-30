@@ -60,12 +60,14 @@ pub fn check_kept_paths(history: &SharedHistory) -> Result<()> {
         .collect();
 
     let now = now_secs();
-    let store = history.lock();
+    let mut store = history.lock();
     let Some(conn) = &store.conn else {
         return Ok(());
     };
     let mut expired = Vec::new();
+    let mut newly_missing = false;
     for (path, kept, found) in checked {
+        newly_missing |= matches!(found, AtKey::Nothing) && kept.missing_since.is_none();
         match found {
             AtKey::Other => park_if_unchanged(conn, &kept, path.as_deref())?,
             AtKey::Link => set_missing(conn, &kept, path.as_deref(), BEHIND_LINK)?,
@@ -78,7 +80,9 @@ pub fn check_kept_paths(history: &SharedHistory) -> Result<()> {
             }
         }
     }
-    store.erase_rows(conn, &expired)
+    let erased = store.erase_rows(conn, &expired);
+    store.budget_unchecked |= newly_missing;
+    erased
 }
 
 fn at_key(

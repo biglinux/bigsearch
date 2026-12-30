@@ -248,45 +248,6 @@ fn disabled_store_erases_its_files() {
     assert!(!crate::paths::history_db_path().exists());
 }
 
-/// A new database after the old one was lost, or an older one from a backup.
-#[test]
-fn nameless_copy_waits_to_expire() {
-    let (dir, store) = store_with_versions("bs-history-lost-rows", &["aa/kept"]);
-    let shard = dir.join("objects/aa");
-    std::fs::create_dir_all(&shard).unwrap();
-    for (name, text) in [
-        ("kept", "v1"),
-        ("nameless", "v0"),
-        ("cloning", "v2"),
-        ("empty", ""),
-    ] {
-        std::fs::write(shard.join(name), text).unwrap();
-    }
-    let history = SharedHistory::new(store);
-    history.lock().copying.insert("aa/cloning".to_owned(), 1);
-
-    let sweep = |missing_for: i64| {
-        let mut store = history.lock();
-        store.sweep_orphans().unwrap();
-        let conn = store.conn.as_ref().unwrap();
-        conn.execute(
-            "UPDATE files SET missing_since = missing_since - ?1 WHERE current_path IS NULL",
-            [missing_for],
-        )
-        .unwrap();
-        drop(store);
-        check_kept_paths(&history).unwrap();
-        kept_objects(&history.lock())
-    };
-    let day = 24 * 60 * 60;
-    assert_eq!(sweep(0), ["aa/kept", "aa/nameless"]);
-    assert_eq!(sweep(6 * day), ["aa/kept", "aa/nameless"]);
-    assert!(shard.join("nameless").exists() && !shard.join("empty").exists());
-    assert_eq!(sweep(2 * day), ["aa/kept"]);
-    assert!(shard.join("kept").exists() && !shard.join("nameless").exists());
-    assert!(shard.join("cloning").exists());
-}
-
 #[test]
 fn every_object_gets_its_own_name() {
     let first = object_name().unwrap();
@@ -320,50 +281,15 @@ pub(super) fn store_with_versions(
 }
 
 pub(super) fn kept_objects(store: &History) -> Vec<String> {
-    let mut objects = store.all_object_names().unwrap();
+    let mut objects: Vec<String> = (store.conn.as_ref().unwrap())
+        .prepare("SELECT object FROM versions")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
     objects.sort();
     objects
-}
-
-#[test]
-fn sweep_drops_rows_without_objects() {
-    let (dir, mut store) = store_with_versions("bs-history-sweep", &["aa/kept", "aa/lost"]);
-    let shard = dir.join("objects/aa");
-    std::fs::create_dir_all(&shard).unwrap();
-    std::fs::write(shard.join("kept"), "v1").unwrap();
-    std::fs::write(dir.join("objects/notes.txt"), "not a shard").unwrap();
-
-    store.sweep_orphans().unwrap();
-    assert_eq!(kept_objects(&store), ["aa/kept"]);
-    assert!(shard.join("kept").exists());
-    assert!(dir.join("objects/notes.txt").exists());
-}
-
-/// Taking an unreadable shard for an empty one would drop its rows, then its
-/// objects.
-#[test]
-fn unreadable_shard_keeps_versions() {
-    if crate::test_env::runs_as_root() {
-        return;
-    }
-    use std::os::unix::fs::PermissionsExt;
-    let (dir, mut store) = store_with_versions("bs-history-sweep-denied", &["bb/one"]);
-    let shard = dir.join("objects/bb");
-    std::fs::create_dir_all(&shard).unwrap();
-    std::fs::write(shard.join("one"), "v1").unwrap();
-    std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o000)).unwrap();
-
-    let swept = store.sweep_orphans();
-    std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(swept.is_err());
-    assert_eq!(kept_objects(&store), ["bb/one"]);
-    assert!(shard.join("one").exists());
-
-    // Nor is a folder of objects that cannot be listed.
-    std::fs::rename(dir.join("objects"), dir.join("elsewhere")).unwrap();
-    std::fs::write(dir.join("objects"), "not a folder").unwrap();
-    assert!(store.sweep_orphans().is_err());
-    assert_eq!(kept_objects(&store), ["bb/one"]);
 }
 
 #[test]
