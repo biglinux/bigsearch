@@ -161,7 +161,7 @@ pub fn extract_max_bytes() -> usize {
     } else {
         adaptive_extract_max_mb()
     };
-    mb.clamp(1, 128).saturating_mul(MIB) as usize
+    (mb * MIB) as usize
 }
 
 /// The cap as the service's `extract-cap:` capability states it.
@@ -174,9 +174,15 @@ pub(crate) fn extract_max_mb_label() -> String {
     }
 }
 
-/// The extraction cap asked for, in MiB; 0 asks for the adaptive one.
+/// Text kept of one file is held in memory, by each reading thread.
+const LARGEST_EXTRACT_MB: u64 = 128;
+
+/// The extraction cap asked for, in MiB, up to [`LARGEST_EXTRACT_MB`]; 0 asks for the
+/// adaptive one.
 fn configured_extract_max_mb() -> u64 {
-    env_u64("BIG_SEARCH_EXTRACT_MAX_MB").unwrap_or_else(|| read_config().defaults.extract_max_mb)
+    env_u64("BIG_SEARCH_EXTRACT_MAX_MB")
+        .unwrap_or_else(|| read_config().defaults.extract_max_mb)
+        .min(LARGEST_EXTRACT_MB)
 }
 
 fn adaptive_extract_max_mb() -> u64 {
@@ -325,7 +331,7 @@ names_only = false      # true opens no file, whatever else is set
 content_index_mode = \"auto\" # basic knows which files hold a word; freqs also how
                         # often, and ranks better. auto takes basic below 6 GiB,
                         # once, when the index of contents is made
-extract_max_mb = 0      # text kept of each file. 0 = automatic, from 4 to 32
+extract_max_mb = 0      # text kept of each file, up to 128. 0 = automatic, 4 to 32
 text_max_mb = 0         # largest plain text file read. 0 = any size
 office_max_mb = 0       # largest office document read. 0 = automatic, 64 or 256
 pdf_max_mb = 0          # largest PDF read. 0 = any size
@@ -431,6 +437,16 @@ mod tests {
         assert!(super::low_memory_capacity(None));
         assert!(super::low_memory_capacity(Some(0)));
         assert_eq!(super::adaptive_extract_max_mb_for(None), 8);
+    }
+
+    #[test]
+    fn stated_extract_cap_is_applied() {
+        let _lock = crate::test_env::env_lock();
+        for (asked, applied) in [("7", 7), ("500", 128)] {
+            let _cap = crate::test_env::EnvVarGuard::set("BIG_SEARCH_EXTRACT_MAX_MB", asked);
+            assert_eq!(super::extract_max_bytes(), applied << 20);
+            assert_eq!(super::extract_max_mb_label(), format!("{applied} MiB"));
+        }
     }
 
     #[test]

@@ -29,14 +29,10 @@ pub(super) fn read_epub(path: &Path) -> Option<(String, Option<String>)> {
     let mut text = String::new();
     let mut seen = std::collections::HashSet::new();
     for href in &spine {
-        if !seen.insert(href.as_str()) {
+        let name = entry_name(base, href);
+        if !seen.insert(name.clone()) {
             continue;
         }
-        let name = if base.is_empty() {
-            percent_decoded(href)
-        } else {
-            format!("{base}/{}", percent_decoded(href))
-        };
         if let Some(chapter) = part(&name) {
             text.push_str(&html_text(&chapter));
             text.push('\n');
@@ -120,6 +116,24 @@ pub(super) fn epub_spine(opf: &[u8]) -> (Option<String>, Vec<String>) {
     (title, spine)
 }
 
+/// The archive entry `href` leads to from the folder `base`. A fragment names a place
+/// inside the chapter.
+fn entry_name(base: &str, href: &str) -> String {
+    let link = href.split_once('#').map_or(href, |(link, _)| link);
+    let link = percent_decoded(link);
+    let mut parts: Vec<&str> = Vec::new();
+    for part in base.split('/').chain(link.split('/')) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    parts.join("/")
+}
+
 fn percent_decoded(href: &str) -> String {
     let bytes = href.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -128,6 +142,7 @@ fn percent_decoded(href: &str) -> String {
         if bytes[i] == b'%'
             && let Some(byte) = href
                 .get(i + 1..i + 3)
+                .filter(|hex| hex.bytes().all(|digit| digit.is_ascii_hexdigit()))
                 .and_then(|hex| u8::from_str_radix(hex, 16).ok())
         {
             out.push(byte);

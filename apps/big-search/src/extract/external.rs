@@ -13,6 +13,10 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
+/// How much of a document that failed is read again, looking for a disk error: a PDF has
+/// no limit of its own on its size.
+const MAX_REREAD_BYTES: u64 = 64 << 20;
+
 /// The output of `program` on `path`, up to `max_bytes`. `None` when it could not run,
 /// or failed without writing anything.
 pub(super) fn run_capped(
@@ -45,9 +49,9 @@ pub(super) fn run_capped(
     // program by a signal, without a code.
     if !was_cut
         && status.code().is_some_and(|code| code != 0)
-        && let Some(mut document) = regular_file::open(path)
+        && let Some(document) = regular_file::open(path)
     {
-        let _ = io::copy(&mut document, &mut io::sink());
+        let _ = io::copy(&mut document.take(MAX_REREAD_BYTES), &mut io::sink());
     }
     if bytes.is_empty() && !was_cut && !status.success() {
         return None;

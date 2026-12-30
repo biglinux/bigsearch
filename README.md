@@ -147,7 +147,7 @@ on its own, such as `node_modules/` or `target/`.
 The service uses up to 512 MB of memory and sizes itself by that limit: it reads
 4 MiB of text per file and office documents up to 64 MiB. To allow more, raise
 `MemoryHigh` and `MemoryMax` with `systemctl --user edit big-search`, or set
-`extract_max_mb` and `office_max_mb`.
+`extract_max_mb`, up to 128, and `office_max_mb`.
 
 ### Environment variables
 

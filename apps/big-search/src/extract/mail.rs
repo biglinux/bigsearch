@@ -167,7 +167,9 @@ fn bytes_of(latin1: &str) -> Vec<u8> {
 /// Text of a charset this does not read keeps its ASCII words.
 fn decode_charset(bytes: Vec<u8>, charset: &str) -> String {
     let charset = charset.to_ascii_lowercase();
-    if ["8859-1", "8859-15", "1252", "latin1"]
+    if charset.ends_with("8859-15") {
+        bytes.into_iter().map(latin_9).collect()
+    } else if ["8859-1", "1252", "latin1"]
         .iter()
         .any(|western| charset.ends_with(western))
     {
@@ -176,6 +178,21 @@ fn decode_charset(bytes: Vec<u8>, charset: &str) -> String {
         undeclared(bytes)
     } else {
         lossy_utf8(bytes)
+    }
+}
+
+/// ISO 8859-15: Latin-1 with eight signs replaced by the euro and letters.
+fn latin_9(byte: u8) -> char {
+    match byte {
+        0xA4 => '€',
+        0xA6 => 'Š',
+        0xA8 => 'š',
+        0xB4 => 'Ž',
+        0xB8 => 'ž',
+        0xBC => 'Œ',
+        0xBD => 'œ',
+        0xBE => 'Ÿ',
+        _ => windows_1252(byte),
     }
 }
 
@@ -310,6 +327,8 @@ Content-Transfer-Encoding: base64\r\n\r\nJVBERi0=\r\n--b1--\r\n";
         assert!(text.contains("Reunião"), "{text}");
         let latin = b"Subject: Ola\nContent-Type: text/plain; charset=ISO-8859-1\n\nRelat\xf3rio\n";
         assert!(mail_text(latin).expect("text").0.contains("Relatório"));
+        let latin_9 = b"Content-Type: text/plain; charset=ISO-8859-15\n\n10 \xa4, c\xbdur\n";
+        assert!(mail_text(latin_9).expect("text").0.contains("10 €, cœur"));
         // Most mail that says Latin-1 is Windows-1252, whose 0x9C is a letter.
         for charset in ["windows-1252", "iso-8859-1"] {
             let mut eml = format!("Content-Type: text/plain; charset={charset}\n\n").into_bytes();

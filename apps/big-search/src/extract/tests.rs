@@ -275,6 +275,10 @@ fn office_zip(parts: &[(impl AsRef<str>, impl AsRef<[u8]>)]) -> std::io::Cursor<
     zip
 }
 
+fn write_office_file(path: &Path, parts: &[(&str, &str)]) {
+    std::fs::write(path, office_zip(parts).into_inner()).unwrap();
+}
+
 /// Declares every entry of `size` bytes as a deflate stream that inflates to nothing
 /// (the header fields of APPNOTE 4.3.7 and 4.3.12).
 fn declared_deflate(zip: std::io::Cursor<Vec<u8>>, size: u32) -> std::io::Cursor<Vec<u8>> {
@@ -445,18 +449,9 @@ fn archive_markup_budget_stops_reading() {
 fn docx_zip_xml_extraction() {
     let dir = temporary_extract_dir("docx");
     let path = dir.join("doc.docx");
-    {
-        let file = std::fs::File::create(&path).unwrap();
-        let mut zw = zip::ZipWriter::new(file);
-        zw.start_file("word/document.xml", stored_zip_options())
-            .unwrap();
-        zw.write_all(
-            br#"<?xml version="1.0"?><w:document><w:body><w:p><w:r>
-                    <w:t>quarterly budget review</w:t></w:r></w:p></w:body></w:document>"#,
-        )
-        .unwrap();
-        zw.finish().unwrap();
-    }
+    let body = r#"<?xml version="1.0"?><w:document><w:body><w:p><w:r>
+        <w:t>quarterly budget review</w:t></w:r></w:p></w:body></w:document>"#;
+    write_office_file(&path, &[("word/document.xml", body)]);
     assert!(is_content_path(&path));
     let text = content(&path).unwrap();
     assert!(text.contains("quarterly"));
@@ -503,34 +498,28 @@ fn epub_markup_budget_stops_reading() {
 fn epub_reads_spine_in_order() {
     let dir = temporary_extract_dir("epub");
     let path = dir.join("livro.epub");
-    {
-        let file = std::fs::File::create(&path).unwrap();
-        let mut zw = zip::ZipWriter::new(file);
-        let mut add = |name: &str, body: &str| {
-            zw.start_file(name, stored_zip_options()).unwrap();
-            zw.write_all(body.as_bytes()).unwrap();
-        };
-        add("mimetype", "application/epub+zip");
-        add(
-            "META-INF/container.xml",
-            r#"<container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>"#,
-        );
-        add(
-            "OEBPS/content.opf",
-            r#"<package><metadata><dc:title>Dom Casmurro &amp; Cia</dc:title></metadata>
-                <manifest><opf:item id="c2" href="cap%202.xhtml"/><item id="c1" href="cap1.xhtml"/></manifest>
-                <spine><itemref idref="c1"/><itemref idref="c2"/><itemref idref="c1"/></spine></package>"#,
-        );
-        add(
-            "OEBPS/cap1.xhtml",
-            "<html><body><h1>Do título</h1><p>Uma noite destas&#8230;</p></body></html>",
-        );
-        add(
-            "OEBPS/cap 2.xhtml",
-            "<html><body><p>Do livro</p></body></html>",
-        );
-        zw.finish().unwrap();
-    }
+    let container = r#"<container><rootfiles><rootfile full-path="OEBPS/pkg/content.opf"/></rootfiles></container>"#;
+    let package = r#"<package><metadata><dc:title>Dom Casmurro &amp; Cia</dc:title></metadata>
+        <manifest><opf:item id="c2" href="../Text/cap%202.xhtml#inicio"/><item id="c1" href="cap1.xhtml"/>
+        <item id="c3" href="100%+fim.xhtml"/></manifest>
+        <spine><itemref idref="c1"/><itemref idref="c2"/><itemref idref="c1"/><itemref idref="c3"/></spine></package>"#;
+    write_office_file(
+        &path,
+        &[
+            ("mimetype", "application/epub+zip"),
+            ("META-INF/container.xml", container),
+            ("OEBPS/pkg/content.opf", package),
+            (
+                "OEBPS/pkg/cap1.xhtml",
+                "<html><body><h1>Do título</h1><p>Uma noite destas&#8230;</p></body></html>",
+            ),
+            (
+                "OEBPS/Text/cap 2.xhtml",
+                "<html><body><p>Do livro</p></body></html>",
+            ),
+            ("OEBPS/pkg/100%+fim.xhtml", "<p>Capitu</p>"),
+        ],
+    );
     assert!(is_content_path(&path));
     let (text, title) = read_epub(&path).unwrap();
     assert_eq!(title.as_deref(), Some("Dom Casmurro & Cia"));
@@ -540,7 +529,7 @@ fn epub_reads_spine_in_order() {
         text.find("Do livro").unwrap(),
     );
     assert!(
-        first < second && text.contains("Uma noite destas…"),
+        first < second && text.contains("Uma noite destas…") && text.contains("Capitu"),
         "{text:?}"
     );
 }
@@ -627,21 +616,12 @@ fn epub_spine_is_bounded() {
 fn docx_page_split_by_rendered_break() {
     let dir = temporary_extract_dir("docxpages");
     let path = dir.join("p.docx");
-    {
-        let file = std::fs::File::create(&path).unwrap();
-        let mut zw = zip::ZipWriter::new(file);
-        zw.start_file("word/document.xml", stored_zip_options())
-            .unwrap();
-        zw.write_all(
-            br#"<w:document><w:body>
-                    <w:p><w:r><w:t>alphaword first</w:t></w:r></w:p>
-                    <w:r><w:lastRenderedPageBreak/></w:r>
-                    <w:p><w:r><w:t>beta</w:t></w:r><w:r><w:t>word relat&#243;rio</w:t></w:r></w:p>
-                </w:body></w:document>"#,
-        )
-        .unwrap();
-        zw.finish().unwrap();
-    }
+    let body = r#"<w:document><w:body>
+        <w:p><w:r><w:t>alphaword first</w:t></w:r></w:p>
+        <w:r><w:lastRenderedPageBreak/></w:r>
+        <w:p><w:r><w:t>beta</w:t></w:r><w:r><w:t>word relat&#243;rio</w:t></w:r></w:p>
+        </w:body></w:document>"#;
+    write_office_file(&path, &[("word/document.xml", body)]);
     assert_eq!(pages_with(&path, &["alphaword".to_string()]), vec![1]);
     assert_eq!(pages_with(&path, &["betaword".to_string()]), vec![2]);
     assert_eq!(pages_with(&path, &["relatorio".to_string()]), vec![2]);
@@ -652,15 +632,8 @@ fn docx_page_split_by_rendered_break() {
 fn docx_without_breaks_reports_no_page() {
     let dir = temporary_extract_dir("docxnobreak");
     let path = dir.join("nb.docx");
-    {
-        let file = std::fs::File::create(&path).unwrap();
-        let mut zw = zip::ZipWriter::new(file);
-        zw.start_file("word/document.xml", stored_zip_options())
-            .unwrap();
-        zw.write_all(br#"<w:document><w:body><w:p><w:r><w:t>soloword present</w:t></w:r></w:p></w:body></w:document>"#)
-                .unwrap();
-        zw.finish().unwrap();
-    }
+    let body = "<w:document><w:body><w:p><w:r><w:t>soloword present</w:t></w:r></w:p></w:body></w:document>";
+    write_office_file(&path, &[("word/document.xml", body)]);
     assert!(pages_with(&path, &["soloword".to_string()]).is_empty());
 }
 

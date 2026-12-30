@@ -267,7 +267,7 @@ fn keep_path_matches(base: Vec<Hit>, filter: &Filter) -> Vec<Hit> {
         .collect()
 }
 
-/// A hit without a type gets the name index's.
+/// The content index holds files alone, and no types.
 fn keep_type_matches(
     kept: &mut Vec<Hit>,
     filter: &Filter,
@@ -276,18 +276,26 @@ fn keep_type_matches(
 ) {
     if !filter.mime.is_empty() || filter.kind.is_some() {
         kept.retain_mut(|h| {
-            if h.mime.is_empty() {
-                h.mime = indexed_mime(names, name_fields, &h.path);
+            let is_folder = h.mime == crate::mime::DIRECTORY;
+            if filter
+                .kind
+                .is_some_and(|kind| is_folder != (kind == EntryKind::Folder))
+            {
+                return false;
             }
-            let folder = h.mime == crate::mime::DIRECTORY;
-            (filter.mime.is_empty()
-                || filter
-                    .mime
-                    .iter()
-                    .any(|wanted| crate::mime::matches(&h.mime, wanted)))
-                && filter
-                    .kind
-                    .is_none_or(|kind| folder == (kind == EntryKind::Folder))
+            if filter.mime.is_empty() {
+                return true;
+            }
+            if h.mime.is_empty() && h.match_kind == MatchKind::Body {
+                // Asked of up to the ceiling of hits, which the index answers one
+                // stored document at a time.
+                h.mime = crate::mime::of_name(Path::new(&h.path), None)
+                    .unwrap_or_else(|| indexed_mime(names, name_fields, &h.path));
+            }
+            filter
+                .mime
+                .iter()
+                .any(|wanted| crate::mime::matches(&h.mime, wanted))
         });
     }
 }
@@ -317,7 +325,7 @@ fn enrich_page(hits: &mut Vec<Hit>, names: &tantivy::Searcher, name_fields: &cra
             // says the same.
             h.mime = metadata
                 .as_ref()
-                .and_then(|metadata| crate::mime::of_name(Path::new(&h.path), metadata))
+                .and_then(|metadata| crate::mime::of_name(Path::new(&h.path), Some(metadata)))
                 .unwrap_or_else(|| indexed_mime(names, name_fields, &h.path));
         }
         if let Some(metadata) = metadata {

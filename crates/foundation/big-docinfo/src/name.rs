@@ -59,6 +59,7 @@ fn readable(title: &str) -> String {
             ':' if chars.peek().is_some_and(|n| n.is_whitespace()) => out.push_str(" -"),
             '/' | '\\' | ':' | '|' => out.push('-'),
             '*' | '?' | '"' | '<' | '>' => {}
+            c if is_unseen(c) => {}
             c if c.is_control() || c == '\u{AD}' => out.push(' '),
             c => out.push(c),
         }
@@ -70,6 +71,22 @@ fn readable(title: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     sentence_case(out.trim_start_matches(['.', '-', ' ']))
+}
+
+/// Whether `c` shows nothing: direction marks, which can make "cod.exe" read as
+/// "exe.doc", and zero-width characters. The two joiners stay, since Persian, Hindi
+/// and emoji are written with them.
+const fn is_unseen(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
 }
 
 /// Tames a title in capitals: title case up to six words, usually a name, and sentence
@@ -216,6 +233,10 @@ mod tests {
             "Vinos y Aceites del Maule S.A.pdf"
         );
         assert_eq!(name(None, Some(".hidden?"), None), "hidden.pdf");
+        assert_eq!(
+            name(None, Some("Ata \u{202E}fdp.exe\u{200B}\u{2069}"), None),
+            "Ata fdp.exe.pdf"
+        );
         for title in [None, Some("; o")] {
             assert_eq!(suggested_name(None, title, Some("2026-03-14"), "pdf"), None);
         }

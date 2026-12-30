@@ -219,6 +219,11 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// Renames `path` to `name` in the same folder, adding back an extension the new name
 /// lost. An existing file is never replaced.
 fn rename(path: &Path, name: &str) -> Result<()> {
+    // The dialog shows a name that stays with its control characters escaped.
+    let current = path.file_name().unwrap_or_default().to_string_lossy();
+    if name == big_search::terminal_text(&current) {
+        return Ok(());
+    }
     if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
         bail!(
             // Translators: keep {name} as written; it is the name the person typed.

@@ -23,7 +23,6 @@ RestartSec=5
 SuccessExitStatus=75
 RestartForceExitStatus=75
 UMask=0077
-Environment=RUST_LOG=info,tantivy=warn,symphonia_core=error,symphonia_format_isomp4=error,symphonia_bundle_mp3=error
 # No BIG_SEARCH_ variable here: it would win over config.toml and leave that
 # setting without effect.
 # The daemon runs in <unit>/main and moves its indexing threads to a child group

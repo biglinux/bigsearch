@@ -83,6 +83,22 @@ fn rename_never_replaces_an_existing_file() {
     assert_eq!(fs::read_to_string(&other).expect("b kept"), "theirs");
 }
 
+/// The dialog shows the escaped name, and pressing OK there changes nothing.
+#[test]
+fn shown_name_renames_nothing() {
+    let dir = tempfile::tempdir().expect("a scratch folder");
+    let doc = dir.path().join("a\u{202e}b.txt");
+    fs::write(&doc, "12345").expect("write");
+    let report = String::from_utf8(run(&[arg(&doc)]).stdout).expect("utf-8");
+    let shown = report
+        .lines()
+        .last()
+        .and_then(|line| line.strip_prefix("Name: "));
+    assert_eq!(shown, Some("a\\u{202e}b.txt"));
+    assert!(run(&["rename", arg(&doc), shown.unwrap()]).status.success());
+    assert!(doc.exists());
+}
+
 #[test]
 fn rename_keeps_extension_refuses_paths() {
     let dir = tempfile::tempdir().expect("a scratch folder");

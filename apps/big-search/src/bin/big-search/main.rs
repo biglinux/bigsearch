@@ -88,7 +88,7 @@ Exit status:
 Examples:
   big-search contract --ext pdf --under ~/Documents
   big-search both goncalves report -n 20 --origin
-  big-search config preset names-only && big-search reindex
+  big-search config preset names-only
 
 Hidden files and anything a .gitignore excludes are not indexed. Control and
 bidirectional characters in names print as escapes (\\u{1b}).";
@@ -406,7 +406,7 @@ fn how_long_ago(saved_at: i64) -> String {
     match seconds {
         0..=90 => "just now".to_string(),
         91..=5399 => format!("{} min ago", seconds / 60),
-        5400..=86_399 => format!("{} h ago", seconds / 3600),
+        5400..=172_799 => format!("{} h ago", seconds / 3600),
         _ => format!("{} days ago", seconds / 86_400),
     }
 }
