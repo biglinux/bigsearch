@@ -147,8 +147,9 @@ To leave out more folders, write them in `~/.config/big-search/ignore`, in
 gitignore syntax. A line starting with `!` brings back something BigSearch skips
 on its own, such as `node_modules/` or `target/`.
 
-The service uses up to 512 MB of memory and sizes itself by that limit: it reads
-4 MiB of text per file and office documents up to 64 MiB. To allow more, raise
+The service aims to stay below 512 MB of memory (`MemoryHigh`) and never passes
+768 MB (`MemoryMax`). It sizes itself by the lower limit: it reads 4 MiB of text
+per file and office documents up to 64 MiB. To allow more, raise
 `MemoryHigh` and `MemoryMax` with `systemctl --user edit big-search`, or set
 `extract_max_mb`, up to 128, and `office_max_mb`.
 
