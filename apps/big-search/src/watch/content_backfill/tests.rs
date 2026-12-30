@@ -555,9 +555,10 @@ fn segment_sizes(index: &Index) -> Vec<u32> {
     sizes
 }
 
-fn compact(index: &Index, mut writer: IndexWriter) {
-    compact_when_worth_it(index, &mut writer, "test");
-    writer.wait_merging_threads().unwrap();
+fn compact(index: &Index, writer: IndexWriter) {
+    let mut writer = Some(writer);
+    compact_when_worth_it(index, &mut writer, "test").unwrap();
+    close_index_writer(&mut writer).unwrap();
 }
 
 #[test]

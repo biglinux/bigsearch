@@ -1,7 +1,7 @@
 //! Compares the paths an event, a start's catch-up or a forced reindex names
 //! with the catalogue, by existence and scope; a folder new to it is walked.
 
-use super::Watches;
+use super::{NameIndex, Watches};
 use crate::catalogue::{self, State};
 use crate::index::Fields;
 use crate::scan;
@@ -14,7 +14,7 @@ use tantivy::IndexWriter;
 /// Reconcile one batch. A changed catalogued folder in `watched`, which has a
 /// pass of its own, only gets its row refreshed; any other is walked whole.
 pub(super) fn reconcile_batch(
-    writer: &mut IndexWriter,
+    names: &mut NameIndex,
     f: &Fields,
     watches: &mut Watches,
     state: &mut State,
@@ -24,7 +24,7 @@ pub(super) fn reconcile_batch(
 ) -> Result<scan::ReconcileOutcome> {
     let pass = ReconcilePass {
         watched,
-        ..ReconcilePass::new(writer, f, scope)
+        ..ReconcilePass::new(names, f, scope)
     };
     pass.over(batch, watches, state)
 }
@@ -32,7 +32,7 @@ pub(super) fn reconcile_batch(
 /// Reconcile one path as if it were new: the one a forced reindex names, or a
 /// folder walked whole for the paths a batch could not hold.
 pub(super) fn reconcile_forced(
-    writer: &mut IndexWriter,
+    names: &mut NameIndex,
     f: &Fields,
     watches: &mut Watches,
     state: &mut State,
@@ -41,13 +41,13 @@ pub(super) fn reconcile_forced(
 ) -> Result<scan::ReconcileOutcome> {
     let pass = ReconcilePass {
         forced: true,
-        ..ReconcilePass::new(writer, f, scope)
+        ..ReconcilePass::new(names, f, scope)
     };
     pass.over([path], watches, state)
 }
 
 struct ReconcilePass<'a> {
-    writer: &'a mut IndexWriter,
+    names: &'a mut NameIndex,
     f: &'a Fields,
     scope: &'a scan::Scope,
     watched: Option<&'a HashSet<PathBuf>>,
@@ -58,9 +58,9 @@ struct ReconcilePass<'a> {
 }
 
 impl<'a> ReconcilePass<'a> {
-    fn new(writer: &'a mut IndexWriter, f: &'a Fields, scope: &'a scan::Scope) -> Self {
+    fn new(names: &'a mut NameIndex, f: &'a Fields, scope: &'a scan::Scope) -> Self {
         Self {
-            writer,
+            names,
             f,
             scope,
             watched: None,
@@ -114,7 +114,7 @@ impl<'a> ReconcilePass<'a> {
                 && state.contains(&sources)?
                 && self.scope.walk_skips(&sources, true)
                 && evict(
-                    self.writer,
+                    self.names.writer()?,
                     self.f,
                     state,
                     watches,
@@ -135,7 +135,7 @@ impl<'a> ReconcilePass<'a> {
         if recorded.is_some()
             && (gone || out_of_scope)
             && evict(
-                self.writer,
+                self.names.writer()?,
                 self.f,
                 state,
                 watches,
@@ -166,7 +166,7 @@ impl<'a> ReconcilePass<'a> {
             || (recorded.is_none() && self.may_leave_sources(watches, path, metadata)?)
         {
             let evicted = evict(
-                self.writer,
+                self.names.writer()?,
                 self.f,
                 state,
                 watches,
@@ -192,7 +192,7 @@ impl<'a> ReconcilePass<'a> {
             return Ok(());
         }
         if scan::name_doc_stale(recorded, mtime) {
-            scan::upsert_path(self.writer, self.f, path, Some(metadata))?;
+            scan::upsert_path(self.names.writer()?, self.f, path, Some(metadata))?;
             self.outcome.index_changed = true;
         }
         state.set(path, mtime, size);
@@ -232,8 +232,9 @@ impl<'a> ReconcilePass<'a> {
         path: &Path,
     ) -> Result<scan::ReconcileOutcome> {
         if self.forced {
+            let writer = self.names.writer()?;
             return watches.relist([path], |watches| {
-                scan::reconcile_folder(self.writer, self.f, state, path, &mut |dir| {
+                scan::reconcile_folder(writer, self.f, state, path, &mut |dir| {
                     watches.watch(dir);
                 })
             });
@@ -249,7 +250,7 @@ impl<'a> ReconcilePass<'a> {
             }
             if watches.listed_as_other(&source.path, &metadata)?
                 && evict(
-                    self.writer,
+                    self.names.writer()?,
                     self.f,
                     state,
                     watches,
@@ -268,15 +269,22 @@ impl<'a> ReconcilePass<'a> {
     }
 
     fn walk_whole(
-        &self,
+        &mut self,
         watches: &mut Watches,
         state: &mut State,
         folder: &Path,
     ) -> Result<scan::ReconcileOutcome> {
         watches.watch(folder);
-        scan::reconcile_subtree_inline(self.writer, self.f, state, self.scope, folder, &mut |dir| {
-            watches.watch(dir);
-        })
+        scan::reconcile_subtree_inline(
+            self.names.writer()?,
+            self.f,
+            state,
+            self.scope,
+            folder,
+            &mut |dir| {
+                watches.watch(dir);
+            },
+        )
     }
 }
 

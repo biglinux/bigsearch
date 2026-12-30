@@ -2,7 +2,7 @@
 //! reads file contents into the content index while the watcher is idle. The
 //! watcher loop in `watch.rs` owns the writers and runs the batches; choosing and
 //! reading the files is in `content`.
-use super::{close_index_writer, open_content_writer};
+use super::{close_index_writer, open_index_writer};
 use crate::catalogue::{CONTENT_NAMESPACE, MAX_LISTED, NAME_NAMESPACE, State};
 use crate::content;
 use crate::daemon_status::DaemonStatus;
@@ -311,7 +311,7 @@ pub(super) fn run_content_backfill_batch(
     let batch = next_batch(content_backfill)?;
     content::record_skipped_candidates(
         content_index,
-        || open_content_writer(content_index, writer),
+        || open_index_writer(content_index, writer),
         &batch.non_candidates,
     )
     .context("record policy-skipped entries")?;
@@ -322,7 +322,7 @@ pub(super) fn run_content_backfill_batch(
     } else {
         let attempted = batch.files.len();
         let read =
-            content::index_content(open_content_writer(content_index, writer)?, f, batch.files)?;
+            content::index_content(open_index_writer(content_index, writer)?, f, batch.files)?;
         crate::throttle::release_idle_memory();
         content_backfill.pass_busy += read.busy.len();
         content_backfill.pass_settled_any |= read.busy.len() < attempted;
@@ -481,7 +481,7 @@ fn prune_listed(
     }
     rows.persist()?;
     if !documents.is_empty() {
-        let writer = open_content_writer(content_index, writer)?;
+        let writer = open_index_writer(content_index, writer)?;
         let removed = content::prune_gone_paths(writer, f, &documents)?;
         // allow-noisy-log: one line per prune that removed documents
         log::info!("content prune: dropped {removed} document(s) for deleted files");
@@ -536,12 +536,14 @@ const JOIN_SEGMENTS: usize = 5;
 
 /// Merge all segments once enough has changed ([`crate::index::worth_compacting`]), else
 /// join the small ones: each costs a cold query its own disk reads. Whoever closes the
-/// writer waits for the merge. tantivy refuses segments already in one, and the next
-/// finished pass asks again.
-pub(super) fn compact_when_worth_it(index: &Index, writer: &mut IndexWriter, label: &str) {
-    let Ok(metas) = index.searchable_segment_metas() else {
-        return;
-    };
+/// writer waits for the merge, so it stays open while one runs. tantivy refuses segments
+/// already in one, and the next finished pass asks again.
+pub(super) fn compact_when_worth_it(
+    index: &Index,
+    writer: &mut Option<IndexWriter>,
+    label: &str,
+) -> Result<()> {
+    let metas = index.searchable_segment_metas()?;
     let segments: Vec<(u32, u32)> = metas
         .iter()
         .map(|meta| (meta.max_doc(), meta.num_deleted_docs()))
@@ -564,9 +566,10 @@ pub(super) fn compact_when_worth_it(index: &Index, writer: &mut IndexWriter, lab
             .filter(|id| Some(*id) != largest)
             .collect()
     } else {
-        return;
+        return Ok(());
     };
-    drop(writer.merge(&ids));
+    drop(open_index_writer(index, writer)?.merge(&ids));
+    Ok(())
 }
 
 #[cfg(test)]
