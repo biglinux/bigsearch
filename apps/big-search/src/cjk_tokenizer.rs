@@ -1,19 +1,14 @@
-//! Body tokenizer that makes space-less-script content searchable without a
-//! segmentation dictionary: CJK (Han / Kana / Hangul) plus the SE-Asian
-//! abugidas (Thai / Lao / Khmer / Myanmar). Those scripts write without inter-
-//! word spaces, so a plain word tokenizer indexes a whole sentence as one
-//! (often over-long, dropped) token. Here such a run emits overlapping
-//! bigrams (中文内容 → 中文, 文内, 内容), so a query of ≥2 chars matches by
-//! substring, the same effect the ngram name field already gives. An isolated
-//! char is a unigram, and the index also holds every char of a run alone (see
-//! [`CjkFriendlyTokenizer`]). Everything else is split into alphanumeric words
-//! exactly like `SimpleTokenizer`, so Latin / Cyrillic / Hebrew / Arabic / etc.
-//! (all space-separated) behave unchanged.
+//! The tokenizer of content: words, and overlapping bigrams for scripts written without
+//! spaces (Han, kana, Hangul, Thai, Lao, Khmer, Myanmar). A word tokenizer would index
+//! a whole sentence of those as one token; as bigrams (中文内容 is 中文, 文内, 内容) a query of
+//! two characters or more matches anywhere, with no dictionary.
+//!
+//! Every other script is split into alphanumeric words as tantivy's `SimpleTokenizer`
+//! does. Folding belongs to `fold`, the analyzer chain to `analysis`.
 use tantivy::tokenizer::{Token, TokenStream, Tokenizer};
 
-/// Scripts written without inter-word spaces (Han/kana/Hangul plus the
-/// space-less SE-Asian abugidas) get bigram tokenization. Punctuation and
-/// symbols are treated as separators (not folded into runs).
+/// Whether `c` belongs to a script written without spaces between words. Punctuation
+/// and symbols do not: they separate runs.
 pub(crate) fn is_unspaced(c: char) -> bool {
     matches!(c as u32,
         0x0E00..=0x0E7F      // Thai
@@ -30,9 +25,9 @@ pub(crate) fn is_unspaced(c: char) -> bool {
     )
 }
 
-/// A combining mark: part of the word it follows, so a decomposed accent
-/// ("relato\u{301}rio", as text copied from macOS carries it) does not cut the
-/// word in two before the analyzer folds it away. It never starts a word.
+/// A combining mark is part of the word it follows, so a decomposed accent
+/// ("relato\u{301}rio") does not cut the word in two before it is folded away. It never
+/// starts a word.
 fn is_combining_mark(c: char) -> bool {
     matches!(c as u32,
         0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F)
@@ -49,11 +44,8 @@ fn mk(text: String, from: usize, to: usize, position: usize) -> Token {
     }
 }
 
-/// The reference implementation, for the tests only.
-///
-/// It builds every token of the text up front, which costs memory in
-/// proportion to the body. The streaming tokenizer is proved equal to it,
-/// token for token, offset for offset.
+/// The reference the streaming tokenizer is compared with: simpler, but it builds every
+/// token of the text up front.
 #[cfg(test)]
 fn tokenize(text: &str) -> Vec<Token> {
     let chars: Vec<(usize, char)> = text.char_indices().collect();
@@ -63,21 +55,17 @@ fn tokenize(text: &str) -> Vec<Token> {
     while i < chars.len() {
         let (off, c) = chars[i];
         if is_unspaced(c) {
-            // Collect the whole CJK run.
             let mut j = i;
             while j < chars.len() && is_unspaced(chars[j].1) {
                 j += 1;
             }
             let run = &chars[i..j];
             if run.len() == 1 {
-                // An isolated CJK char → unigram (so a 1-char query can match it).
                 tokens.push(mk(c.to_string(), off, off + c.len_utf8(), position));
                 position += 1;
             } else {
-                // Overlapping bigrams only, no trailing unigram. A query of ≥2
-                // chars tokenizes to the same bigrams the doc holds; a trailing
-                // unigram would add a Must clause for a standalone char the doc
-                // only carries inside a bigram, killing the match.
+                // No trailing unigram: a query would then require a character on its
+                // own that the document holds only inside a bigram.
                 for pair in run.windows(2) {
                     let (b0, c0) = pair[0];
                     let (_, c1) = pair[1];
@@ -88,8 +76,6 @@ fn tokenize(text: &str) -> Vec<Token> {
             }
             i = j;
         } else if c.is_alphanumeric() {
-            // A non-CJK alphanumeric word run (stops at the next CJK char or
-            // non-alphanumeric), mirroring SimpleTokenizer.
             let start = off;
             let mut word = String::new();
             while i < chars.len() {
@@ -110,28 +96,21 @@ fn tokenize(text: &str) -> Vec<Token> {
     tokens
 }
 
-/// One token at a time, holding nothing but the cursor and the token itself.
-///
-/// Memory stays constant in the body's size: no vector of every character in
-/// the document, and no `String` per token.
-///
-/// The cursor is a byte offset because most bodies are mostly ASCII: an ASCII
-/// separator or letter is decided from its byte, and a word is copied into the
-/// token as one slice.
-pub struct CjkTokenStream<'a> {
-    /// The text composed as [`crate::fold::compose`] says: a decomposed
-    /// Hangul syllable or halfwidth kana must be one character before it can
-    /// be part of a bigram. Offsets point into this text.
+/// Yields one token at a time, so memory does not grow with the body. The cursor is a
+/// byte offset because most bodies are mostly ASCII, whose characters are decided from
+/// their byte.
+pub(crate) struct CjkTokenStream<'a> {
+    /// The text as [`crate::fold::compose`] gives it: a decomposed Hangul syllable or
+    /// halfwidth kana must be one character before it joins a bigram. Offsets point
+    /// into this text.
     text: std::borrow::Cow<'a, str>,
-    /// Byte offset of the next character to read; always a character boundary.
+    /// Byte offset of the next character to read, always a character boundary.
     cursor: usize,
-    /// The last character of the space-less run being read, and whether that run
-    /// has already produced a bigram. A run of one character owes a unigram; a
-    /// longer one must not get a trailing unigram, which would add a clause no
-    /// document can satisfy.
+    /// The last character of the run being read, and whether the run has given a
+    /// bigram. Without `unigrams`, only a run of one character gives a unigram.
     run: Option<(usize, char, bool)>,
-    /// Indexing: every character of a space-less run is also a token of its
-    /// own, due before the bigram it opens.
+    /// For the index: every character of a run is also a token, due before the bigram
+    /// it opens.
     unigrams: bool,
     unigram_due: bool,
     position: usize,
@@ -150,8 +129,7 @@ impl CjkTokenStream<'_> {
         self.text[offset..].chars().next()
     }
 
-    /// Where the word whose remaining characters start at `from` ends: the next
-    /// space-less or non-alphanumeric character, or the end of the text.
+    /// Where the word that continues at `from` ends.
     fn word_end(&self, from: usize) -> usize {
         let bytes = self.text.as_bytes();
         let mut end = from;
@@ -176,8 +154,8 @@ impl CjkTokenStream<'_> {
         end
     }
 
-    /// Emits the next token of the space-less run whose last character is
-    /// `current` at `offset`; `false` when the run ended with nothing to emit.
+    /// Emits the next token of the run whose last character is `current` at `offset`;
+    /// false when the run ended with nothing to emit.
     fn advance_run(&mut self, offset: usize, current: char, emitted: bool) -> bool {
         if self.unigram_due {
             self.unigram_due = false;
@@ -227,7 +205,7 @@ impl TokenStream for CjkTokenStream<'_> {
             };
             if byte.is_ascii() && !byte.is_ascii_alphanumeric() {
                 self.cursor += 1;
-                continue; // separator
+                continue;
             }
             let Some(current) = self.char_at(offset) else {
                 return false;
@@ -239,10 +217,8 @@ impl TokenStream for CjkTokenStream<'_> {
                 continue;
             }
             if !current.is_alphanumeric() {
-                continue; // separator
+                continue;
             }
-            // Where the word ends is where the next character begins, or the end
-            // of the text, the same byte offset the reference tokenizer reports.
             let end = self.word_end(self.cursor);
             self.cursor = end;
             self.token.text.clear();
@@ -261,15 +237,12 @@ impl TokenStream for CjkTokenStream<'_> {
     }
 }
 
-/// Body analyzer base tokenizer: CJK-bigram aware, word-splitting otherwise.
-///
-/// The index and the queries tokenize space-less runs differently. A document
-/// holds every character of a run alone as well as its bigrams, so one typed
-/// character ("销") finds every place it stands, the end of a run included.
-/// A query of two characters or more asks for bigrams only: a unigram clause
-/// would add nothing the bigrams do not already require.
+/// The index and the queries cut runs differently. The index also holds every character
+/// of a run alone (`unigrams`), so one typed character is found wherever it stands. A
+/// query of two characters or more asks for bigrams only, which already require its
+/// characters.
 #[derive(Clone)]
-pub struct CjkFriendlyTokenizer {
+pub(crate) struct CjkFriendlyTokenizer {
     pub unigrams: bool,
 }
 
@@ -317,10 +290,8 @@ mod tests {
         streamed(text).into_iter().map(|t| t.text).collect()
     }
 
-    /// The streaming tokenizer and the reference one must agree completely:
-    /// same texts, same byte offsets, same positions. An offset that moves by
-    /// one byte is a highlight pointing at the wrong character; a position that
-    /// moves breaks phrase queries.
+    /// A wrong offset misplaces a highlight, and a wrong position breaks phrase
+    /// queries.
     #[test]
     fn stream_matches_reference_tokenizer() {
         let corpus = [
@@ -365,8 +336,7 @@ mod tests {
         }
     }
 
-    /// Long input, every script mixed, checked the same way: a bug in the run
-    /// bookkeeping only shows up where runs meet each other repeatedly.
+    /// Errors in the run bookkeeping show only where runs meet again and again.
     #[test]
     fn tokenizers_agree_on_long_body() {
         let mut text = String::new();
@@ -405,7 +375,6 @@ mod tests {
 
     #[test]
     fn mixed_script_separates_cjk_from_words() {
-        // "报告report" → CJK bigram then the Latin word.
         assert_eq!(texts("报告report"), ["报告", "report"]);
     }
 
@@ -445,7 +414,6 @@ mod tests {
 
     #[test]
     fn thai_run_is_bigrammed() {
-        // Space-less Thai → overlapping bigrams (substring-searchable).
         assert_eq!(texts("ทดสอบ"), ["ทด", "ดส", "สอ", "อบ"]);
     }
 

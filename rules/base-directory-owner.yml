@@ -1,7 +1,7 @@
 id: base-directory-owner
 language: Rust
 severity: error
-message: Read home and XDG base directories through big_search_config::home_dir, big_search_config::config_home or config::data_home.
+message: Read home and XDG base directories through big_search_config::home_dir, big_search_config::config_home or paths::data_home.
 note: The owners ignore a relative XDG value, as the XDG Base Directory spec requires.
 rule:
   any:
@@ -14,6 +14,6 @@ constraints:
     regex: '^"(HOME|XDG_CONFIG_HOME|XDG_DATA_HOME)"$'
 ignores:
   - crates/foundation/big-search-config/src/lib.rs
-  - apps/big-search/src/config.rs
+  - apps/big-search/src/paths.rs
   - '**/tests/**'
   - '**/tests.rs'
