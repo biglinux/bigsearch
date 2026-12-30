@@ -296,6 +296,19 @@ fn heard_paths_collapse_then_rescan() {
     let batch = nested_heard.take().unwrap();
     assert_eq!(batch.folders, folders(&["/r/a", "/r/build/manual"]));
 
+    let left = |path: PathBuf| {
+        let from = EventKind::Modify(ModifyKind::Name(RenameMode::From));
+        heard.hear(Ok(notify::Event::new(from).add_path(path)));
+    };
+    for n in 0..MAX_PATHS {
+        left(root.join(format!("a/f{n}")));
+    }
+    hear(root.join("a/late"));
+    left(root.join("b/moved"));
+    let batch = heard.take().unwrap();
+    assert_eq!(batch.moved.len(), MAX_PATHS);
+    assert!(batch.folders.contains(&root.join("b")));
+
     for n in 0..=MAX_PATHS {
         hear(root.join(format!("d{}/f{n}", n % (MAX_FOLDERS + 1))));
     }

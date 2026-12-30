@@ -162,19 +162,26 @@ fn departed_tree_leaves_every_index() {
     );
 }
 
+/// `false` where the filesystem holds no user attributes.
+fn set_tags(file: &Path, arguments: &[&str]) -> bool {
+    std::process::Command::new("setfattr")
+        .args(arguments)
+        .arg(file)
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 /// A tag shows in neither the size nor the time of the file.
 #[test]
 fn tags_found_until_removed() {
     let sandbox = Sandbox::new("bs-tags");
     let file = sandbox.docs.join("backup.bin");
     std::fs::write(&file, [0; 64]).unwrap();
-    let set_tags = |arguments: &[&str]| {
-        std::process::Command::new("setfattr")
-            .args(arguments)
-            .arg(&file)
-            .status()
-            .is_ok_and(|status| status.success())
-    };
+    if !set_tags(&file, &["-n", "user.xdg.tags", "-v", "Urgente,Casa"]) {
+        eprintln!("skipped: no user attributes on this filesystem");
+        return;
+    }
+    set_mode(&file, 0o000);
     let _d = sandbox.start_with(&[
         ("BIG_SEARCH_DAEMON_CONTENT_IDLE_MS", "100"),
         ("BIG_SEARCH_CONTENT_COOLDOWN_SECS", "0"),
@@ -188,19 +195,26 @@ fn tags_found_until_removed() {
     ));
     let tagged = || query_paths(&sandbox.sock, "content", "urgente", &sandbox.home).0;
 
-    if !set_tags(&["-n", "user.xdg.tags", "-v", "Urgente,Casa"]) {
-        eprintln!("skipped: no user attributes on this filesystem");
-        return;
-    }
+    set_mode(&file, 0o600);
     assert!(
         settles_within(SETTLE, || tagged() == 1),
-        "the tag is not found"
+        "the tag of the file made readable is not found"
     );
-    assert!(set_tags(&["-x", "user.xdg.tags"]));
+    assert!(set_tags(&file, &["-x", "user.xdg.tags"]));
     assert!(
         settles_within(SETTLE, || tagged() == 0),
         "the tag still answers"
     );
+    assert!(set_tags(&file, &["-n", "user.xdg.tags", "-v", "Urgente"]));
+    assert!(
+        settles_within(SETTLE, || tagged() == 1),
+        "the new tag is not found"
+    );
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
 fn plant_tree(dir: &Path, tree: &str) {

@@ -4,8 +4,8 @@
 use super::Watches;
 use crate::catalogue::{self, State};
 use crate::index::Fields;
-use crate::query::OfflineSources;
 use crate::scan;
+use crate::sources::OfflineSources;
 use anyhow::Result;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -173,6 +173,8 @@ impl<'a> ReconcilePass<'a> {
                 &mut self.offline_sources,
             )?;
             if !evicted {
+                // Somebody may put files in the folder left there.
+                watches.watch(path);
                 return Ok(());
             }
             self.outcome.removed();
@@ -195,6 +197,12 @@ impl<'a> ReconcilePass<'a> {
         if metadata.is_dir() && !own_pass {
             let subtree_outcome = self.walk_folder(watches, state, path)?;
             self.outcome.absorb(subtree_outcome);
+            if !self.forced {
+                // The rules that leave a hidden folder out also hide a source inside it.
+                for source in crate::sources::configured().below(path) {
+                    self.path(watches, state, &source.path)?;
+                }
+            }
         }
         Ok(())
     }
@@ -239,16 +247,17 @@ pub(super) fn evict(
     }
     // A folder moved away, to the trash included, is one event naming the
     // folder and none for what it held: its whole tree goes.
-    if offline_sources.any_below(path) {
+    let offline = offline_sources.below(path);
+    if offline.is_empty() {
+        scan::delete_tree(writer, f, path);
+        state.remove_tree(path);
+    } else {
+        crate::index::delete_except(writer, f.path, Some(path), &offline)?;
         for held in state.tree(path)? {
             if !offline_sources.is_retained_offline(&held) {
-                scan::delete_path(writer, f, &held);
                 state.remove(&held);
             }
         }
-    } else {
-        scan::delete_tree(writer, f, path);
-        state.remove_tree(path);
     }
     // notify drops the watches of a deleted or moved folder itself.
     if gone {

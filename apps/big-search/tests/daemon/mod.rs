@@ -222,6 +222,12 @@ impl Sandbox {
         }
     }
 
+    pub fn configure(&self, settings: &str) {
+        let folder = self.data.join("cfg/big-search");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("config.toml"), settings).unwrap();
+    }
+
     pub fn command(&self, args: &[&str]) -> Command {
         env_cmd(args, &self.home, &self.data, &self.run)
     }

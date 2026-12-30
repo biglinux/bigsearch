@@ -95,7 +95,7 @@ fn clear_covers_uncommitted_documents() {
     upsert_path(&writer, &f, Path::new("/committed.md"), None).unwrap();
     writer.commit().unwrap();
     upsert_path(&writer, &f, Path::new("/pending.md"), None).unwrap();
-    crate::index::delete_all_except(&writer, f.path, &[]).unwrap();
+    crate::index::delete_except(&writer, f.path, None, &[]).unwrap();
     upsert_path(&writer, &f, Path::new("/after.md"), None).unwrap();
     writer.commit().unwrap();
     assert_eq!(name_hits(&index, "committed"), 0);

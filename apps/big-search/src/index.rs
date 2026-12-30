@@ -400,25 +400,32 @@ pub fn bulk_writer(index: &Index) -> Result<IndexWriter<TantivyDocument>> {
     low_impact_writer(index, budget)
 }
 
-/// Deletes every document of either index except those of the folders `kept` and below.
-/// It includes what `writer` has not committed, which `delete_all_documents` leaves.
-pub(crate) fn delete_all_except(
+/// Deletes every document of either index, or those of the folder `within` and below,
+/// except those of the folders `kept` and below. It includes what `writer` has not
+/// committed, which `delete_all_documents` leaves.
+pub(crate) fn delete_except(
     writer: &IndexWriter<TantivyDocument>,
     path: Field,
+    within: Option<&Path>,
     kept: &[PathBuf],
 ) -> Result<()> {
     use std::ops::Bound;
     use tantivy::query::{AllQuery, BooleanQuery, Occur, Query, RangeQuery, TermQuery};
     let term = |text: &str| tantivy::Term::from_field_text(path, text);
-    let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![(Occur::Must, Box::new(AllQuery))];
-    for folder in kept {
+    let in_tree = |folder: &Path| -> Box<dyn Query> {
         let folder = folder.to_string_lossy();
-        let itself = TermQuery::new(term(&folder), IndexRecordOption::Basic);
-        clauses.push((Occur::MustNot, Box::new(itself)));
         let (low, high) = crate::sqlite::subtree_range(&folder);
-        let below = RangeQuery::new(Bound::Included(term(&low)), Bound::Excluded(term(&high)));
-        clauses.push((Occur::MustNot, Box::new(below)));
-    }
+        Box::new(BooleanQuery::union(vec![
+            Box::new(TermQuery::new(term(&folder), IndexRecordOption::Basic)),
+            Box::new(RangeQuery::new(
+                Bound::Included(term(&low)),
+                Bound::Excluded(term(&high)),
+            )),
+        ]))
+    };
+    let deleted = within.map_or_else(|| Box::new(AllQuery) as Box<dyn Query>, in_tree);
+    let mut clauses = vec![(Occur::Must, deleted)];
+    clauses.extend(kept.iter().map(|folder| (Occur::MustNot, in_tree(folder))));
     writer.delete_query(Box::new(BooleanQuery::new(clauses)))?;
     Ok(())
 }

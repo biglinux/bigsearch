@@ -239,7 +239,7 @@ fn read_replaced_anew(
     replaced: Vec<PathBuf>,
 ) -> Result<scan::ReconcileOutcome> {
     let mut outcome = scan::ReconcileOutcome::default();
-    let mut offline_sources = crate::query::OfflineSources::default();
+    let mut offline_sources = crate::sources::OfflineSources::default();
     for dir in replaced {
         if evict(
             index_writer,

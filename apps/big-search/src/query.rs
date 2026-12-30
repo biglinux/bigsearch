@@ -316,7 +316,7 @@ fn keep_stat_matches(kept: &mut Vec<Hit>, filter: &Filter) {
 /// dropped as deleted, unless its source is kept while unplugged: only then may the
 /// client show it as offline.
 fn enrich_page(hits: &mut Vec<Hit>, names: &tantivy::Searcher, name_fields: &crate::index::Fields) {
-    let mut offline_sources = OfflineSources::default();
+    let mut offline_sources = crate::sources::OfflineSources::default();
     hits.retain_mut(|h| {
         h.ext = crate::extract::ext_of(Path::new(&h.path)).unwrap_or_default();
         let metadata = std::fs::symlink_metadata(&h.path).ok();
@@ -335,41 +335,6 @@ fn enrich_page(hits: &mut Vec<Hit>, names: &tantivy::Searcher, name_fields: &cra
         }
         offline_sources.is_retained_offline(Path::new(&h.path))
     });
-}
-
-/// Whether a path is on a source kept in the catalogue while it is unplugged, answered
-/// once per source: [`crate::sources::Source::is_available`] reads a folder.
-#[derive(Default)]
-pub(crate) struct OfflineSources {
-    /// Source id to whether it is kept while unplugged and is unplugged.
-    answered: std::collections::HashMap<String, bool>,
-}
-
-impl OfflineSources {
-    pub(crate) fn is_retained_offline(&mut self, path: &Path) -> bool {
-        let Some(source) = crate::sources::configured().owner(path) else {
-            return false;
-        };
-        self.keeps_unplugged(source)
-    }
-
-    /// Whether an unplugged source kept in the catalogue lies below `folder`. No other
-    /// source is asked: a share whose server is gone may never answer.
-    pub(crate) fn any_below(&mut self, folder: &Path) -> bool {
-        crate::sources::configured()
-            .all()
-            .iter()
-            .any(|source| source.path.starts_with(folder) && self.keeps_unplugged(source))
-    }
-
-    fn keeps_unplugged(&mut self, source: &crate::sources::Source) -> bool {
-        // A file missing from any other source is a deleted one.
-        source.retained_when_unavailable()
-            && *self
-                .answered
-                .entry(source.id.clone())
-                .or_insert_with(|| !source.is_available())
-    }
 }
 
 /// Empty when `path` has no last component.

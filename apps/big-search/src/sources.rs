@@ -4,7 +4,7 @@
 //! and names its device.
 use crate::{paths, settings};
 use big_search_config::{Defaults, SourceEntry as SourceConfiguration};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -82,6 +82,13 @@ impl Sources {
             return None;
         }
         self.list.iter().find(|s| path.starts_with(&s.path))
+    }
+
+    /// The sources inside `folder`, itself left out.
+    pub(crate) fn below(&self, folder: &Path) -> impl Iterator<Item = &Source> {
+        self.list
+            .iter()
+            .filter(move |source| source.path != folder && source.path.starts_with(folder))
     }
 
     /// The catalogue key of a path a client asks the service to read: its links
@@ -168,6 +175,42 @@ pub(crate) fn policy_for(path: &Path) -> (bool, bool) {
         settings::content_or(content),
         settings::metadata_or(metadata),
     )
+}
+
+/// Whether a path is on a source kept in the catalogue while it is unplugged, answered
+/// once per source: [`Source::is_available`] reads a folder.
+#[derive(Default)]
+pub(crate) struct OfflineSources {
+    /// A source's folder to whether it is unplugged. Two folders of one disk are two
+    /// sources.
+    unplugged: HashMap<PathBuf, bool>,
+}
+
+impl OfflineSources {
+    pub(crate) fn is_retained_offline(&mut self, path: &Path) -> bool {
+        configured()
+            .owner(path)
+            .is_some_and(|source| self.keeps_unplugged(source))
+    }
+
+    /// The unplugged sources kept in the catalogue below `folder`. No other source is
+    /// asked: a share whose server is gone may never answer.
+    pub(crate) fn below(&mut self, folder: &Path) -> Vec<PathBuf> {
+        configured()
+            .below(folder)
+            .filter(|source| self.keeps_unplugged(source))
+            .map(|source| source.path.clone())
+            .collect()
+    }
+
+    fn keeps_unplugged(&mut self, source: &Source) -> bool {
+        // A file missing from any other source is a deleted one.
+        source.retained_when_unavailable()
+            && *self
+                .unplugged
+                .entry(source.path.clone())
+                .or_insert_with(|| !source.is_available())
+    }
 }
 
 /// The name of the source holding `path`, stored with it so that a hit on an
@@ -288,6 +331,26 @@ mod tests {
                 .map(|source| source.content),
             Some(false)
         );
+    }
+
+    /// Two folders of one disk have its id, and only one of them is unmounted.
+    #[test]
+    fn folders_of_a_disk_answer_apart() {
+        let dir = crate::test_env::scratch_dir("bs-sources-one-disk");
+        let mut offline = OfflineSources::default();
+        for (name, unplugged) in [("mounted", false), ("unmounted", true)] {
+            let path = dir.join(name);
+            std::fs::create_dir(&path).unwrap();
+            if !unplugged {
+                std::fs::write(path.join("a.txt"), "x").unwrap();
+            }
+            let source = Source {
+                id: "disk".into(),
+                removable: true,
+                ..src(path.to_str().unwrap(), true)
+            };
+            assert_eq!(offline.keeps_unplugged(&source), unplugged, "{name}");
+        }
     }
 
     /// The reindex, origin and versions requests trust this answer to keep a client's

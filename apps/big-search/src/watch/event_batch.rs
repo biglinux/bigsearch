@@ -108,8 +108,8 @@ pub(super) struct WatchBatch {
     /// What had its tags or permissions changed, which shows in neither its size nor its
     /// time. At most [`MAX_PATHS`]: past it a file keeps the text it was read with.
     pub(super) attributes: HashSet<PathBuf>,
-    /// What a rename took from its path, at most [`MAX_PATHS`]: past it the folders of
-    /// the batch are walked whole. A folder may be back by the time the batch is applied.
+    /// What a rename took from its path, at most [`MAX_PATHS`]: past it the folder it left
+    /// is walked whole. It may be back by the time the batch is applied.
     pub(super) moved: HashSet<PathBuf>,
     origin_paths: Vec<PathBuf>,
     origin_overflow: bool,
@@ -287,9 +287,14 @@ impl WatchBatch {
         if matches!(
             event.kind,
             EventKind::Modify(ModifyKind::Name(RenameMode::From))
-        ) && self.moved.len() < MAX_PATHS
-        {
-            self.moved.extend(event.paths.iter().cloned());
+        ) {
+            for path in &event.paths {
+                if self.moved.len() < MAX_PATHS {
+                    self.moved.insert(path.clone());
+                } else {
+                    self.add_folder(folder_to_walk(path, roots));
+                }
+            }
         }
         for path in event.paths {
             self.add_path(path, roots);
@@ -308,27 +313,12 @@ impl WatchBatch {
             return;
         }
         for path in std::mem::take(&mut self.paths) {
-            // The walk of a folder reads what changed in it. A source has no folder to
-            // stand for it.
-            let folder = match path.parent() {
-                Some(parent)
-                    if !roots.contains(&path)
-                        && roots.iter().any(|root| parent.starts_with(root)) =>
-                {
-                    parent.to_path_buf()
-                }
-                _ => path,
-            };
-            self.add_folder(folder);
-            if self.folders.len() > MAX_FOLDERS {
-                self.give_up_paths(Rescan::Collapsed);
-                return;
-            }
+            self.add_folder(folder_to_walk(&path, roots));
         }
     }
 
     fn add_folder(&mut self, folder: PathBuf) {
-        if folder.ancestors().any(|above| self.folders.contains(above)) {
+        if self.rescan.is_some() || folder.ancestors().any(|above| self.folders.contains(above)) {
             return;
         }
         // The folders below one sort right after it.
@@ -341,6 +331,9 @@ impl WatchBatch {
             self.folders.retain(|below| !below.starts_with(&folder));
         }
         self.folders.insert(folder);
+        if self.folders.len() > MAX_FOLDERS {
+            self.give_up_paths(Rescan::Collapsed);
+        }
     }
 
     fn give_up_paths(&mut self, cause: Rescan) {
@@ -348,6 +341,20 @@ impl WatchBatch {
         self.history_missed |= cause == Rescan::Overflowed;
         self.paths = HashSet::new();
         self.folders = BTreeSet::new();
+    }
+}
+
+/// The folder whose walk reads what changed at `path`: the one that holds it, or a source
+/// itself, which no other folder stands for.
+fn folder_to_walk(path: &Path, roots: &[PathBuf]) -> PathBuf {
+    match path.parent() {
+        Some(parent)
+            if !roots.iter().any(|root| root == path)
+                && roots.iter().any(|root| parent.starts_with(root)) =>
+        {
+            parent.to_path_buf()
+        }
+        _ => path.to_path_buf(),
     }
 }
 

@@ -307,16 +307,10 @@ fn folder_made_readable_is_indexed() {
 fn removable_source_walks_at_start() {
     let sandbox = Sandbox::new("bs-removable");
     sandbox.age_folders();
-    let config = sandbox.data.join("cfg/big-search/config.toml");
-    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
-    std::fs::write(
-        &config,
-        format!(
-            "[[source]]\npath = \"{}\"\nremovable = true\n",
-            sandbox.home.display()
-        ),
-    )
-    .unwrap();
+    sandbox.configure(&format!(
+        "[[source]]\npath = \"{}\"\nremovable = true\n",
+        sandbox.home.display()
+    ));
     let first = sandbox.docs.join("first.txt");
     let daemon = sandbox.start();
     assert!(
@@ -344,17 +338,11 @@ fn rebuild_keeps_unplugged_source() {
     std::fs::create_dir_all(&neighbor).unwrap();
     std::fs::write(disk.join("sub/onusb.txt"), "zebra").unwrap();
     std::fs::write(neighbor.join("stale.txt"), "giraffe").unwrap();
-    let config = sandbox.data.join("cfg/big-search/config.toml");
-    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
-    std::fs::write(
-        &config,
-        format!(
+    sandbox.configure(&format!(
             "[defaults]\ncontent_cooldown_secs = 0\n\n[[source]]\npath = \"{}\"\n\n[[source]]\npath = \"{}\"\nremovable = true\n",
             sandbox.home.display(),
             disk.display()
-        ),
-    )
-    .unwrap();
+        ));
     let content_hits = |word: &str| query_paths(&sandbox.sock, "content", word, &sandbox.home).0;
     let daemon = sandbox.start();
     assert!(
@@ -390,20 +378,24 @@ fn unmounted_disk_stays_in_search() {
     let sandbox = Sandbox::new("bs-unmounted-live");
     let parent = sandbox.home.join("disks");
     let disk = parent.join("disk");
+    let plugged = parent.join("plugged-disk");
     std::fs::create_dir_all(disk.join("sub")).unwrap();
+    std::fs::create_dir(&plugged).unwrap();
     std::fs::write(disk.join("sub/onusb.txt"), "zebra").unwrap();
+    std::fs::write(plugged.join("steady.txt"), "x").unwrap();
     std::fs::write(parent.join("beside.txt"), "giraffe").unwrap();
-    let config = sandbox.data.join("cfg/big-search/config.toml");
-    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
-    std::fs::write(
-        &config,
+    let removable = |dir: &Path| {
         format!(
-            "[[source]]\npath = \"{}\"\n\n[[source]]\npath = \"{}\"\nremovable = true\n",
-            sandbox.home.display(),
-            disk.display()
-        ),
-    )
-    .unwrap();
+            "[[source]]\npath = \"{}\"\nremovable = true\n",
+            dir.display()
+        )
+    };
+    sandbox.configure(&format!(
+        "[[source]]\npath = \"{}\"\n{}{}",
+        sandbox.home.display(),
+        removable(&disk),
+        removable(&plugged)
+    ));
     let _daemon = sandbox.start();
     sandbox.await_docs_watched();
     assert!(settles(|| sandbox.name_hits("onusb") == 1));
@@ -415,13 +407,50 @@ fn unmounted_disk_stays_in_search() {
     };
     std::fs::rename(disk.join("sub"), sandbox.base.join("unmounted")).unwrap();
     stays_after("emptied");
+
+    let replacement = sandbox.base.join("replacement");
+    std::fs::create_dir_all(replacement.join("disk")).unwrap();
+    std::fs::rename(&plugged, replacement.join("plugged-disk")).unwrap();
+    std::fs::rename(&parent, sandbox.base.join("replaced")).unwrap();
+    std::fs::rename(&replacement, &parent).unwrap();
+    stays_after("parent");
+    assert_eq!(sandbox.name_hits("beside"), 0);
+    assert_eq!(sandbox.name_hits("steady"), 1);
+
     std::fs::rename(&disk, sandbox.base.join("mounted")).unwrap();
     std::fs::create_dir(&disk).unwrap();
     stays_after("mountpoint");
-    std::fs::rename(&parent, sandbox.base.join("replaced")).unwrap();
-    std::fs::create_dir_all(&disk).unwrap();
-    stays_after("parent");
-    assert_eq!(sandbox.name_hits("beside"), 0);
+    std::fs::write(disk.join("copied.txt"), "x").unwrap();
+    assert!(
+        settles(|| sandbox.name_hits("copied") == 1),
+        "the folder left at the mount point is not watched"
+    );
+}
+
+/// The rules hide `.config`, not the source inside it.
+#[test]
+fn moved_folder_brings_its_hidden_source() {
+    let sandbox = Sandbox::new("bs-hidden-source-moved");
+    let project = sandbox.home.join("project");
+    let notes = project.join(".config/notes");
+    std::fs::create_dir_all(&notes).unwrap();
+    std::fs::write(notes.join("minutes.md"), "x").unwrap();
+    sandbox.configure(&format!(
+        "[[source]]\npath = \"{}\"\n[[source]]\npath = \"{}\"\n",
+        sandbox.home.display(),
+        notes.display()
+    ));
+    let _daemon = sandbox.start();
+    sandbox.await_docs_watched();
+    assert!(settles(|| sandbox.name_hits("minutes") == 1));
+
+    let away = sandbox.home.join("away");
+    std::fs::rename(&project, &away).unwrap();
+    assert!(settles(|| sandbox.name_hits("minutes") == 0));
+    std::fs::rename(&away, &project).unwrap();
+    assert!(settles(|| sandbox.name_hits("minutes") == 1));
+    std::fs::write(notes.join("agenda.md"), "x").unwrap();
+    assert!(settles(|| sandbox.name_hits("agenda") == 1));
 }
 
 /// Both renames fit in one batch, after which the folder reads as it was.
@@ -457,10 +486,8 @@ fn removed_source_leaves_on_restart() {
     std::fs::create_dir_all(dropped.join("sub")).unwrap();
     std::fs::write(kept.join("kept.txt"), "alpha").unwrap();
     std::fs::write(dropped.join("sub/gone.txt"), "beta").unwrap();
-    let config = sandbox.data.join("cfg/big-search/config.toml");
-    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
     let source = |dir: &Path| format!("[[source]]\npath = \"{}\"\n", dir.display());
-    std::fs::write(&config, source(&kept) + &source(&dropped)).unwrap();
+    sandbox.configure(&(source(&kept) + &source(&dropped)));
 
     let daemon = sandbox.start();
     assert!(
@@ -470,7 +497,7 @@ fn removed_source_leaves_on_restart() {
     sandbox.stop(daemon);
     assert!(catalogue_rows(&sandbox.data, "watch", &dropped) > 0);
 
-    std::fs::write(&config, source(&kept)).unwrap();
+    sandbox.configure(&source(&kept));
     let _daemon = sandbox.start();
     assert!(
         settles(|| sandbox.name_hits("gone") == 0),
@@ -546,13 +573,7 @@ fn hidden_source_keeps_its_files() {
     std::fs::create_dir_all(&notes).unwrap();
     let kept = notes.join("kept.txt");
     std::fs::write(&kept, "alpha").unwrap();
-    let config = sandbox.data.join("cfg/big-search/config.toml");
-    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
-    std::fs::write(
-        &config,
-        format!("[[source]]\npath = \"{}\"\n", notes.display()),
-    )
-    .unwrap();
+    sandbox.configure(&format!("[[source]]\npath = \"{}\"\n", notes.display()));
     let daemon = sandbox.start();
     sandbox.stop(daemon);
 
@@ -696,17 +717,15 @@ fn browser_downloads_read_when_allowed() {
         )
         .unwrap();
     drop(history);
-    let config = sandbox.data.join("cfg/big-search/config.toml");
-    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
     let origin = || ask(&sandbox.sock, &path_cmd("origin", &download))["origin"].clone();
 
-    std::fs::write(&config, "[origin]\nbrowser_history = false\n").unwrap();
+    sandbox.configure("[origin]\nbrowser_history = false\n");
     let daemon = sandbox.start();
     assert!(sandbox.await_idle(), "the first start never finished");
     assert!(origin().is_null(), "read while off: {}", origin());
     sandbox.stop(daemon);
 
-    std::fs::write(&config, "[origin]\nbrowser_history = true\n").unwrap();
+    sandbox.configure("[origin]\nbrowser_history = true\n");
     let _daemon = sandbox.start();
     assert!(sandbox.await_idle(), "the second start never finished");
     assert_eq!(origin()["source_domain"], "files.example.org");

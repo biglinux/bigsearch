@@ -537,26 +537,21 @@ fn catalog_content_batch_limit() -> usize {
 const STALE_CONTENT: (i64, u64) = (i64::MIN, 0);
 
 /// Makes the content pass read `paths` again although their size and mtime are the same,
-/// as after a write of `user.xdg.tags`, and returns those it had read. Their rows stay,
-/// marked stale: [`prune_orphaned_content`] finds the document by the row if the path
-/// leaves the catalogue first.
-pub(crate) fn mark_content_stale<'a>(
-    paths: impl IntoIterator<Item = &'a PathBuf>,
-) -> Result<Vec<&'a PathBuf>> {
+/// as after a write of `user.xdg.tags`. The rows of those it had read stay, marked stale:
+/// [`prune_orphaned_content`] finds the document by the row if the path leaves the
+/// catalogue first.
+pub(crate) fn mark_content_stale<'a>(paths: impl IntoIterator<Item = &'a PathBuf>) -> Result<()> {
     let mut content_state = catalogue::State::open(
         &crate::paths::state_db_path(),
         crate::catalogue::CONTENT_NAMESPACE,
     )?;
     let (mtime, size) = STALE_CONTENT;
-    let mut marked = Vec::new();
     for path in paths {
         if content_state.contains(path)? {
             content_state.set(path, mtime, size);
-            marked.push(path);
         }
     }
-    content_state.persist()?;
-    Ok(marked)
+    content_state.persist()
 }
 
 /// Raise it when the readers of [`REREAD_EXTENSIONS`] find text they missed before: the

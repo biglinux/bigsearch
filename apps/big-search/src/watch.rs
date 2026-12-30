@@ -626,10 +626,10 @@ impl WatchLoop<'_> {
         self.watches.walk_begins()?;
         let offline = scan::retained_offline_roots();
         let name_writer = active_index_writer(&mut self.writer);
-        crate::index::delete_all_except(name_writer, self.f.path, &offline)
+        crate::index::delete_except(name_writer, self.f.path, None, &offline)
             .context("rebuild clear index")?;
         let content_writer = open_content_writer(&self.content_index, &mut self.content_writer)?;
-        crate::index::delete_all_except(content_writer, self.content_fields.path, &offline)
+        crate::index::delete_except(content_writer, self.content_fields.path, None, &offline)
             .context("rebuild clear content index")?;
         // Before the commit: a stop between the two leaves documents to read again,
         // where rows without documents would say there is nothing to read.
@@ -692,10 +692,13 @@ impl WatchLoop<'_> {
         }
         let mut outcome = self.reconcile_heard(&batch.paths, &batch.folders)?;
         if !batch.attributes.is_empty() {
-            let reread = content::mark_content_stale(&batch.attributes)
+            content::mark_content_stale(&batch.attributes)
                 .context("mark files whose attributes changed")?;
-            for path in reread {
-                self.content_backfill.touch(path);
+            for path in &batch.attributes {
+                // One never read may have been out of reach until this change.
+                if self.state.contains(path)? {
+                    self.content_backfill.touch(path);
+                }
             }
         }
         if batch.history_overflow {

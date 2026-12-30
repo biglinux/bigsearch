@@ -67,12 +67,7 @@ fn hidden_source_indexes_new_files() {
     let notes = sandbox.home.join(".stash/notes");
     std::fs::create_dir_all(&notes).unwrap();
     std::fs::write(notes.join("first.txt"), "alpha").unwrap();
-    std::fs::create_dir_all(sandbox.data.join("cfg/big-search")).unwrap();
-    std::fs::write(
-        sandbox.data.join("cfg/big-search/config.toml"),
-        format!("[[source]]\npath = \"{}\"\n", notes.display()),
-    )
-    .unwrap();
+    sandbox.configure(&format!("[[source]]\npath = \"{}\"\n", notes.display()));
     let _daemon = sandbox.start();
 
     std::fs::write(notes.join("appeared.txt"), "beta").unwrap();
@@ -124,12 +119,7 @@ fn ignore_file_above_source_spares_it() {
     std::fs::create_dir_all(docs.join("sub")).unwrap();
     std::fs::write(docs.join("first.txt"), "a").unwrap();
     std::fs::write(docs.join("sub/second.txt"), "b").unwrap();
-    std::fs::create_dir_all(sandbox.data.join("cfg/big-search")).unwrap();
-    std::fs::write(
-        sandbox.data.join("cfg/big-search/config.toml"),
-        format!("[[source]]\npath = \"{}\"\n", docs.display()),
-    )
-    .unwrap();
+    sandbox.configure(&format!("[[source]]\npath = \"{}\"\n", docs.display()));
     let _daemon = sandbox.start();
     let found = |name: &str| query_paths(&sandbox.sock, "name", name, &docs).0;
     assert!(
@@ -346,17 +336,12 @@ fn nested_source_anchors_its_rules() {
     std::fs::write(sync.join("Archive/old.txt"), "a").unwrap();
     std::fs::write(sync.join("keep.txt"), "b").unwrap();
     std::fs::write(sandbox.home.join("docs/Archive/deeper.txt"), "c").unwrap();
-    std::fs::create_dir_all(sandbox.data.join("cfg/big-search")).unwrap();
+    sandbox.configure(&format!(
+        "[[source]]\npath = \"{}\"\n\n[[source]]\npath = \"{}\"\n",
+        sandbox.home.display(),
+        sync.display()
+    ));
     std::fs::write(sandbox.data.join("cfg/big-search/ignore"), "/Archive/\n").unwrap();
-    std::fs::write(
-        sandbox.data.join("cfg/big-search/config.toml"),
-        format!(
-            "[[source]]\npath = \"{}\"\n\n[[source]]\npath = \"{}\"\n",
-            sandbox.home.display(),
-            sync.display()
-        ),
-    )
-    .unwrap();
     let _daemon = sandbox.start();
     let found = |name: &str| query_paths(&sandbox.sock, "name", name, &sandbox.home).0;
     assert!(
