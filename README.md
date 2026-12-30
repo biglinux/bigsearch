@@ -116,6 +116,8 @@ The copies thin out with age: one for each hour of the last day, one a day for a
 week, then one a week, for 30 days. A document has about ten, at most half of them
 from the last day, and the one before your last save is always among them.
 Together the copies use at most a twentieth of the disk and never over 10 GiB.
+The copies of a deleted document are kept for 7 days, and its last one does not
+count toward that limit.
 Office, text and drawing files up to 128 MiB are covered; documents in a git
 repository are left to git.
 

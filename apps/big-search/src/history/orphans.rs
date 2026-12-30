@@ -45,9 +45,9 @@ impl History {
     /// Erase the copies whose document nobody can name, those no sweep has adopted yet
     /// too.
     pub(super) fn erase_nameless(&self, conn: &Connection) -> Result<()> {
-        let erased = self.erase_rows(conn, &nameless_rows(conn)?);
+        let mut erased = self.erase_rows(conn, &nameless_rows(conn)?);
         for (name, _) in self.unmatched(conn)?.objects {
-            remove_object(&self.objects.join(name))?;
+            erased = erased.and(remove_object(&self.objects.join(name)));
         }
         erased
     }
@@ -141,7 +141,6 @@ fn nameless_rows(conn: &Connection) -> Result<Vec<i64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::history::store::BEHIND_LINK;
     use crate::history::tests::{kept_objects, store_with_versions};
     use crate::history::{SharedHistory, check_kept_paths};
     use std::path::Path;
@@ -254,31 +253,48 @@ mod tests {
         assert_eq!(files_in(&shard), [""; 0]);
     }
 
-    /// Only a live file shares the blocks of its newest version.
+    /// The newest version of a deleted document may be its only copy left.
     #[test]
-    fn copies_of_no_file_cost_space() {
+    fn only_nameless_copies_are_counted() {
         let (_dir, store) = store_with_nameless("bs-history-lost-cost");
-        let gone_first = || -> Vec<String> {
+        let counted = || -> (u64, Vec<String>) {
             let oldest = store.oldest_versions_totaling(u64::MAX).unwrap();
-            oldest.into_iter().map(|(_, object)| object).collect()
+            let objects = oldest.into_iter().map(|(_, object)| object).collect();
+            (store.total_bytes().unwrap(), objects)
         };
-        assert_eq!((store.total_bytes().unwrap(), gone_first().len()), (0, 0));
+        assert_eq!(counted(), (0, Vec::new()));
         store.sweep_orphans().unwrap();
-        assert_eq!(store.total_bytes().unwrap(), 2);
-        assert_eq!(gone_first(), ["aa/nameless"]);
+        assert_eq!(counted(), (2, vec!["aa/nameless".to_owned()]));
 
+        let deleted = "UPDATE files SET missing_since = ?1 WHERE id = 1";
         let conn = store.conn.as_ref().unwrap();
-        for (missing_since, first) in [
-            (now_secs() - 60, &["aa/kept", "aa/nameless"][..]),
-            (BEHIND_LINK, &["aa/nameless"]),
-        ] {
-            conn.execute(
-                "UPDATE files SET missing_since = ?1 WHERE id = 1",
-                [missing_since],
-            )
-            .unwrap();
-            assert_eq!(gone_first(), first);
+        conn.execute(deleted, [now_secs() - 60]).unwrap();
+        assert_eq!(counted(), (2, vec!["aa/nameless".to_owned()]));
+    }
+
+    #[test]
+    fn forget_goes_past_undeletable_copy() {
+        if crate::test_env::runs_as_root() {
+            return;
         }
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, store) = store_with_versions("bs-history-forget-denied", &[]);
+        let objects = dir.join("objects");
+        for shard in ["aa", "bb", "cc"] {
+            std::fs::create_dir_all(objects.join(shard)).unwrap();
+            std::fs::write(objects.join(shard).join("nameless"), "v0").unwrap();
+        }
+        // The first one listed.
+        let locked = std::fs::read_dir(&objects).unwrap().next().unwrap();
+        let locked = locked.unwrap().path();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let erased = store.erase_nameless(store.conn.as_ref().unwrap());
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(erased.is_err());
+        let left = store.unmatched(store.conn.as_ref().unwrap()).unwrap();
+        assert_eq!(left.objects.len(), 1);
+        assert_eq!(files_in(&locked), ["nameless"]);
     }
 
     #[test]

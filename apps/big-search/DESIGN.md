@@ -267,8 +267,8 @@ Together they use a twentieth of the disk, at most 10 GiB, and one document at
 most a tenth of that: past it only its three newest stay. They stop while the
 disk has less than 2 GiB free, or less than 10 times what they cost, and the
 ones replaced longest ago are dropped until free space is a quarter above that.
-The newest version costs nothing while its document exists; once that is gone it
-counts, from the day it was missed.
+The newest version of a document is not counted: it shares the live file's
+blocks, and once that file is deleted it may be the only copy left.
 
 A document's versions belong to a row keyed by its path, and the row follows the
 document only through what the watcher hears, in the order it hears it:

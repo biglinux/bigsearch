@@ -5,7 +5,6 @@
 use anyhow::Result;
 use rusqlite::params;
 
-use super::store::BEHIND_LINK;
 use super::{History, Reason};
 
 /// Most of the budget one document may hold: a large file saved ten times in a
@@ -15,13 +14,15 @@ const MAX_BUDGET_SHARE_PERCENT: u64 = 10;
 const HOUR: i64 = 60 * 60;
 const DAY: i64 = 24 * HOUR;
 
-/// The versions that cost space: all but the newest of each document, which shares the
-/// live file's blocks until that file is gone.
-const COSTS_SPACE: &str = "(v.id <> (SELECT id FROM versions
-                                      WHERE file_id = v.file_id
-                                      ORDER BY saved_at DESC, id DESC LIMIT 1)
-                            OR EXISTS (SELECT 1 FROM files
-                                        WHERE id = v.file_id AND missing_since < ?1))";
+/// The versions that count toward the budget: all but the newest of each document, which
+/// shares the live file's blocks. That of a deleted document may be its only copy left, so
+/// it is not counted either; a copy without a record (`super::orphans`) is.
+const COUNTED: &str = "(v.id <> (SELECT id FROM versions
+                                  WHERE file_id = v.file_id
+                                  ORDER BY saved_at DESC, id DESC LIMIT 1)
+                        OR EXISTS (SELECT 1 FROM files
+                                    WHERE id = v.file_id
+                                      AND current_path IS NULL AND parked_from IS NULL))";
 
 impl History {
     /// Thin one document's versions by time, then by count: one per clock hour for the
@@ -108,12 +109,10 @@ impl History {
         let hogs: Vec<i64> = conn
             .prepare(&format!(
                 "SELECT v.file_id FROM versions v
-                  WHERE {COSTS_SPACE}
-                  GROUP BY v.file_id HAVING SUM(v.size) > ?2"
+                  WHERE {COUNTED}
+                  GROUP BY v.file_id HAVING SUM(v.size) > ?1"
             ))?
-            .query_map(params![BEHIND_LINK, share as i64], |row| {
-                row.get::<_, i64>(0)
-            })?
+            .query_map(params![share as i64], |row| row.get::<_, i64>(0))?
             .collect::<rusqlite::Result<_>>()?;
         let mut dropped = Vec::new();
         for file_id in hogs {
@@ -141,36 +140,35 @@ impl History {
         self.oldest_versions_totaling(total - self.budget_bytes)
     }
 
-    /// What the store costs in bytes: the size of every version but the newest of each
-    /// document, which costs nothing until the document is saved again or deleted.
+    /// What the store costs in bytes: the size of every version [`COUNTED`].
     pub(super) fn total_bytes(&self) -> Result<u64> {
         let Some(conn) = &self.conn else {
             return Ok(0);
         };
         let total: i64 = conn.query_row(
-            &format!("SELECT COALESCE(SUM(size), 0) FROM versions v WHERE {COSTS_SPACE}"),
-            params![BEHIND_LINK],
+            &format!("SELECT COALESCE(SUM(size), 0) FROM versions v WHERE {COUNTED}"),
+            [],
             |row| row.get(0),
         )?;
         Ok(total.max(0) as u64)
     }
 
-    /// The versions replaced longest ago, enough of them to cover `bytes`. The newest of
-    /// a document that is gone counts from when it was found missing.
+    /// The versions replaced longest ago, enough of them to cover `bytes`. One without a
+    /// record counts from the start that found it.
     pub(super) fn oldest_versions_totaling(&self, bytes: u64) -> Result<Vec<(i64, String)>> {
         let Some(conn) = &self.conn else {
             return Ok(Vec::new());
         };
         let mut statement = conn.prepare(&format!(
             "SELECT v.id, v.object, v.size FROM versions v
-              WHERE {COSTS_SPACE}
+              WHERE {COUNTED}
               ORDER BY COALESCE((SELECT MIN(newer.saved_at) FROM versions newer
                                   WHERE newer.file_id = v.file_id
                                     AND (newer.saved_at, newer.id) > (v.saved_at, v.id)),
                                 (SELECT missing_since FROM files WHERE id = v.file_id)),
                        v.saved_at"
         ))?;
-        let rows = statement.query_map(params![BEHIND_LINK], |row| {
+        let rows = statement.query_map([], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, String>(1)?,
