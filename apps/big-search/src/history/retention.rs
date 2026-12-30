@@ -15,11 +15,8 @@ const HOUR: i64 = 60 * 60;
 const DAY: i64 = 24 * HOUR;
 
 /// The versions that count toward the budget: all but the newest of each document, which
-/// shares the live file's blocks. That of a deleted document may be its only copy left, so
-/// it is not counted either; a copy without a record (`super::orphans`) is.
-///
-/// Only a document with a second version, or a copy without a record, can count: the
-/// indexes find those, and the rows of nearly every document stay unread.
+/// shares the live file's blocks or is the only copy left, and every copy without a record.
+/// The indexes find the few documents that can have one, so the other rows stay unread.
 const COUNTED: &str = "(v.file_id IN (SELECT file_id FROM versions
                                        GROUP BY file_id HAVING COUNT(*) > 1
                                       UNION ALL
