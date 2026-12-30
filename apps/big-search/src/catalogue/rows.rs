@@ -7,47 +7,60 @@ use rusqlite::params;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+/// A row of a scan's page, seen on disk or stored.
+pub(super) struct ScanRow {
+    pub(super) path: String,
+    pub(super) mtime: Option<i64>,
+    pub(super) size: Option<i64>,
+    /// Known only of a row seen on disk.
+    pub(super) is_file: bool,
+}
+
 /// Merges a page of seen rows with a page of catalogue rows, both in path order. Rows
 /// past `end` wait for the next page.
 pub(super) fn merge_scan_rows(
-    seen: Vec<(String, Option<i64>, Option<i64>)>,
-    known: Vec<(String, Option<i64>, Option<i64>)>,
+    seen: Vec<ScanRow>,
+    known: Vec<ScanRow>,
     end: Option<&String>,
 ) -> Vec<ScanChange> {
     let within = |path: &String| end.is_none_or(|end| path <= end);
     let mut changes = Vec::new();
-    let mut seen = seen.into_iter().filter(|row| within(&row.0)).peekable();
-    let mut known = known.into_iter().filter(|row| within(&row.0)).peekable();
+    let mut seen = seen.into_iter().filter(|row| within(&row.path)).peekable();
+    let mut known = known.into_iter().filter(|row| within(&row.path)).peekable();
     loop {
         let order = match (seen.peek(), known.peek()) {
             (None, None) => break,
             (Some(_), None) => std::cmp::Ordering::Less,
             (None, Some(_)) => std::cmp::Ordering::Greater,
-            (Some(s), Some(k)) => s.0.cmp(&k.0),
+            (Some(s), Some(k)) => s.path.cmp(&k.path),
         };
         match order {
             std::cmp::Ordering::Greater => {
-                let (path, _, _) = known.next().expect("peeked");
-                changes.push(ScanChange::Gone(PathBuf::from(path)));
+                let gone = known.next().expect("peeked");
+                changes.push(ScanChange::Gone(PathBuf::from(gone.path)));
             }
             order => {
-                let (path, mtime, size) = seen.next().expect("peeked");
+                let found = seen.next().expect("peeked");
                 let recorded = if order.is_eq() {
-                    let (_, mtime, size) = known.next().expect("peeked");
-                    Some((mtime.unwrap_or(0), db_size_to_u64(size.unwrap_or(0))))
+                    let row = known.next().expect("peeked");
+                    Some((
+                        row.mtime.unwrap_or(0),
+                        db_size_to_u64(row.size.unwrap_or(0)),
+                    ))
                 } else {
                     None
                 };
                 // Marked as seen without metadata: nothing to compare.
-                let (Some(mtime), Some(size)) = (mtime, size) else {
+                let (Some(mtime), Some(size)) = (found.mtime, found.size) else {
                     continue;
                 };
                 let size = db_size_to_u64(size);
                 if recorded != Some((mtime, size)) {
                     changes.push(ScanChange::Seen {
-                        path: PathBuf::from(path),
+                        path: PathBuf::from(found.path),
                         mtime,
                         size,
+                        is_file: found.is_file,
                         recorded,
                     });
                 }

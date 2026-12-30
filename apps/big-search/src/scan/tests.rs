@@ -45,6 +45,39 @@ fn subtree_indexes_visible_skips_hidden() {
     assert_eq!(name_hits(&index, "nested"), 0);
 }
 
+/// The name of a folder, an empty file or a link says nothing of its type.
+#[test]
+fn walk_types_more_than_names() {
+    let base = scratch_dir("lsearch-scan-types");
+    let tree = base.join("tree");
+    std::fs::create_dir_all(tree.join("parte.d")).unwrap();
+    std::fs::write(tree.join("parte.mp4"), b"").unwrap();
+    std::os::unix::fs::symlink("parte.d", tree.join("parte.md")).unwrap();
+    let index = open_or_create(&base.join("idx")).unwrap();
+    let f = fields(&index).unwrap();
+    let mut writer = index.writer(15_000_000).unwrap();
+    let mut state =
+        State::open(&base.join("state.sqlite"), crate::catalogue::NAME_NAMESPACE).unwrap();
+    reconcile_folder(&mut writer, &f, &mut state, &tree, &mut |_| {}).unwrap();
+
+    let filter = big_indexd_client::Filter::default();
+    let mut types: Vec<_> = crate::query::search(&index.reader().unwrap(), "parte", &filter, 10)
+        .unwrap()
+        .into_iter()
+        .map(|hit| (hit.name, hit.mime))
+        .collect();
+    types.sort();
+    let expected = [
+        ("parte.d", "inode/directory"),
+        ("parte.md", "inode/directory"),
+        ("parte.mp4", "application/x-zerosize"),
+    ];
+    assert_eq!(
+        types,
+        expected.map(|(name, mime)| (name.to_string(), mime.to_string()))
+    );
+}
+
 /// The saved row would otherwise hide that its name document is missing.
 #[test]
 fn pass_commits_callers_names() {

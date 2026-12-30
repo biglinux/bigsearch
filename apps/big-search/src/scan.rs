@@ -1,7 +1,7 @@
 //! Walks the sources and brings the name index and the catalogue in line with
 //! what is on disk, for whole sources or for one folder. `scope` decides what is
 //! left out. File contents are read later, by `watch::content_backfill`.
-use crate::catalogue::{self, ScanChange, State};
+use crate::catalogue::{self, Found, ScanChange, State};
 use crate::index::Fields;
 use anyhow::{Context, Result};
 use ignore::WalkBuilder;
@@ -45,15 +45,27 @@ pub(crate) fn add_name_only(
     path: &Path,
     metadata: Option<&std::fs::Metadata>,
 ) -> Result<()> {
+    let stat;
+    let metadata = match metadata {
+        Some(metadata) => Some(metadata),
+        None => {
+            stat = std::fs::symlink_metadata(path).ok();
+            stat.as_ref()
+        }
+    };
+    let modified = metadata.map_or(0, |m| catalogue::meta_pair(m).0);
+    let mime = crate::mime::of(path, metadata);
+    add_name_document(writer, f, path, modified, mime)
+}
+
+fn add_name_document(
+    writer: &IndexWriter,
+    f: &Fields,
+    path: &Path,
+    modified: i64,
+    mime: Option<String>,
+) -> Result<()> {
     if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-        let stat;
-        let metadata = match metadata {
-            Some(metadata) => Some(metadata),
-            None => {
-                stat = std::fs::symlink_metadata(path).ok();
-                stat.as_ref()
-            }
-        };
         let mut document = TantivyDocument::default();
         document.add_text(f.path, path.to_string_lossy());
         document.add_text(f.name, crate::analysis::name_text(name));
@@ -70,9 +82,8 @@ pub(crate) fn add_name_only(
         if let Some(ext) = path.extension().and_then(|ext| ext.to_str()) {
             document.add_text(f.ext, ext.to_lowercase());
         }
-        let modified = metadata.map_or(0, |m| catalogue::meta_pair(m).0);
         document.add_u64(f.mtime_day, mtime_day(modified));
-        if let Some(mime) = crate::mime::of(path, metadata) {
+        if let Some(mime) = mime {
             // The exact type first: it is the stored value a hit reads.
             document.add_text(f.mime, &mime);
             if let Some((major, _)) = mime.split_once('/') {
@@ -396,7 +407,16 @@ fn mark_walked_entries(
                     continue;
                 }
             };
-            state.mark_seen(path, Some(catalogue::meta_pair(&md)))?;
+            let (mtime, size) = catalogue::meta_pair(&md);
+            let is_file = md.is_file();
+            state.mark_seen(
+                path,
+                Some(Found {
+                    mtime,
+                    size,
+                    is_file,
+                }),
+            )?;
         }
     }
     Ok(unread)
@@ -425,15 +445,22 @@ fn apply_scan_change(
             path,
             mtime,
             size,
+            is_file,
             recorded,
         } => {
             if name_doc_stale(recorded, mtime) {
-                // The walk kept no metadata, and only changed paths get here.
-                let md = std::fs::symlink_metadata(&path).ok();
                 if recorded.is_some() || unrecorded == Unrecorded::MayExist {
                     delete_path(writer, f, &path);
                 }
-                add_name_only(writer, f, &path, md.as_ref())?;
+                // Most names settle the type of a file that is not empty, with no `stat`.
+                if is_file
+                    && size > 0
+                    && let Some(mime) = crate::mime::of_name(&path, None)
+                {
+                    add_name_document(writer, f, &path, mtime, Some(mime))?;
+                } else {
+                    add_name_only(writer, f, &path, None)?;
+                }
                 outcome.index_changed = true;
             }
             state.set(&path, mtime, size);
