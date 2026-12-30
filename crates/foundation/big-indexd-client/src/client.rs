@@ -503,13 +503,13 @@ fn exchange(
     connection: &mut PersistentConnection,
     request_bytes: &[u8],
 ) -> Result<Reply, ClientError> {
-    let sent = connection.stream.write_all(request_bytes);
     let mut line = String::new();
-    let answered = read_reply_line(&mut connection.reader, &mut line);
-    match sent {
-        Ok(()) => answered?,
+    match connection.stream.write_all(request_bytes) {
+        Ok(()) => read_reply_line(&mut connection.reader, &mut line)?,
         // A busy daemon says so and hangs up before it reads the request.
-        Err(error) if error.kind() == io::ErrorKind::BrokenPipe && answered.is_ok() => {}
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
+            read_reply_line(&mut connection.reader, &mut line).map_err(|_| error)?;
+        }
         Err(error) => return Err(error.into()),
     }
     match serde_json::from_str(line.trim())? {
@@ -560,6 +560,25 @@ mod tests {
                 })
             ),
             "{refused:?}"
+        );
+    }
+
+    /// The kernel spends two deadlines on the write: one after the part that fits, one
+    /// on the rest. Waiting for a reply too would add a third.
+    #[test]
+    fn unread_request_waits_no_reply() {
+        let (stream, _daemon) = UnixStream::pair().unwrap();
+        let deadline = Duration::from_millis(500);
+        apply_deadlines(&stream, deadline).unwrap();
+        let reader = BufReader::new(stream.try_clone().unwrap());
+        let mut connection = PersistentConnection { stream, reader };
+        let started = std::time::Instant::now();
+        let sent = exchange(&mut connection, &vec![b'a'; 8 << 20]);
+        assert!(matches!(sent, Err(ClientError::Io(_))), "{sent:?}");
+        assert!(
+            started.elapsed() < deadline * 5 / 2,
+            "{:?}",
+            started.elapsed()
         );
     }
 
