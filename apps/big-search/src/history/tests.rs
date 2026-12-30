@@ -248,35 +248,43 @@ fn disabled_store_erases_its_files() {
     assert!(!crate::paths::history_db_path().exists());
 }
 
-/// Rows lost with the database leave every copy looking like an orphan of the sweep.
+/// A new database after the old one was lost, or an older one from a backup.
 #[test]
-fn lost_rows_keep_every_copy() {
-    let _env = crate::test_env::env_lock();
-    let base = crate::test_env::scratch_dir("bs-history-lost-rows");
-    let _xdg = crate::test_env::xdg_dirs_in(&base);
-    let (db, objects) = (
-        crate::paths::history_db_path(),
-        crate::paths::history_dir().join("objects"),
-    );
-    let copy = objects.join("ab/cdef");
-    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
-    std::fs::write(&copy, "kept").unwrap();
-    for truncated in [false, true] {
-        if truncated {
-            std::fs::write(&db, "").unwrap();
-        }
-        assert!(refuse_lost_rows(&db, &objects).is_err(), "{truncated}");
-        // A forget opens the store too, and would leave a new database behind.
-        for _ in 0..2 {
-            let mut store = History::open(&big_search_config::FileHistory::default());
-            store.sweep_orphans().unwrap();
-            assert!(store.forget(&["/d/a.md"], None, None).is_err());
-            assert!(copy.exists(), "{truncated}");
-        }
+fn nameless_copy_waits_to_expire() {
+    let (dir, store) = store_with_versions("bs-history-lost-rows", &["aa/kept"]);
+    let shard = dir.join("objects/aa");
+    std::fs::create_dir_all(&shard).unwrap();
+    for (name, text) in [
+        ("kept", "v1"),
+        ("nameless", "v0"),
+        ("cloning", "v2"),
+        ("empty", ""),
+    ] {
+        std::fs::write(shard.join(name), text).unwrap();
     }
+    let history = SharedHistory::new(store);
+    history.lock().copying.insert("aa/cloning".to_owned(), 1);
 
-    std::fs::remove_file(&copy).unwrap();
-    refuse_lost_rows(&db, &objects).unwrap();
+    let sweep = |missing_for: i64| {
+        let mut store = history.lock();
+        store.sweep_orphans().unwrap();
+        let conn = store.conn.as_ref().unwrap();
+        conn.execute(
+            "UPDATE files SET missing_since = missing_since - ?1 WHERE current_path IS NULL",
+            [missing_for],
+        )
+        .unwrap();
+        drop(store);
+        check_kept_paths(&history).unwrap();
+        kept_objects(&history.lock())
+    };
+    let day = 24 * 60 * 60;
+    assert_eq!(sweep(0), ["aa/kept", "aa/nameless"]);
+    assert_eq!(sweep(6 * day), ["aa/kept", "aa/nameless"]);
+    assert!(shard.join("nameless").exists() && !shard.join("empty").exists());
+    assert_eq!(sweep(2 * day), ["aa/kept"]);
+    assert!(shard.join("kept").exists() && !shard.join("nameless").exists());
+    assert!(shard.join("cloning").exists());
 }
 
 #[test]
@@ -318,18 +326,16 @@ pub(super) fn kept_objects(store: &History) -> Vec<String> {
 }
 
 #[test]
-fn sweep_drops_only_orphans() {
+fn sweep_drops_rows_without_objects() {
     let (dir, mut store) = store_with_versions("bs-history-sweep", &["aa/kept", "aa/lost"]);
     let shard = dir.join("objects/aa");
     std::fs::create_dir_all(&shard).unwrap();
     std::fs::write(shard.join("kept"), "v1").unwrap();
-    std::fs::write(shard.join("stray"), "v0").unwrap();
     std::fs::write(dir.join("objects/notes.txt"), "not a shard").unwrap();
 
     store.sweep_orphans().unwrap();
     assert_eq!(kept_objects(&store), ["aa/kept"]);
     assert!(shard.join("kept").exists());
-    assert!(!shard.join("stray").exists());
     assert!(dir.join("objects/notes.txt").exists());
 }
 

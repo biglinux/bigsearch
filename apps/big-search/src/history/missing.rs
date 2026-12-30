@@ -13,7 +13,8 @@ use super::store::{BEHIND_LINK, Kept, all_rows, kept_at, park};
 use crate::epoch::now_secs;
 
 /// How long versions outlive the document they were kept of.
-const MISSING_GRACE_SECONDS: i64 = 7 * 24 * 60 * 60;
+pub(super) const MISSING_GRACE_DAYS: i64 = 7;
+const MISSING_GRACE_SECONDS: i64 = MISSING_GRACE_DAYS * 24 * 60 * 60;
 
 #[derive(Clone, Copy)]
 enum AtKey {

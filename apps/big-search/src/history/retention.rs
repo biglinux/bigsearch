@@ -1,11 +1,16 @@
 //! How the store stays small: a document's versions thinned by age and count,
-//! the budget across every document, and the objects a crash left behind. When
+//! the budget across every document, and the copies whose record was lost. When
 //! a missing document's versions expire is decided in `super::missing`.
 
-use anyhow::{Context, Result};
-use rusqlite::params;
+use std::collections::HashSet;
+use std::os::unix::fs::MetadataExt;
 
+use anyhow::{Context, Result};
+use rusqlite::{Connection, params};
+
+use super::missing::MISSING_GRACE_DAYS;
 use super::{History, Reason};
+use crate::epoch::now_secs;
 
 /// Most of the budget one document may hold: a large file saved ten times in a
 /// day would otherwise evict every small document's versions.
@@ -192,7 +197,7 @@ impl History {
         Ok(chosen)
     }
 
-    /// Remove versions, objects first. [`Self::sweep_orphans`] removes what a crash in
+    /// Remove versions, objects first. [`Self::sweep_orphans`] settles what a crash in
     /// between or an object that could not be deleted leaves.
     pub(super) fn drop_versions(&self, versions: &[(i64, String)]) -> Result<()> {
         let Some(conn) = &self.conn else {
@@ -205,16 +210,16 @@ impl History {
         Ok(())
     }
 
-    /// Remove objects without a row, which a crash between the clone and its row leaves,
-    /// and rows whose object is gone. The shards are listed, since a lookup per version
-    /// costs seconds on a cold disk; one that cannot be listed stops the sweep, or its
-    /// versions would read as gone.
+    /// Settle the objects and the rows that lost each other: [`adopt`] the first and drop
+    /// the second. The shards are listed, since a lookup per version costs seconds on a
+    /// cold disk; one that cannot be listed stops the sweep, or its versions would read
+    /// as gone.
     pub(crate) fn sweep_orphans(&mut self) -> Result<()> {
         let Some(conn) = &self.conn else {
             return Ok(());
         };
-        let mut known: std::collections::HashSet<String> =
-            self.all_object_names()?.into_iter().collect();
+        let mut without_object: HashSet<String> = self.all_object_names()?.into_iter().collect();
+        let mut without_row = Vec::new();
         let shards = match std::fs::read_dir(&self.objects) {
             Ok(shards) => Some(shards),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -236,17 +241,61 @@ impl History {
                     shard.file_name().to_string_lossy(),
                     object.file_name().to_string_lossy()
                 );
-                if !known.remove(&name) {
+                if without_object.remove(&name) || self.copying.contains_key(&name) {
+                    continue;
+                }
+                let metadata = object.metadata()?;
+                if metadata.len() == 0 {
+                    // A crash came before the clone: an empty document has no version.
                     let _ = std::fs::remove_file(object.path());
+                } else if metadata.is_file() {
+                    without_row.push((name, metadata));
                 }
             }
         }
-        // What is left has no object on disk.
-        for name in &known {
+        if !without_row.is_empty() {
+            adopt(conn, &without_row)?;
+            log::warn!(
+                "kept versions with no record of their document: {} in {}, to be erased in \
+                 {MISSING_GRACE_DAYS} days",
+                without_row.len(),
+                self.objects.display()
+            );
+        }
+        for name in &without_object {
             conn.execute("DELETE FROM versions WHERE object = ?1", params![name])?;
         }
         Ok(())
     }
+}
+
+/// Give each copy whose document nobody can name a parked row of its own, so it expires
+/// like a missing document's versions. A crash before the row, a lost database or an
+/// older one put back leaves such copies.
+fn adopt(conn: &Connection, copies: &[(String, std::fs::Metadata)]) -> Result<()> {
+    let now = now_secs();
+    let transaction = conn.unchecked_transaction()?;
+    {
+        let mut park =
+            transaction.prepare("INSERT INTO files(created_at, missing_since) VALUES (?1, ?1)")?;
+        let mut record = transaction.prepare(
+            "INSERT INTO versions(file_id, saved_at, mtime_s, mtime_ns, size, object, reason)
+             VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        for (object, metadata) in copies {
+            let file_id = park.insert(params![now])?;
+            record.execute(params![
+                file_id,
+                metadata.mtime(),
+                metadata.mtime_nsec(),
+                metadata.len().cast_signed(),
+                object,
+                Reason::Saved.as_str(),
+            ])?;
+        }
+    }
+    transaction.commit()?;
+    Ok(())
 }
 
 /// The slot of time a version falls in, one version kept per slot: clock hours
@@ -270,7 +319,6 @@ fn day_bucket(saved_at: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::epoch::now_secs;
     use crate::history::tests::{kept_objects, row_ids, store_with_versions};
 
     #[test]

@@ -46,7 +46,7 @@ use disk::{FileIdentity, born, disk_capacity};
 use eligibility::work_tree;
 use store::{
     Kept, file_id_for_path, first_stored, is_live_session, kept_at, object_name, open_store, park,
-    parked_from, prepare_store, refuse_lost_rows, rows_of_file,
+    parked_from, prepare_store, rows_of_file,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -220,9 +220,7 @@ impl History {
             return disabled(Unavailable::LiveSession);
         }
         let db = crate::paths::history_db_path();
-        let opened = prepare_store(&objects)
-            .and_then(|()| refuse_lost_rows(&db, &objects))
-            .and_then(|()| open_store(&db));
+        let opened = prepare_store(&objects).and_then(|()| open_store(&db));
         let conn = match opened {
             Ok(conn) => conn,
             Err(error) => {
@@ -314,7 +312,6 @@ impl History {
             Some(conn) => conn,
             None => {
                 let db = crate::paths::history_db_path();
-                refuse_lost_rows(&db, &self.objects)?;
                 if !db.exists() {
                     return Ok(());
                 }

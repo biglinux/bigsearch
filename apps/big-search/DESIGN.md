@@ -80,7 +80,7 @@ Everything is in `~/.local/share/big-search`, mode 0700.
 | `index/` | one document per visible path: name grams, ancestor folders, extension, type, day | recreated, then every source is walked | recreated |
 | `content-index/` | the words of each document, no text | recreated, every document read again | recreated |
 | `state.sqlite` | path, time and size per file (`name`), what was read (`content`), the folders watched (`watch`) | set aside as `*.damaged`, then as above | opened as it is |
-| `history.sqlite`, `history/` | versions: their rows and the cloned files | versions stop, with the reason in the log; a missing database is made anew only when no clone is left | left untouched, versions off |
+| `history.sqlite`, `history/` | versions: their rows and the cloned files | made anew when missing, and the clones left behind expire (Versions); damaged, versions stop, with the reason in the log | left untouched, versions off |
 | `origin.sqlite` | where files came from | made anew when missing; damaged, origins stop, with the reason in the log | left untouched, origins off |
 | `effective.ignore` | the built-in ignore rules and the user's | written at each start | written at each start |
 
@@ -290,6 +290,11 @@ A **parked** row has no path. It is never listed and never given to another
 document; it can be erased through the path it left, and it expires like a
 missing document's, after 7 days. Matching rows to files by inode instead would
 hand one document's text to another when an inode is reused.
+
+A clone without a row gets a parked one at the next start instead of being
+deleted: a crash may have come before its row, but a database that was lost or
+put back from a backup leaves every clone looking the same. Nobody can tell its
+document, so only its age or `clear_history` erases it.
 
 `save_version` refuses a path that lists versions but leads elsewhere through a
 link: the restore that follows would write one document over another.
