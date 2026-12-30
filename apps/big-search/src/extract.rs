@@ -1,6 +1,6 @@
-//! The text of a document. Its first bytes choose the reader and its extension is
-//! second; each format has a module here, and `external` runs the programs that read
-//! PDF and Word 97-2003 files.
+//! The text of a document. Its first bytes choose the reader and its extension, if it
+//! has one, is second; each format has a module here, and `external` runs the programs
+//! that read PDF and Word 97-2003 files.
 //!
 //! Opening an untrusted path belongs to `regular_file`, media types to `mime`.
 mod archive;
@@ -52,9 +52,10 @@ pub(crate) fn is_text_like_ext(ext: &str) -> bool {
     is_text_ext(ext) || ext == "pdf"
 }
 
-/// By the extension alone; [`content_for_mime`] reads a file that has none.
+/// Whether the name lets `path` be a document. One without an extension may be: a PDF
+/// can be saved without its `.pdf`.
 pub(crate) fn is_content_path(path: &Path) -> bool {
-    ext_of(path).is_some_and(|ext| Reader::of_ext(&ext).is_some())
+    ext_of(path).is_none_or(|ext| Reader::of_ext(&ext).is_some())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -114,8 +115,15 @@ impl Reader {
 /// Reads `path` with the reader its first bytes ask for, else its extension's: programs
 /// save web pages, RTF and PDF under `.doc`. A document that declares no type, or whose
 /// extension says text, is read as plain text when that reader finds nothing.
-fn read_document<T>(path: &Path, ext: &str, read: impl Fn(Reader) -> Option<T>) -> Option<T> {
-    let by_ext = Reader::of_ext(ext)?;
+fn read_document<T>(
+    path: &Path,
+    ext: Option<&str>,
+    read: impl Fn(Reader) -> Option<T>,
+) -> Option<T> {
+    let by_ext = match ext {
+        Some(ext) => Some(Reader::of_ext(ext)?),
+        None => None,
+    };
     let mut opening = Vec::new();
     regular_file::open(path)?
         .take(OPENING_BYTES)
@@ -124,24 +132,28 @@ fn read_document<T>(path: &Path, ext: &str, read: impl Fn(Reader) -> Option<T>) 
     let declared = Reader::of_opening(&opening)
         .or_else(|| {
             // Scanners and mail gateways leave bytes before the header.
-            (by_ext == Reader::Pdf && memchr::memmem::find(&opening, b"%PDF-").is_some())
+            (by_ext == Some(Reader::Pdf) && memchr::memmem::find(&opening, b"%PDF-").is_some())
                 .then_some(Reader::Pdf)
         })
         .or_else(|| {
-            (matches!(by_ext, Reader::Word | Reader::Rtf) && opening.starts_with(b"PK\x03\x04"))
-                .then_some(Reader::Office)
+            (matches!(by_ext, Some(Reader::Word | Reader::Rtf))
+                && opening.starts_with(b"PK\x03\x04"))
+            .then_some(Reader::Office)
         });
     let reader = match (declared, by_ext) {
         // A page under a text extension (a template, a script) is indexed as its
         // source.
-        (Some(Reader::Html), Reader::Text) => Reader::Text,
+        (Some(Reader::Html), Some(Reader::Text)) => Reader::Text,
         (Some(declared), _) => declared,
+        // A program, most often: none of it is read past here.
+        (None, None) if looks_binary(&opening) => return None,
         // Nothing but OLE2 is for `antiword`; old README files end in `.doc` too.
-        (None, Reader::Word) => Reader::Text,
-        (None, by_ext) => by_ext,
+        (None, None | Some(Reader::Word)) => Reader::Text,
+        (None, Some(by_ext)) => by_ext,
     };
     read(reader).or_else(|| {
-        let may_be_text = (declared.is_none() || by_ext == Reader::Text) && !looks_binary(&opening);
+        let may_be_text =
+            (declared.is_none() || by_ext == Some(Reader::Text)) && !looks_binary(&opening);
         (may_be_text && reader != Reader::Text)
             .then(|| read(Reader::Text))
             .flatten()
@@ -197,12 +209,12 @@ pub(crate) fn ext_of(path: &Path) -> Option<String> {
 
 /// The text of `path`; `None` when no reader takes its extension or it holds none.
 pub fn content(path: &Path) -> Option<String> {
-    let ext = ext_of(path)?;
-    read_document(path, &ext, |reader| match reader {
+    let ext = ext_of(path);
+    read_document(path, ext.as_deref(), |reader| match reader {
         Reader::Text => read_text(path),
         Reader::Html => read_text(path).map(|html| html_text(&html)),
         Reader::Pdf => pdf::read(path),
-        Reader::Office => office::read_office(path, &ext),
+        Reader::Office => office::read_office(path, ext.as_deref()?),
         Reader::Epub | Reader::Mail | Reader::Rtf | Reader::Word => {
             read_titled(path, reader).map(|(text, _)| text)
         }
@@ -221,7 +233,7 @@ pub struct Described {
 /// closing pages only.
 pub fn described(path: &Path) -> Option<Described> {
     let ext = ext_of(path)?;
-    read_document(path, &ext, |reader| {
+    read_document(path, Some(&ext), |reader| {
         let (text, declared_title, prominent) = match reader {
             Reader::Text => {
                 let text = read_text(path)?;
@@ -277,19 +289,6 @@ fn markdown_headings(text: &str) -> Vec<String> {
             .take(3)
     };
     level(1).chain(level(2)).collect()
-}
-
-/// The text of a file typed by its bytes, for a document without a usable extension.
-pub(crate) fn content_for_mime(path: &Path, mime: &str) -> Option<String> {
-    if mime == "application/pdf" {
-        pdf::read(path)
-    } else if mime == "text/html" {
-        read_text(path).map(|html| html_text(&html))
-    } else if mime.starts_with("text/") {
-        read_text(path)
-    } else {
-        None
-    }
 }
 
 fn read_text(path: &Path) -> Option<String> {

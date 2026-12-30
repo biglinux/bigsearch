@@ -162,6 +162,47 @@ fn departed_tree_leaves_every_index() {
     );
 }
 
+/// A tag shows in neither the size nor the time of the file.
+#[test]
+fn tags_found_until_removed() {
+    let sandbox = Sandbox::new("bs-tags");
+    let file = sandbox.docs.join("backup.bin");
+    std::fs::write(&file, [0; 64]).unwrap();
+    let set_tags = |arguments: &[&str]| {
+        std::process::Command::new("setfattr")
+            .args(arguments)
+            .arg(&file)
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    let _d = sandbox.start_with(&[
+        ("BIG_SEARCH_DAEMON_CONTENT_IDLE_MS", "100"),
+        ("BIG_SEARCH_CONTENT_COOLDOWN_SECS", "0"),
+    ]);
+    assert!(await_content_result(
+        &sandbox.home,
+        &sandbox.data,
+        &sandbox.run,
+        "alpha",
+        "first.txt"
+    ));
+    let tagged = || query_paths(&sandbox.sock, "content", "urgente", &sandbox.home).0;
+
+    if !set_tags(&["-n", "user.xdg.tags", "-v", "Urgente,Casa"]) {
+        eprintln!("skipped: no user attributes on this filesystem");
+        return;
+    }
+    assert!(
+        settles_within(SETTLE, || tagged() == 1),
+        "the tag is not found"
+    );
+    assert!(set_tags(&["-x", "user.xdg.tags"]));
+    assert!(
+        settles_within(SETTLE, || tagged() == 0),
+        "the tag still answers"
+    );
+}
+
 fn plant_tree(dir: &Path, tree: &str) {
     std::fs::create_dir_all(dir.join("deep")).unwrap();
     std::fs::write(

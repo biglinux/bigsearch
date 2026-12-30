@@ -79,10 +79,6 @@ impl State {
         })
     }
 
-    pub fn unchanged(&self, path: &Path, mtime: i64, size: u64) -> Result<bool> {
-        Ok(self.recorded(path)? == Some((mtime, size)))
-    }
-
     /// The mtime and size `path` is catalogued with, pending changes included.
     pub fn recorded(&self, path: &Path) -> Result<Option<(i64, u64)>> {
         let path_key = key(path);

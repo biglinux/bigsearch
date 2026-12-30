@@ -14,8 +14,8 @@ An unprivileged daemon answers two questions over the folders a person can see:
    milliseconds once warm.
 2. Which files say this? Ranked full-text search over plain text, source code,
    HTML, PDF, OpenDocument, Office Open XML, EPUB, saved e-mail, RTF and Word
-   97-2003; with `metadata` on, also media tags, picture sizes and the tags given
-   to a file on the desktop (`user.xdg.tags`).
+   97-2003, plus media tags, picture sizes and the tags given to a file on the
+   desktop (`user.xdg.tags`), unless `metadata` is off.
 
 It also keeps earlier versions of documents and remembers where files came from,
 since it already hears every save and rename.
@@ -104,7 +104,12 @@ Rules:
 - A change to the terms the analyzers emit, or to what a reader extracts, must
   change the analyzer's name in `analysis.rs`, which is part of the schema and
   recreates the index. A better reader for some formats raises
-  `content::READERS_VERSION` instead: only those formats are read again.
+  `content::READERS_VERSION` instead: only those formats are read again, and the
+  files no reader took before.
+- A change of tags or permissions shows in neither the size nor the time of a
+  file, so its event marks the content row stale and the content pass reads the
+  file again. One made while the service is stopped or paused waits until the
+  file is saved, or for `big-search rebuild`.
 - A content row without a document means "nothing to read there". Code that
   drops a document's text must write the row, and code that empties the content
   index must first drop its rows.

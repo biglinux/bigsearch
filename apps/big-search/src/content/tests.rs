@@ -364,7 +364,7 @@ exit 1
         crate::catalogue::CONTENT_NAMESPACE,
     )
     .unwrap();
-    assert!(!rows.unchanged(&document, mtime, size).unwrap());
+    assert_ne!(rows.recorded(&document).unwrap(), Some((mtime, size)));
 }
 
 fn readable_files(dir: &Path) -> [PathBuf; 2] {
@@ -674,7 +674,16 @@ fn older_readings_read_again_once() {
         .unwrap()
     };
     let (document, note) = (Path::new("/h/Old.DOC"), Path::new("/h/note.md"));
-    let others = ["/h/page.html", "/h/book.epub", "/h/letter.eml", "/h/a.txt"].map(Path::new);
+    let others = [
+        "/h/page.html",
+        "/h/book.epub",
+        "/h/letter.eml",
+        "/h/a.txt",
+        // Skipped before: no reader took them.
+        "/h/song.mp3",
+        "/h/LEIAME",
+    ]
+    .map(Path::new);
     let mut rows = open();
     rows.set(document, 5, 7);
     for other in others {
@@ -714,7 +723,7 @@ fn unreachable_file_stays_pending() {
     std::fs::write(folder.join("a.md"), "zebra").unwrap();
     let mut selection = CatalogSelection::new(10, u64::MAX, None, Duration::ZERO);
     std::fs::set_permissions(&folder, PermissionsExt::from_mode(0o000)).unwrap();
-    let taken = selection.take(folder.join("a.md"), 1, 5);
+    let taken = selection.take(folder.join("a.md"), 1, 5, false);
     std::fs::set_permissions(&folder, PermissionsExt::from_mode(0o700)).unwrap();
     assert!(taken);
     let (batch, _) = selection.finish();

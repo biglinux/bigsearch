@@ -52,8 +52,8 @@ pub struct SearchConfig {
 pub struct Defaults {
     /// Read the text inside files, not only their names.
     pub content: bool,
-    /// Read the details a file of up to 64 MiB carries (its kind, how long a video
-    /// runs, how large a picture is), and the tags of a file of any size.
+    /// Read the tags of music and video (artist, title, album), the size of a picture
+    /// and the tags the person gave a file.
     pub metadata: bool,
     /// Index names only, whatever else is set: no file is opened.
     pub names_only: bool,
@@ -83,7 +83,7 @@ impl Default for Defaults {
     fn default() -> Self {
         Self {
             content: true,
-            metadata: false,
+            metadata: true,
             names_only: false,
             content_index_mode: ContentIndexMode::Auto,
             extract_max_mb: 0,
@@ -506,9 +506,8 @@ impl Preset {
 
 /// The preset these settings are, or `None` for a mixture of the person's own.
 ///
-/// Only the keys that tell the presets apart are compared: the file's defaults leave
-/// `metadata` off and most presets turn it on, so a new installation would otherwise
-/// match none.
+/// Only the keys that tell the presets apart are compared, so a person who turns
+/// `metadata` off keeps the preset.
 #[must_use]
 pub fn preset_of(defaults: &Defaults) -> Option<Preset> {
     Preset::all().into_iter().find(|preset| {

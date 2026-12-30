@@ -105,6 +105,9 @@ pub(super) struct WatchBatch {
     pub(super) folders: BTreeSet<PathBuf>,
     /// The sources are walked instead, and `paths` and `folders` stay empty.
     pub(super) rescan: Option<Rescan>,
+    /// What had its tags or permissions changed, which shows in neither its size nor its
+    /// time. At most [`MAX_PATHS`]: past it a file keeps the text it was read with.
+    pub(super) attributes: HashSet<PathBuf>,
     origin_paths: Vec<PathBuf>,
     origin_overflow: bool,
     /// What left its path, in the order heard, at most [`MAX_DEPARTURES`]: past it a
@@ -128,6 +131,7 @@ impl WatchBatch {
             paths: HashSet::new(),
             folders: BTreeSet::new(),
             rescan: None,
+            attributes: HashSet::new(),
             origin_paths: Vec::new(),
             origin_overflow: false,
             origin_departures: Vec::new(),
@@ -270,6 +274,11 @@ impl WatchBatch {
         self.add_departures(event.kind, &event.paths);
         if !repeats_rename(&event, roots, renaming) {
             self.add_history(event.kind, &event.paths);
+        }
+        if matches!(event.kind, EventKind::Modify(ModifyKind::Metadata(_)))
+            && self.attributes.len() < MAX_PATHS
+        {
+            self.attributes.extend(event.paths.iter().cloned());
         }
         for path in event.paths {
             self.add_path(path, roots);

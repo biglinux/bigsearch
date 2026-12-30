@@ -545,6 +545,21 @@ fn epub_reads_spine_in_order() {
     );
 }
 
+#[test]
+fn bare_name_read_by_its_bytes() {
+    let dir = temporary_extract_dir("bare");
+    for (name, bytes, text) in [
+        ("LEIAME", b"segredo\n".as_slice(), Some("segredo")),
+        ("carta", b"{\\rtf1 segredo}", Some("segredo")),
+        ("ls", b"\x7FELF\0\0segredo", None),
+    ] {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        assert!(is_content_path(&path));
+        assert_eq!(content(&path).as_deref().map(str::trim), text, "{name}");
+    }
+}
+
 /// Web applications export a page under a Word name.
 #[test]
 fn html_in_doc_reads_as_page() {

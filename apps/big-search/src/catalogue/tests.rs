@@ -7,23 +7,17 @@ fn dedup_roundtrip() {
     let p = Path::new("/x/y.txt");
 
     let mut s = State::open(&file, NAME_NAMESPACE).unwrap();
-    assert!(!s.unchanged(p, 100, 5).unwrap());
+    assert_eq!(s.recorded(p).unwrap(), None);
     s.set(p, 100, 5);
-    assert!(s.unchanged(p, 100, 5).unwrap());
-    assert!(!s.unchanged(p, 101, 5).unwrap());
-    assert!(!s.unchanged(p, 100, 6).unwrap());
+    assert_eq!(s.recorded(p).unwrap(), Some((100, 5)));
     s.persist().unwrap();
 
-    assert!(
-        State::open(&file, NAME_NAMESPACE)
-            .unwrap()
-            .unchanged(p, 100, 5)
-            .unwrap()
-    );
+    let reopened = State::open(&file, NAME_NAMESPACE).unwrap();
+    assert_eq!(reopened.recorded(p).unwrap(), Some((100, 5)));
 
     let mut s2 = State::open(&file, NAME_NAMESPACE).unwrap();
     s2.remove(p);
-    assert!(!s2.unchanged(p, 100, 5).unwrap());
+    assert_eq!(s2.recorded(p).unwrap(), None);
 }
 
 #[test]
@@ -54,16 +48,15 @@ fn cleared_state_hides_persisted_rows() {
     seeded.persist().unwrap();
 
     let reloaded = State::open(&file, NAME_NAMESPACE).unwrap();
-    assert!(reloaded.contains(path).unwrap());
-    assert!(reloaded.unchanged(path, 100, 5).unwrap());
+    assert_eq!(reloaded.recorded(path).unwrap(), Some((100, 5)));
 
     let mut cleared = State::open(&file, NAME_NAMESPACE).unwrap();
     cleared.clear();
-    assert!(
-        !cleared.contains(path).unwrap(),
+    assert_eq!(
+        cleared.recorded(path).unwrap(),
+        None,
         "clear() must hide persisted rows"
     );
-    assert!(!cleared.unchanged(path, 100, 5).unwrap());
     assert!(
         cleared
             .entries_stale_against(CONTENT_NAMESPACE, None, 10)

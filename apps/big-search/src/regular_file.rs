@@ -62,16 +62,6 @@ impl io::Seek for OpenedFile {
     }
 }
 
-impl symphonia::core::io::MediaSource for OpenedFile {
-    fn is_seekable(&self) -> bool {
-        self.0.is_seekable()
-    }
-
-    fn byte_len(&self) -> Option<u64> {
-        self.0.byte_len()
-    }
-}
-
 impl OpenedFile {
     pub fn size(&self) -> io::Result<u64> {
         Ok(self.0.metadata()?.len())

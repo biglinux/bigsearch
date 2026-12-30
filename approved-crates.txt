@@ -44,7 +44,6 @@ env_logger
 equivalent
 erased-serde
 errno
-extended
 fallible-iterator
 fallible-streaming-iterator
 fastdivide
@@ -164,7 +163,6 @@ symphonia-core
 symphonia-format-isomp4
 symphonia-format-mkv
 symphonia-format-ogg
-symphonia-format-riff
 symphonia-metadata
 syn
 tantivy

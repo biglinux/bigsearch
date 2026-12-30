@@ -6,6 +6,8 @@ Find files by name and content, kept current as they change, light on old hardwa
 - **Find a document by what it says:** plain text, source code, HTML, PDF,
   OpenDocument, Microsoft Office, EPUB, saved e-mail and RTF, in any script,
   Chinese, Japanese and Thai included.
+- **Find music by its artist, a picture by its size** and any file by the tags
+  you gave it.
 - **Get back an earlier version** of a document you saved over, on Btrfs and XFS.
 - **See where a file came from:** the site of a download, the disk of a copy.
 - **Keep the computer to yourself.** Indexing runs at idle priority, slows down on
@@ -125,7 +127,7 @@ repository are left to git.
 ```sh
 big-search config show                    # the settings in force
 big-search config preset low-memory       # names-only | low-memory | balanced | complete
-big-search config set metadata true       # find music by artist, pictures by size
+big-search config set metadata false      # leave out artists, picture sizes and file tags
 ```
 
 The settings are in `~/.config/big-search/config.toml`. `big-search config path`

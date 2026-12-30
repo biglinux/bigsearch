@@ -363,7 +363,7 @@ impl WatchLoop<'_> {
                 }
                 // Accepted before the failure: the next start's first pass reads it.
                 Ok(WatchMessage::ControlCommand(WatchControlCommand::ReindexPath(path))) => {
-                    if let Err(error) = content::mark_content_stale(&path) {
+                    if let Err(error) = content::mark_content_stale([&path]) {
                         log::error!("mark a file to read again: {error:#}");
                     }
                 }
@@ -588,7 +588,7 @@ impl WatchLoop<'_> {
         self.status.set_activity(Activity::Indexing);
         // The change does not show in the file's size and time, so its content
         // row would have the content pass skip it.
-        content::mark_content_stale(&path).context("mark content stale")?;
+        content::mark_content_stale([&path]).context("mark content stale")?;
         let outcome = reconcile_forced(
             active_index_writer(&mut self.writer),
             &self.f,
@@ -688,6 +688,13 @@ impl WatchLoop<'_> {
         // worker meanwhile, and the document may have left its path.
         self.send_history(batch.history_events, batch.history_missed);
         let mut outcome = self.reconcile_heard(&batch.paths, &batch.folders)?;
+        if !batch.attributes.is_empty() {
+            let reread = content::mark_content_stale(&batch.attributes)
+                .context("mark files whose attributes changed")?;
+            for path in reread {
+                self.content_backfill.touch(path);
+            }
+        }
         if batch.history_overflow {
             self.begin_versions_pass();
         }

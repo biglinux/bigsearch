@@ -348,7 +348,7 @@ fn extract_body(path: &Path) -> Option<String> {
         // The metadata is appended to the text: joining the two would copy a body of
         // tens of megabytes.
         let mut body = do_content.then(|| extract::content(path)).flatten();
-        if do_metadata && let Some(meta) = crate::meta::metadata_text(path, do_content) {
+        if do_metadata && let Some(meta) = crate::meta::metadata_text(path) {
             match &mut body {
                 Some(text) => {
                     text.push('\n');
@@ -464,10 +464,12 @@ pub(crate) fn pending_listed_batch(
         let Some((mtime, size)) = catalog_state.recorded(path)? else {
             continue;
         };
-        if content_state.unchanged(path, mtime, size)? {
+        let read = content_state.recorded(path)?;
+        if read == Some((mtime, size)) {
             continue;
         }
-        if !selection.take(path.to_path_buf(), mtime, size) {
+        let asked = read == Some(STALE_CONTENT);
+        if !selection.take(path.to_path_buf(), mtime, size, asked) {
             return Ok(selection.finish());
         }
     }
@@ -514,25 +516,31 @@ fn catalog_content_batch_limit() -> usize {
 /// reads the file again.
 const STALE_CONTENT: (i64, u64) = (i64::MIN, 0);
 
-/// Makes the content pass read `path` again although its size and mtime are the same,
-/// as after a write of `user.xdg.tags`. The row stays, marked stale:
-/// [`prune_orphaned_content`] finds the document by it if the path leaves the catalogue
-/// first.
-pub(crate) fn mark_content_stale(path: &Path) -> Result<()> {
+/// Makes the content pass read `paths` again although their size and mtime are the same,
+/// as after a write of `user.xdg.tags`, and returns those it had read. Their rows stay,
+/// marked stale: [`prune_orphaned_content`] finds the document by the row if the path
+/// leaves the catalogue first.
+pub(crate) fn mark_content_stale<'a>(
+    paths: impl IntoIterator<Item = &'a PathBuf>,
+) -> Result<Vec<&'a PathBuf>> {
     let mut content_state = catalogue::State::open(
         &crate::paths::state_db_path(),
         crate::catalogue::CONTENT_NAMESPACE,
     )?;
-    if !content_state.contains(path)? {
-        return Ok(());
-    }
     let (mtime, size) = STALE_CONTENT;
-    content_state.set(path, mtime, size);
-    content_state.persist()
+    let mut marked = Vec::new();
+    for path in paths {
+        if content_state.contains(path)? {
+            content_state.set(path, mtime, size);
+            marked.push(path);
+        }
+    }
+    content_state.persist()?;
+    Ok(marked)
 }
 
 /// Raise it when the readers of [`REREAD_EXTENSIONS`] find text they missed before: the
-/// next start reads those documents again, once.
+/// next start reads those documents again, once, and the files no reader took before.
 const READERS_VERSION: i64 = 2;
 const READERS_VERSION_KEY: &str = "content_readers_version";
 const REREAD_EXTENSIONS: [&str; 17] = [
@@ -556,7 +564,9 @@ pub fn mark_older_readings_stale() -> Result<()> {
     loop {
         let page = content_state.entries_after(after.as_deref(), PAGE)?;
         for (path, _, _) in &page {
-            if extract::ext_of(path).is_some_and(|ext| REREAD_EXTENSIONS.contains(&ext.as_str())) {
+            if !extract::is_content_path(path)
+                || extract::ext_of(path).is_none_or(|ext| REREAD_EXTENSIONS.contains(&ext.as_str()))
+            {
                 content_state.set(path, stale_mtime, stale_size);
             }
         }
@@ -637,7 +647,7 @@ fn pending_catalog_batch_with_byte_limit(
             break;
         }
         for (path, mtime, size) in pending {
-            if !selection.take(path, mtime, size) {
+            if !selection.take(path, mtime, size, false) {
                 break 'pass;
             }
         }
@@ -663,7 +673,10 @@ pub(crate) fn count_unread_after(mut cursor: CatalogCursor) -> Result<usize> {
         cursor = Some(last.to_string_lossy().into_owned());
         unread += page
             .iter()
-            .filter(|(path, _, _)| is_extraction_candidate(path))
+            .filter(|(path, _, _)| {
+                // Most folders have a name a document could have.
+                is_extraction_candidate(path) && (path.extension().is_some() || !path.is_dir())
+            })
             .count();
     }
 }
@@ -712,8 +725,9 @@ impl CatalogSelection {
     }
 
     /// Handles one stale entry. Returns false when the batch is full, with the cursor
-    /// where the next one must continue.
-    fn take(&mut self, path: PathBuf, mtime: i64, size: u64) -> bool {
+    /// where the next one must continue. An `asked` file is read whatever it is: the tag
+    /// that had it indexed may be what left.
+    fn take(&mut self, path: PathBuf, mtime: i64, size: u64, asked: bool) -> bool {
         let path_key = path.to_string_lossy().into_owned();
         // A vanished file gets its row here, or every later pass would list it again. A
         // folder's mtime moves with its entries, and opening a FIFO would block the
@@ -729,7 +743,7 @@ impl CatalogSelection {
                 return true;
             }
         };
-        if !is_extraction_candidate(&path) || settled {
+        if settled || !(asked || is_extraction_candidate(&path)) {
             self.after = Some(path_key);
             self.non_candidates.push((path, mtime, size));
             if self.non_candidates.len() >= NON_CANDIDATE_TOMBSTONE_BATCH {

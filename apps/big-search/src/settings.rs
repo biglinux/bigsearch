@@ -319,8 +319,8 @@ const CONFIG_TEMPLATE: &str = "\
 # Sizes are in MiB. An automatic one follows the memory the service may use
 # (MemoryHigh in big-search.service), not the RAM.
 content = true          # read the text inside files
-metadata = false        # read the kind, length and picture size of files up to
-                        # 64 MiB, and the tags of any file
+metadata = true         # read the artist and title of music and video, the size of
+                        # pictures and the tags you gave a file
 names_only = false      # true opens no file, whatever else is set
 content_index_mode = \"auto\" # basic knows which files hold a word; freqs also how
                         # often, and ranks better. auto takes basic below 6 GiB,
