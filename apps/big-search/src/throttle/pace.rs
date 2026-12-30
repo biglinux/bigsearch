@@ -10,16 +10,17 @@ use std::time::{Duration, Instant};
 /// workers.
 static PRESSURE: Mutex<Option<(Instant, Duration)>> = Mutex::new(None);
 
-/// The windows of [`others_io`]: [`yield_for_pressure`]'s, and the batch of
-/// [`backfill_pace`].
+/// The windows of [`yield_for_pressure`], a second long, and of [`backfill_pace`], a
+/// batch long.
 static YIELD_TRAFFIC: Mutex<TrafficWindow> = Mutex::new(None);
 static BATCH_TRAFFIC: Mutex<TrafficWindow> = Mutex::new(None);
 
 /// When the window began, and the traffic until then.
 type TrafficWindow = Option<(Instant, DiskTraffic)>;
 
-/// A program that waits for the disk moves more: sixteen 4 KiB reads a second.
-const OTHERS_IDLE_BYTES_PER_SECOND: f64 = 65536.0;
+/// A program that waits for the disk moves more: eight 4 KiB reads a second, which a disk
+/// of 30 operations a second still gives it beside the indexer.
+const OTHERS_IDLE_BYTES_PER_SECOND: f64 = 32768.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Pressure {
@@ -89,35 +90,55 @@ impl DiskTraffic {
         })
     }
 
-    /// What other programs moved since `earlier`, with every write: the kernel counts one
-    /// as this process's when a page changes, so taking those away would hide a program that
-    /// saves little.
-    fn others_since(self, earlier: Self) -> u64 {
+    fn others_since(self, earlier: Self, seconds: f64) -> OthersTraffic {
         let read = self.read.saturating_sub(earlier.read);
         let own_read = self.own_read.saturating_sub(earlier.own_read);
-        read.saturating_sub(own_read) + self.written.saturating_sub(earlier.written)
+        let written = self.written.saturating_sub(earlier.written);
+        OthersTraffic {
+            read: read.saturating_sub(own_read) as f64 / seconds,
+            written: written as f64 / seconds,
+        }
     }
 }
 
-/// Starts a new window and returns the others' traffic in the one that ended, in bytes
-/// per second; `None` when it is unknown.
-fn renew(window: &Mutex<TrafficWindow>) -> Option<f64> {
+/// Bytes a second that other programs move. Every write counts as theirs: the kernel
+/// attributes one when a page changes, not when it reaches the disk.
+struct OthersTraffic {
+    read: f64,
+    written: f64,
+}
+
+/// Starts a new window and returns the others' traffic in the one that ended; `None` when
+/// it is unknown.
+fn renew(window: &Mutex<TrafficWindow>) -> Option<OthersTraffic> {
     let vmstat = std::fs::read_to_string("/proc/vmstat").ok()?;
     let own = std::fs::read_to_string("/proc/self/io").ok()?;
     let mut window = window.lock().unwrap_or_else(|poison| poison.into_inner());
     let now = DiskTraffic::parse(&vmstat, &own)?;
     let (at, earlier) = window.replace((Instant::now(), now))?;
-    Some(now.others_since(earlier) as f64 / at.elapsed().as_secs_f64())
+    Some(now.others_since(earlier, at.elapsed().as_secs_f64()))
 }
 
-/// The machine's I/O pressure, or `None` while other programs hardly use the disks: a
-/// share of the traffic would miss one that waits for small reads beside large ones. The
-/// cgroup's pressure overlaps the others' in time, and a terminal's holds other programs.
-fn others_io(window: &Mutex<TrafficWindow>) -> Option<Pressure> {
-    if renew(window).is_some_and(|others| others < OTHERS_IDLE_BYTES_PER_SECOND) {
+/// The machine's I/O pressure while other programs use the disks, for the wait before a
+/// file. The limit is an amount and not a share of the traffic, which a program that waits
+/// for small reads beside large ones hardly moves.
+fn others_io() -> Option<Pressure> {
+    let idle = renew(&YIELD_TRAFFIC)
+        .is_some_and(|others| others.read + others.written < OTHERS_IDLE_BYTES_PER_SECOND);
+    if idle {
         return None;
     }
     read_pressure("/proc/pressure/io")
+}
+
+/// The part of the `machine`'s I/O stall that other programs caused during a batch. Writes
+/// without reads may be the batch's own, so of those only what exceeds the `own` stall counts.
+fn others_stall(others: Option<OthersTraffic>, machine: f64, own: f64) -> f64 {
+    match others {
+        Some(others) if others.read + others.written < OTHERS_IDLE_BYTES_PER_SECOND => 0.0,
+        Some(others) if others.read < OTHERS_IDLE_BYTES_PER_SECOND => (machine - own).max(0.0),
+        Some(_) | None => machine,
+    }
 }
 
 fn pressure_delay(memory: Option<Pressure>, io: Option<Pressure>) -> Duration {
@@ -143,7 +164,7 @@ pub enum Load {
 struct Signals {
     /// I/O stall of this service's own tasks (cgroup PSI, `some avg10`).
     own_io: f64,
-    /// I/O stall of everything else ([`others_io`], `some avg10`).
+    /// I/O stall of everything else ([`others_stall`], `some avg10`).
     others_io: f64,
     memory: Option<Pressure>,
     /// CPU the rest of the machine used while the batch ran, in logical CPUs.
@@ -240,12 +261,14 @@ pub(crate) fn backfill_pace(work: Duration) -> (Load, Duration) {
     let cgroup = own_cgroup_dir();
     let own_io = cgroup
         .as_ref()
-        .and_then(|dir| read_pressure(dir.join("io.pressure")));
+        .and_then(|dir| read_pressure(dir.join("io.pressure")))
+        .map_or(0.0, |p| p.some);
+    let machine_io = read_pressure("/proc/pressure/io").map_or(0.0, |p| p.some);
     let (cores, smt) = topology();
     let (others_cores, own_cpu) = window_usage(cgroup.as_deref());
     let load = classify_load(Signals {
-        own_io: own_io.map_or(0.0, |p| p.some),
-        others_io: others_io(&BATCH_TRAFFIC).map_or(0.0, |p| p.some),
+        own_io,
+        others_io: others_stall(renew(&BATCH_TRAFFIC), machine_io, own_io),
         memory: read_pressure("/proc/pressure/memory"),
         others_cores,
         cores,
@@ -266,6 +289,12 @@ static CPU_SAMPLE: Mutex<Option<(Instant, f64, f64)>> = Mutex::new(None);
 /// speed under load.
 pub(crate) fn begin_batch_window() {
     renew(&BATCH_TRAFFIC);
+    // After a rest longer than the kernel's average, the pressure is the others' whatever
+    // they moved in all that time.
+    YIELD_TRAFFIC
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .take_if(|(at, _)| at.elapsed() > Duration::from_secs(10));
     let own = own_cgroup_dir();
     if let (Some(busy), Some(own)) = (
         machine_busy_seconds(),
@@ -366,10 +395,7 @@ pub(crate) fn yield_for_pressure() {
         {
             *sample = Some((
                 Instant::now(),
-                pressure_delay(
-                    read_pressure("/proc/pressure/memory"),
-                    others_io(&YIELD_TRAFFIC),
-                ),
+                pressure_delay(read_pressure("/proc/pressure/memory"), others_io()),
             ));
         }
         sample.as_ref().map_or(Duration::ZERO, |(_, delay)| *delay)
@@ -407,11 +433,35 @@ mod tests {
             DiskTraffic::parse(&vmstat, &io).expect("counters")
         };
         let earlier = traffic(1000, 1000, 100);
-        let others = |read, written, own| traffic(read, written, own).others_since(earlier) / 1024;
-        assert_eq!(others(1000, 1000, 100), 0, "quiet disk");
-        assert_eq!(others(1300, 1000, 400), 0, "own reads");
-        assert_eq!(others(1400, 1000, 200), 300, "others read");
-        assert_eq!(others(1300, 1150, 400), 150, "a write");
+        let others = |read, written, own| {
+            let others = traffic(read, written, own).others_since(earlier, 2.0);
+            [others.read, others.written].map(|bytes| bytes / 1024.0)
+        };
+        assert_eq!(others(1000, 1000, 100), [0.0, 0.0], "quiet disk");
+        assert_eq!(others(1300, 1000, 400), [0.0, 0.0], "own reads");
+        assert_eq!(others(1400, 1000, 200), [150.0, 0.0], "others read");
+        assert_eq!(others(1300, 1150, 400), [0.0, 75.0], "a write");
+    }
+
+    #[test]
+    fn stall_blamed_by_traffic() {
+        let stall = |read, written| others_stall(Some(OthersTraffic { read, written }), 25.0, 20.0);
+        assert_eq!(stall(0.0, 0.0), 0.0, "nobody else");
+        assert_eq!(stall(0.0, 2e6), 5.0, "writes, maybe the batch's own");
+        assert_eq!(stall(40_000.0, 0.0), 25.0, "a program that reads");
+        assert_eq!(others_stall(None, 25.0, 20.0), 25.0, "unknown traffic");
+        assert_eq!(
+            others_stall(
+                Some(OthersTraffic {
+                    read: 0.0,
+                    written: 2e6
+                }),
+                10.0,
+                20.0
+            ),
+            0.0,
+            "own stall above the machine's"
+        );
     }
 
     #[test]
