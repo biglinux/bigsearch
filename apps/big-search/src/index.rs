@@ -400,6 +400,28 @@ pub fn bulk_writer(index: &Index) -> Result<IndexWriter<TantivyDocument>> {
     low_impact_writer(index, budget)
 }
 
+/// The indexed paths equal to `path` or below it. One whose document was deleted may still
+/// come until a merge drops it.
+pub(crate) fn indexed_tree(
+    searcher: &tantivy::Searcher,
+    field: tantivy::schema::Field,
+    path: &str,
+) -> Result<Vec<String>> {
+    let (low, high) = crate::sqlite::subtree_range(path);
+    let mut found = Vec::new();
+    for segment in searcher.segment_readers() {
+        let paths = segment.inverted_index(field)?;
+        if paths.terms().get(path)?.is_some() {
+            found.push(path.to_owned());
+        }
+        let mut below = paths.terms().range().ge(&low).lt(&high).into_stream()?;
+        while below.advance() {
+            found.push(String::from_utf8_lossy(below.key()).into_owned());
+        }
+    }
+    Ok(found)
+}
+
 /// Deletes every document of either index, or those of the folder `within` and below,
 /// except those of the folders `kept` and below. It includes what `writer` has not
 /// committed, which `delete_all_documents` leaves.

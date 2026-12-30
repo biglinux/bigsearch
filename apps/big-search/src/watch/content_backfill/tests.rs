@@ -494,6 +494,51 @@ fn document_without_a_row_is_dropped() {
     assert_eq!(content_hits(&index, "vanished"), 0);
 }
 
+/// Guards: recovery: a daemon killed between a batch's documents and its rows reads the
+/// files again, but one may be deleted before the pass reaches it.
+#[test]
+fn deletion_ahead_of_repair_is_dropped() {
+    let _lock = env_lock();
+    let base = crate::test_env::scratch_dir("bs-backfill-gone-unrepaired");
+    let _env = backfill_env(&base, "1", "0");
+    let folder = base.join("folder");
+    std::fs::create_dir(&folder).unwrap();
+    let files = [base.join("a.md"), base.join("b.md"), folder.join("c.md")];
+    std::fs::write(&files[0], b"remaining body").unwrap();
+    std::fs::write(&files[1], b"vanished body").unwrap();
+    std::fs::write(&files[2], b"vanished body").unwrap();
+    catalogue_files(&files);
+    let index = crate::index::open_content_or_create(&crate::paths::content_index_dir()).unwrap();
+    let f = crate::index::content_fields(&index).unwrap();
+    let mut writer = None;
+    run_until_done(
+        &index,
+        &mut writer,
+        &f,
+        &mut ContentBackfill::new(Arc::default()),
+    );
+    let mut rows =
+        catalogue::State::open(&crate::paths::state_db_path(), CONTENT_NAMESPACE).unwrap();
+    for file in &files {
+        rows.remove(file);
+    }
+    rows.persist().unwrap();
+
+    let mut restarted = ContentBackfill::new(Arc::default());
+    assert!(!run_content_backfill_batch(&index, &mut writer, &f, &mut restarted).unwrap());
+    std::fs::remove_file(&files[1]).unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+    let mut state = name_state();
+    state.remove(&files[1]);
+    state.remove_tree(&folder);
+    state.persist().unwrap();
+    restarted.note_changes(state.take_changes());
+    run_until_done(&index, &mut writer, &f, &mut restarted);
+
+    assert_eq!(content_hits(&index, "vanished"), 0);
+    assert_eq!(content_hits(&index, "remaining"), 1);
+}
+
 /// Too many new files to list say nothing about deletions, which stay listed.
 #[test]
 fn overflow_scans_after_deletions() {

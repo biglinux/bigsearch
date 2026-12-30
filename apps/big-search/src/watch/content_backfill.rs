@@ -127,7 +127,7 @@ impl ContentBackfill {
     /// Take in what the name catalogue changed. A path set and removed since stays
     /// in both lists: the pass and the prune each ask the catalogue about it.
     pub(super) fn note_changes(&mut self, changes: crate::catalogue::Changes) {
-        self.deletion_seen |= changes.overflow && changes.tree_removed;
+        self.deletion_seen |= changes.unlisted_removals;
         if changes.overflow {
             self.full = true;
             self.changed.clear();
@@ -348,7 +348,6 @@ pub(super) fn run_content_backfill_batch(
     };
     content_backfill.publish_unread();
     let work = started.elapsed();
-    content_backfill.fit_batch(work);
     // Mid-pass the writer stays open: closing it would wait for every merge the
     // pass has started.
     let pace = batch.has_more.then(|| crate::throttle::backfill_pace(work));
@@ -363,6 +362,7 @@ pub(super) fn run_content_backfill_batch(
             content::daemon_batch_byte_limit() / (1 << 20)
         );
     }
+    content_backfill.fit_batch(work);
     if let Some((_, pause)) = pace {
         content_backfill.next_batch_at = Some(Instant::now() + pause);
         return Ok(false);
@@ -459,34 +459,31 @@ fn prune_orphans_after_deletion(
 }
 
 /// Drop the documents and rows of the listed deletions, folders with what they held, and
-/// return `false`, with nothing dropped, when they are too many to list.
+/// return `false`, with nothing dropped, when that is more than [`MAX_LISTED`] documents.
 fn prune_listed(
     content_index: &Index,
     writer: &mut Option<IndexWriter>,
     f: &ContentFields,
     content_backfill: &ContentBackfill,
 ) -> Result<bool> {
-    let gone = &content_backfill.gone;
-    let mut rows = State::open(&crate::paths::state_db_path(), CONTENT_NAMESPACE)?;
+    let db_path = crate::paths::state_db_path();
+    let names = State::open(&db_path, NAME_NAMESPACE)?;
+    let mut rows = State::open(&db_path, CONTENT_NAMESPACE)?;
+    let searcher = crate::index::fixed_reader(content_index)?.searcher();
     let mut orphans = BTreeSet::new();
-    for path in gone {
+    let mut documents = BTreeSet::new();
+    for path in &content_backfill.gone {
         let found = rows.tree_missing_from(NAME_NAMESPACE, path, MAX_LISTED + 1)?;
         orphans.extend(found.iter().map(|path| path.to_string_lossy().into_owned()));
         if orphans.len() > MAX_LISTED {
             return Ok(false);
         }
-    }
-    // A stop or a failure between a document's commit and its row leaves no row to find.
-    let rowless = (content_backfill.full || content_backfill.failures > 0).then_some(gone);
-    if orphans.is_empty() && rowless.is_none() {
-        return Ok(true);
-    }
-    // A row may say that there was nothing to read: its removal needs no commit.
-    let searcher = crate::index::fixed_reader(content_index)?.searcher();
-    let mut documents = BTreeSet::new();
-    for path in orphans.iter().chain(rowless.into_iter().flatten()) {
-        if searcher.doc_freq(&crate::scan::path_term(f.path, Path::new(path)))? > 0 {
-            documents.insert(path.clone());
+        // Rows alone do not tell: a stop between a document's commit and its row leaves the
+        // document without one, and the row of a file with no text has no document.
+        for path in crate::index::indexed_tree(&searcher, f.path, path)? {
+            if !names.contains(Path::new(&path))? {
+                documents.insert(path);
+            }
         }
     }
     for path in orphans.difference(&documents) {
@@ -548,14 +545,14 @@ fn end_pass(
 const JOIN_SEGMENTS: usize = 5;
 
 /// Merge all segments once enough has changed ([`crate::index::worth_compacting`]), else
-/// join the small ones: each costs a cold query its own disk reads. Whoever closes the
-/// writer waits for the merge, so it stays open while one runs. tantivy refuses segments
-/// already in one, and the next finished pass asks again.
+/// join the small ones, because each costs a cold query its own disk reads. Returns whether
+/// a merge started: whoever closes the writer waits for it, so the writer stays open.
+/// tantivy refuses segments already in a merge, and the next finished pass asks again.
 pub(super) fn compact_when_worth_it(
     index: &Index,
     writer: &mut Option<IndexWriter>,
     label: &str,
-) -> Result<()> {
+) -> Result<bool> {
     let metas = index.searchable_segment_metas()?;
     let segments: Vec<(u32, u32)> = metas
         .iter()
@@ -579,10 +576,10 @@ pub(super) fn compact_when_worth_it(
             .filter(|id| Some(*id) != largest)
             .collect()
     } else {
-        return Ok(());
+        return Ok(false);
     };
     drop(open_index_writer(index, writer)?.merge(&ids));
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]

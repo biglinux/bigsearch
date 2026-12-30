@@ -419,7 +419,7 @@ fn persisted_changes_are_listed() {
 
     assert_eq!(changes.set, [PathBuf::from("/x/edited.txt")]);
     assert_eq!(changes.gone, [PathBuf::from("/x/old.txt")]);
-    assert!(!changes.overflow && !changes.tree_removed);
+    assert!(!changes.overflow && !changes.unlisted_removals);
 }
 
 #[test]
@@ -442,7 +442,7 @@ fn many_changes_overflow_the_list() {
 }
 
 #[test]
-fn removed_folder_is_flagged() {
+fn removed_folder_is_listed() {
     let dir = crate::test_env::scratch_dir("bs-state-tree");
     let file = dir.join("state.sqlite");
     let mut state = State::open(&file, NAME_NAMESPACE).unwrap();
@@ -454,8 +454,8 @@ fn removed_folder_is_flagged() {
     state.persist().unwrap();
     let changes = state.take_changes();
 
-    assert!(changes.tree_removed);
-    assert!(!changes.overflow);
+    assert_eq!(changes.gone, [PathBuf::from("/x/dir")]);
+    assert!(!changes.overflow && !changes.unlisted_removals);
 }
 
 #[test]
