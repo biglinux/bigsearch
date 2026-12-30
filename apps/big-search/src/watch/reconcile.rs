@@ -162,7 +162,9 @@ impl<'a> ReconcilePass<'a> {
         // A folder renamed over a listed one can match its time and size, since a
         // small ext4 folder is one block: the inode tells them apart, and the old
         // folder's rows leave before the new one is read. A source has no row of its own.
-        if watches.listed_as_other(path, metadata)? {
+        if watches.listed_as_other(path, metadata)?
+            || (recorded.is_none() && self.may_leave_sources(watches, path, metadata)?)
+        {
             let evicted = evict(
                 self.writer,
                 self.f,
@@ -202,6 +204,21 @@ impl<'a> ReconcilePass<'a> {
             self.outcome.absorb(subtree_outcome);
         }
         Ok(())
+    }
+
+    /// Whether the sources of an earlier folder at `path` may still have rows: a rescan
+    /// that ran while it was away dropped only the folder's own.
+    fn may_leave_sources(
+        &self,
+        watches: &Watches,
+        path: &Path,
+        metadata: &std::fs::Metadata,
+    ) -> Result<bool> {
+        // A forced walk compares the whole tree anyway.
+        Ok(!self.forced
+            && metadata.is_dir()
+            && crate::sources::configured().below(path).next().is_some()
+            && !watches.dirs.contains(path)?)
     }
 
     /// Walk a new or moved-in folder. Each folder is watched before it is read, so an
