@@ -9,6 +9,7 @@ use crate::settings::{ContentIndexMode, ResolvedContentIndexMode};
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use tantivy::indexer::IndexWriterOptions;
+use tantivy::postings::TermInfo;
 use tantivy::schema::{
     Field, IndexRecordOption, NumericOptions, Schema, TextFieldIndexing, TextOptions, Value,
 };
@@ -400,8 +401,7 @@ pub fn bulk_writer(index: &Index) -> Result<IndexWriter<TantivyDocument>> {
     low_impact_writer(index, budget)
 }
 
-/// The indexed paths equal to `path` or below it. One whose document was deleted may still
-/// come until a merge drops it.
+/// The indexed paths equal to `path` or below it.
 pub(crate) fn indexed_tree(
     searcher: &tantivy::Searcher,
     field: tantivy::schema::Field,
@@ -411,12 +411,24 @@ pub(crate) fn indexed_tree(
     let mut found = Vec::new();
     for segment in searcher.segment_readers() {
         let paths = segment.inverted_index(field)?;
-        if paths.terms().get(path)?.is_some() {
+        // The term of a deleted document stays until a merge.
+        let indexed = |term: &TermInfo| -> Result<bool> {
+            let Some(alive) = segment.alive_bitset() else {
+                return Ok(true);
+            };
+            let documents = paths.read_postings_from_terminfo(term, IndexRecordOption::Basic)?;
+            Ok(documents.doc_freq_given_deletes(alive) > 0)
+        };
+        if let Some(term) = paths.terms().get(path)?
+            && indexed(&term)?
+        {
             found.push(path.to_owned());
         }
         let mut below = paths.terms().range().ge(&low).lt(&high).into_stream()?;
         while below.advance() {
-            found.push(String::from_utf8_lossy(below.key()).into_owned());
+            if indexed(below.value())? {
+                found.push(String::from_utf8_lossy(below.key()).into_owned());
+            }
         }
     }
     Ok(found)

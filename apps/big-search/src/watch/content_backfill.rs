@@ -459,7 +459,7 @@ fn prune_orphans_after_deletion(
 }
 
 /// Drop the documents and rows of the listed deletions, folders with what they held, and
-/// return `false`, with nothing dropped, when that is more than [`MAX_LISTED`] documents.
+/// return `false`, with nothing dropped, when that is more than [`MAX_LISTED`] rows.
 fn prune_listed(
     content_index: &Index,
     writer: &mut Option<IndexWriter>,
@@ -492,9 +492,18 @@ fn prune_listed(
     rows.persist()?;
     if !documents.is_empty() {
         let writer = open_index_writer(content_index, writer)?;
-        let removed = content::prune_gone_paths(writer, f, &documents)?;
+        for path in &documents {
+            writer.delete_term(crate::scan::path_term(f.path, Path::new(path)));
+            rows.remove(Path::new(path));
+        }
+        // Documents first, as in [`content::prune_orphaned_content`].
+        writer.commit().context("commit gone content prune")?;
+        rows.persist()?;
         // allow-noisy-log: one line per prune that removed documents
-        log::info!("content prune: dropped {removed} document(s) for deleted files");
+        log::info!(
+            "content prune: dropped {} document(s) for deleted files",
+            documents.len()
+        );
     }
     Ok(true)
 }

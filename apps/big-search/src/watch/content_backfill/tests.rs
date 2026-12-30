@@ -494,8 +494,8 @@ fn document_without_a_row_is_dropped() {
     assert_eq!(content_hits(&index, "vanished"), 0);
 }
 
-/// Guards: recovery: a daemon killed between a batch's documents and its rows reads the
-/// files again, but one may be deleted before the pass reaches it.
+/// A daemon killed between a batch's documents and its rows reads the files again, but
+/// one may be deleted before the pass reaches it.
 #[test]
 fn deletion_ahead_of_repair_is_dropped() {
     let _lock = env_lock();

@@ -497,34 +497,6 @@ pub(crate) fn pending_listed_batch(
     Ok(selection.finish())
 }
 
-/// Drops the content documents and rows of the listed paths that the name catalogue
-/// does not have.
-pub(crate) fn prune_gone_paths(
-    writer: &mut IndexWriter,
-    fields: &ContentFields,
-    paths: &BTreeSet<String>,
-) -> Result<usize> {
-    let db_path = crate::paths::state_db_path();
-    let catalog_state = catalogue::State::open(&db_path, crate::catalogue::NAME_NAMESPACE)?;
-    let mut content_state = catalogue::State::open(&db_path, crate::catalogue::CONTENT_NAMESPACE)?;
-    let mut removed = 0;
-    for path_key in paths {
-        let path = Path::new(path_key);
-        if catalog_state.contains(path)? {
-            continue;
-        }
-        writer.delete_term(crate::scan::path_term(fields.path, path));
-        content_state.remove(path);
-        removed += 1;
-    }
-    if removed > 0 {
-        // Documents first, as in [`prune_orphaned_content`].
-        writer.commit().context("commit gone content prune")?;
-        content_state.persist()?;
-    }
-    Ok(removed)
-}
-
 fn catalog_content_batch_limit() -> usize {
     crate::settings::test_seam("BIG_SEARCH_CATALOG_CONTENT_BATCH")
         .and_then(|value| value.parse::<usize>().ok())

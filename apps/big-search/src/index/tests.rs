@@ -288,3 +288,25 @@ fn unreadable_index_is_recreated() {
     let index = open_or_create(&dir).unwrap();
     assert_eq!(document_count(&index.reader().unwrap()), 0);
 }
+
+/// Found again, a deleted document would cost a commit that drops nothing.
+#[test]
+fn deleted_document_leaves_the_tree() {
+    let base = crate::test_env::scratch_dir("bs-indexed-tree");
+    let index = open_content_or_create(&base.join("content")).unwrap();
+    let field = content_fields(&index).unwrap().path;
+    let mut writer = background_writer(&index).unwrap();
+    for path in ["/d/a", "/d/b", "/d/b/c", "/d0"] {
+        writer.add_document(tantivy::doc!(field => path)).unwrap();
+    }
+    writer.commit().unwrap();
+    let tree = |path| indexed_tree(&fixed_reader(&index).unwrap().searcher(), field, path).unwrap();
+    assert_eq!(tree("/d/b"), ["/d/b", "/d/b/c"]);
+
+    for path in ["/d/b", "/d/b/c"] {
+        writer.delete_term(tantivy::Term::from_field_text(field, path));
+    }
+    writer.commit().unwrap();
+    assert!(tree("/d/b").is_empty());
+    assert_eq!(tree("/d"), ["/d/a"]);
+}

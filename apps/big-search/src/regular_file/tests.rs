@@ -41,7 +41,22 @@ fn only_regular_files_opened() {
     ));
 }
 
-/// Guards: compatibility: a kernel before 7.2 refuses the same files.
+/// Without it every open would take the older path, which gives the same answers.
+#[test]
+fn newer_kernel_checks_the_type() {
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap();
+    let mut numbers = release
+        .split(['.', '-'])
+        .map(|part| part.parse::<u32>().ok());
+    let version = (numbers.next().flatten(), numbers.next().flatten());
+    assert_eq!(
+        *KERNEL_CHECKS_TYPE,
+        version >= (Some(7), Some(2)),
+        "{release}"
+    );
+}
+
+/// A kernel before 7.2 refuses the same files.
 #[test]
 fn older_kernel_refuses_alike() {
     let dir = scratch_dir("bs-older-kernel");
