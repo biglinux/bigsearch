@@ -72,7 +72,7 @@ fn expand_home(path: PathBuf, home: &Path) -> PathBuf {
 }
 
 pub(super) fn read_xdg_origin_domain(path: &Path) -> Option<String> {
-    let url = crate::meta::read_xattr(path, "user.xdg.origin.url")?;
+    let url = crate::meta::read_xattr(path, "user.xdg.origin.url").ok()??;
     domain_from_url(std::str::from_utf8(&url).ok()?.trim())
 }
 

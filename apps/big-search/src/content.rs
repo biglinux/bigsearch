@@ -750,22 +750,27 @@ impl CatalogSelection {
     /// where the next one must continue.
     fn take(&mut self, entry: StaleEntry) -> bool {
         let path_key = entry.path.to_string_lossy().into_owned();
-        // A vanished file gets its row here, or every later pass would list it again. A
-        // folder's mtime moves with its entries, and opening a FIFO would block the
-        // worker, so neither goes to extraction.
-        let settled = match std::fs::symlink_metadata(&entry.path) {
-            Ok(md) => !md.is_file(),
-            Err(e) if crate::paths::is_absent(e.kind()) && !self.is_offline(&entry.path) => true,
-            // Out of reach is not gone: a row would record the file as read.
-            Err(_) => {
-                self.after = Some(path_key);
-                return true;
-            }
-        };
         // A marked file is read whatever it is: a tag that left, or an older reader,
         // may have had it indexed, and its document has to go.
         let marked = entry.done == Some(STALE_CONTENT);
-        if settled || !(marked || is_extraction_candidate(&entry.path)) {
+        // A vanished file gets its row here, or every later pass would list it again. A
+        // folder's mtime moves with its entries, and opening a FIFO would block the
+        // worker, so neither goes to extraction.
+        let to_read = match std::fs::symlink_metadata(&entry.path) {
+            Ok(md) if !md.is_file() => Ok(false),
+            Ok(_) if marked => Ok(true),
+            Ok(_) => is_extraction_candidate(&entry.path),
+            Err(e) if crate::paths::is_absent(e.kind()) && !self.is_offline(&entry.path) => {
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        };
+        // Out of reach is not gone: a row would record the file as read.
+        let Ok(to_read) = to_read else {
+            self.after = Some(path_key);
+            return true;
+        };
+        if !to_read {
             self.after = Some(path_key);
             self.non_candidates.push(entry);
             return self.has_room_to_pass_over();
@@ -840,8 +845,10 @@ fn estimated_read_bytes(path: &Path, size: u64) -> u64 {
 }
 
 /// Whether there is something to read in `path`: its name says so, or it is tagged.
-pub(crate) fn is_extraction_candidate(path: &Path) -> bool {
-    is_named_candidate(path) || (crate::sources::policy_for(path).1 && crate::meta::is_tagged(path))
+/// An error when only its attributes could tell and they cannot be read.
+pub(crate) fn is_extraction_candidate(path: &Path) -> std::io::Result<bool> {
+    Ok(is_named_candidate(path)
+        || (crate::sources::policy_for(path).1 && crate::meta::is_tagged(path)?))
 }
 
 /// [`is_extraction_candidate`] by the name alone, without asking the disk.

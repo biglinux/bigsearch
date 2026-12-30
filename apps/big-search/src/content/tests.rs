@@ -735,6 +735,7 @@ fn older_readings_read_again_once() {
     assert_eq!(open().recorded(document).unwrap(), Some((5, 7)));
 }
 
+/// The second is no document by its name, so only its tags could tell.
 #[test]
 fn unreachable_file_stays_pending() {
     use std::os::unix::fs::PermissionsExt;
@@ -743,21 +744,25 @@ fn unreachable_file_stays_pending() {
         return;
     }
     let base = scratch_dir("lsearch-unreachable");
-    let folder = base.join("folder");
-    std::fs::create_dir(&folder).unwrap();
-    std::fs::write(folder.join("a.md"), "zebra").unwrap();
-    let mut selection = CatalogSelection::new(10, u64::MAX, None, Duration::ZERO);
-    std::fs::set_permissions(&folder, PermissionsExt::from_mode(0o000)).unwrap();
-    let taken = selection.take(StaleEntry {
-        path: folder.join("a.md"),
-        mtime: 1,
-        size: 5,
-        done: None,
-    });
-    std::fs::set_permissions(&folder, PermissionsExt::from_mode(0o700)).unwrap();
-    assert!(taken);
-    let (batch, _) = selection.finish();
-    assert!(batch.files.is_empty() && batch.non_candidates.is_empty());
+    for (name, denied) in [("a.md", "folder"), ("tagged.bin", "folder/tagged.bin")] {
+        let file = base.join("folder").join(name);
+        std::fs::create_dir_all(base.join("folder")).unwrap();
+        std::fs::write(&file, "zebra").unwrap();
+        let denied = base.join(denied);
+        let mut selection = CatalogSelection::new(10, u64::MAX, None, Duration::ZERO);
+        std::fs::set_permissions(&denied, PermissionsExt::from_mode(0o000)).unwrap();
+        let taken = selection.take(StaleEntry {
+            path: file,
+            mtime: 1,
+            size: 5,
+            done: None,
+        });
+        std::fs::set_permissions(&denied, PermissionsExt::from_mode(0o700)).unwrap();
+        assert!(taken, "{name}");
+        let (batch, _) = selection.finish();
+        assert!(batch.files.is_empty(), "{name}");
+        assert!(batch.non_candidates.is_empty(), "{name}");
+    }
 }
 
 #[test]

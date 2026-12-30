@@ -38,9 +38,9 @@ pub(crate) fn is_media_path(path: &Path) -> bool {
     ext_of(path).as_deref().and_then(media_from_ext).is_some()
 }
 
-/// Whether the person gave `path` a tag.
-pub(crate) fn is_tagged(path: &Path) -> bool {
-    tag_text(path).is_some()
+/// Whether the person gave `path` a tag. An error when its attributes cannot be read.
+pub(crate) fn is_tagged(path: &Path) -> io::Result<bool> {
+    Ok(tag_text(path)?.is_some())
 }
 
 /// The extended attribute desktops store user tags in.
@@ -49,11 +49,12 @@ const TAGS_XATTR: &str = "user.xdg.tags";
 /// absent.
 const MAX_XATTR_BYTES: usize = 4 * 1024;
 
-/// `None` when the attribute is absent, empty or over [`MAX_XATTR_BYTES`].
-pub(crate) fn read_xattr(path: &Path, name: &str) -> Option<Vec<u8>> {
+/// `None` when the attribute is absent, empty or over [`MAX_XATTR_BYTES`], or when the
+/// filesystem has none.
+pub(crate) fn read_xattr(path: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
     use std::os::unix::ffi::OsStrExt as _;
-    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
-    let name = std::ffi::CString::new(name).ok()?;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let name = std::ffi::CString::new(name)?;
     let mut buffer = vec![0_u8; MAX_XATTR_BYTES];
     // SAFETY: both strings are NUL-terminated and the buffer is `len` bytes.
     let read = unsafe {
@@ -64,27 +65,34 @@ pub(crate) fn read_xattr(path: &Path, name: &str) -> Option<Vec<u8>> {
             buffer.len(),
         )
     };
-    if read <= 0 {
-        return None;
+    if let Ok(read) = usize::try_from(read) {
+        buffer.truncate(read);
+        return Ok((read > 0).then_some(buffer));
     }
-    buffer.truncate(usize::try_from(read).ok()?);
-    Some(buffer)
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::ENODATA | libc::ERANGE | libc::ENOTSUP) => Ok(None),
+        _ => Err(error),
+    }
 }
 
 /// The person's tags on `path`, which the attribute separates with commas.
-fn tag_text(path: &Path) -> Option<String> {
-    let list = String::from_utf8(read_xattr(path, TAGS_XATTR)?).ok()?;
+fn tag_text(path: &Path) -> io::Result<Option<String>> {
+    let Some(list) = read_xattr(path, TAGS_XATTR)?.and_then(|list| String::from_utf8(list).ok())
+    else {
+        return Ok(None);
+    };
     let tags: Vec<&str> = list
         .split(',')
         .map(str::trim)
         .filter(|tag| !tag.is_empty())
         .collect();
-    (!tags.is_empty()).then(|| tags.join(" "))
+    Ok((!tags.is_empty()).then(|| tags.join(" ")))
 }
 
 /// The person's tags and the media facts of `path`, as words of its body.
 pub(crate) fn metadata_text(path: &Path) -> Option<String> {
-    let mut parts: Vec<String> = tag_text(path).into_iter().collect();
+    let mut parts: Vec<String> = tag_text(path).ok().flatten().into_iter().collect();
     match ext_of(path).as_deref().and_then(media_from_ext) {
         Some(Media::Stream) => parts.extend(stream_tags(path)),
         Some(Media::Picture) => parts.extend(picture_size(path)),
@@ -227,12 +235,15 @@ pub(crate) mod tag_tests {
         let dir = crate::test_env::scratch_dir("big-search-tags");
         let file = dir.join("tagged.bin");
         std::fs::write(&file, b"contents").expect("write");
-        assert_eq!(tag_text(&file), None);
+        assert_eq!(tag_text(&file).unwrap(), None);
 
         // As the desktop writes it: comma-separated, with spaces.
         if write_xattr(&file, TAGS_XATTR, "Férias, Imposto 2026,, ".as_bytes()) {
-            assert_eq!(tag_text(&file).as_deref(), Some("Férias Imposto 2026"));
-            assert_eq!(metadata_text(&file), tag_text(&file));
+            assert_eq!(
+                tag_text(&file).unwrap().as_deref(),
+                Some("Férias Imposto 2026")
+            );
+            assert_eq!(metadata_text(&file), tag_text(&file).unwrap());
         }
     }
 }

@@ -150,7 +150,7 @@ impl ContentBackfill {
         self.gone.remove(&key);
         // Counted before any pass runs, for a search made in between.
         if self.changed.insert(key)
-            && content::is_extraction_candidate(path)
+            && content::is_extraction_candidate(path).unwrap_or(false)
             && std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
         {
             self.count_changed(1);
