@@ -152,6 +152,29 @@ fn removed_tree_spares_its_siblings() {
 }
 
 #[test]
+fn removed_tree_spares_kept_folder() {
+    let dir = crate::test_env::scratch_dir("bs-state-tree-kept");
+    let mut state = State::open(&dir.join("state.sqlite"), NAME_NAMESPACE).unwrap();
+    let paths = ["/p/a", "/p/usb", "/p/usb-2", "/p/usb/b", "/p/z"];
+    let left = |state: &State| -> Vec<&str> {
+        let is_left = |path: &&str| state.contains(Path::new(path)).unwrap();
+        paths.into_iter().filter(is_left).collect()
+    };
+    for saved_before in [true, false] {
+        for path in paths {
+            state.set(Path::new(path), 1, 1);
+        }
+        if saved_before {
+            state.persist().unwrap();
+        }
+        state.remove_tree_except(Path::new("/p"), &[PathBuf::from("/p/usb")]);
+        assert_eq!(left(&state), ["/p/usb", "/p/usb/b"], "{saved_before}");
+        state.persist().unwrap();
+        assert_eq!(left(&state), ["/p/usb", "/p/usb/b"], "{saved_before}");
+    }
+}
+
+#[test]
 fn retained_prefix_keeps_accented_paths() {
     let dir = crate::test_env::scratch_dir("bs-state-retain");
     let mut state = State::open(&dir.join("state.sqlite"), NAME_NAMESPACE).unwrap();

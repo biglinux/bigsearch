@@ -281,10 +281,10 @@ pub(crate) fn reconcile_folder(
 ) -> Result<ReconcileOutcome> {
     let mut roots = vec![folder.to_path_buf()];
     roots.extend(
-        crate::sources::available()
-            .into_iter()
-            .map(|source| source.path.clone())
-            .filter(|source| source != folder && source.starts_with(folder)),
+        crate::sources::configured()
+            .below(folder)
+            .filter(|source| source.is_available())
+            .map(|source| source.path.clone()),
     );
     reconcile_roots(
         writer,

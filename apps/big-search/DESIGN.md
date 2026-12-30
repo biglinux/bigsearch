@@ -138,15 +138,16 @@ waits for `big-search rescan`.
 
 **Starting.** A start watches the folders saved by the last run and reads only
 those modified since that run began. It walks everything when no record vouches
-for the list (first start, changed sources or ignore rules, a run that failed or
-stopped while paused), when the clock went back, and when a source is removable,
-on the network or on FAT, where another machine may have changed it. So a login
-costs what changed, not the size of the home. Three things change no folder and
-wait for `big-search rescan`: a file rewritten in place while the service was
-stopped, an edited `.gitignore`, and access gained by joining a group.
+for the list (first start, changed sources or ignore rules, another disk mounted
+on a source, a run that failed or stopped while paused), when the clock went back,
+and when a source is removable, on the network or on FAT, where another machine
+may have changed it. So a login costs what changed, not the size of the home.
+Three things change no folder and wait for `big-search rescan`: a file rewritten
+in place while the service was stopped, an edited `.gitignore`, and access gained
+by joining a group.
 
-**Mounts.** The daemon sleeps on `/proc/self/mountinfo`. A disk mounted inside a
-source starts a walk. A source that comes or goes changes the set the run
+**Mounts.** The daemon sleeps on `/proc/self/mountinfo`. A disk mounted on a
+source or inside it starts a walk. A source that comes or goes changes the set the run
 started with, so the daemon exits with status 75 and systemd starts it again.
 An unplugged source marked `removable` or `network` keeps its entries.
 

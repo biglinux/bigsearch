@@ -92,14 +92,16 @@ fn watch_saved(
             unread.insert(dir);
             continue;
         }
-        let is_root = roots.contains(&dir);
-        let in_kept = is_root || dir.parent().is_some_and(|p| catch_up.watched.contains(p));
+        let in_kept =
+            roots.contains(&dir) || dir.parent().is_some_and(|p| catch_up.watched.contains(p));
         if !in_kept {
             watches.dirs.remove(&dir);
             continue;
         }
-        let found = match folder_at(&dir, saved_inode) {
-            Ok(found) => found,
+        // A root is never a catalogue entry, so it is never evicted: a new folder in
+        // its place counts as changed, and its own pass drops the old entries.
+        let same_folder = match still_listed(&dir, saved_inode, roots.contains(&dir)) {
+            Ok(same) => same,
             // Not readable now (EACCES, EIO on a disk going away): its entries stay,
             // and this run is not recorded, so the next start walks.
             Err(e) => {
@@ -109,23 +111,14 @@ fn watch_saved(
                 continue;
             }
         };
-        match found {
-            // Already listed: no lookup to list it again.
-            FolderAt::Listed => {
-                watched += usize::from(watches.place(&dir));
-                catch_up.note_watched(dir, since);
-            }
-            // A root is never a catalogue entry, so it is never evicted: its own pass
-            // drops the old entries. A disk mounted there may have an old time.
-            FolderAt::Other if is_root => {
-                watched += usize::from(watches.watch(&dir));
-                catch_up.note_watched(dir, i64::MIN);
-            }
-            FolderAt::Other | FolderAt::Nothing => {
-                watches.dirs.remove(&dir);
-                catch_up.replaced.push(dir);
-            }
+        if !same_folder {
+            watches.dirs.remove(&dir);
+            catch_up.replaced.push(dir);
+            continue;
         }
+        // Already listed: no lookup to list it again.
+        watched += usize::from(watches.place(&dir));
+        catch_up.note_watched(dir, since);
     }
     watched
 }
@@ -141,22 +134,13 @@ impl CatchUp {
     }
 }
 
-/// What is at the path of a saved folder.
-enum FolderAt {
-    Listed,
-    Other,
-    /// Nothing, a file or a link.
-    Nothing,
-}
-
-/// An error when `dir` cannot be read now.
-fn folder_at(dir: &Path, saved_inode: u64) -> std::io::Result<FolderAt> {
+/// Whether `dir` is still the folder listed with `saved_inode`, or, for a root, any
+/// folder. An error when it cannot be read now.
+fn still_listed(dir: &Path, saved_inode: u64, is_root: bool) -> std::io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
     match std::fs::symlink_metadata(dir) {
-        Ok(metadata) if !metadata.is_dir() => Ok(FolderAt::Nothing),
-        Ok(metadata) if metadata.ino() == saved_inode => Ok(FolderAt::Listed),
-        Ok(_) => Ok(FolderAt::Other),
-        Err(e) if crate::paths::is_absent(e.kind()) => Ok(FolderAt::Nothing),
+        Ok(metadata) => Ok(metadata.is_dir() && (is_root || metadata.ino() == saved_inode)),
+        Err(e) if crate::paths::is_absent(e.kind()) => Ok(false),
         Err(e) => Err(e),
     }
 }

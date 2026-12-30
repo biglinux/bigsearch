@@ -314,8 +314,9 @@ impl History {
             Some(conn) => conn,
             None => {
                 let db = crate::paths::history_db_path();
-                if !db.exists() && !self.objects.exists() {
-                    return Ok(());
+                if !db.exists() {
+                    // Any copy may be of this document.
+                    return self.forget_everything();
                 }
                 opened = open_store(&db)?;
                 &opened

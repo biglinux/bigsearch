@@ -174,8 +174,10 @@ impl<'a> ReconcilePass<'a> {
             )?;
             if !evicted {
                 // Somebody may put files in the folder left there.
-                let subtree_outcome = self.walk_folder(watches, state, path)?;
-                self.outcome.absorb(subtree_outcome);
+                if metadata.is_dir() {
+                    let subtree_outcome = self.walk_folder(watches, state, path)?;
+                    self.outcome.absorb(subtree_outcome);
+                }
                 return Ok(());
             }
             self.outcome.removed();
@@ -261,15 +263,10 @@ pub(super) fn evict(
     let offline = offline_sources.below(path);
     if offline.is_empty() {
         scan::delete_tree(writer, f, path);
-        state.remove_tree(path);
     } else {
         crate::index::delete_except(writer, f.path, Some(path), &offline)?;
-        for held in state.tree(path)? {
-            if !offline_sources.is_retained_offline(&held) {
-                state.remove(&held);
-            }
-        }
     }
+    state.remove_tree_except(path, &offline);
     // notify drops the watches of a deleted or moved folder itself.
     if gone {
         watches.dirs.remove_tree(path);

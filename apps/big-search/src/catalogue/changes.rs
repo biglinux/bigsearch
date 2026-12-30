@@ -28,10 +28,10 @@ impl Changes {
     fn record(
         &mut self,
         pending: &HashMap<String, PendingChange>,
-        removed_trees: &[String],
+        tree_removed: bool,
         cleared: bool,
     ) {
-        self.tree_removed |= cleared || !removed_trees.is_empty();
+        self.tree_removed |= cleared || tree_removed;
         self.overflow |= cleared || self.set.len() + self.gone.len() + pending.len() > MAX_LISTED;
         if self.overflow {
             let set = pending
@@ -68,7 +68,7 @@ impl State {
         if self.namespace == NAME_NAMESPACE {
             self.changes.record(
                 &self.pending,
-                &self.removed_trees,
+                !self.removed_trees.is_empty(),
                 self.clear_before_persist,
             );
         }

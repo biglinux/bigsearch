@@ -274,7 +274,7 @@ pub fn of(path: &Path, metadata: Option<&std::fs::Metadata>) -> Option<String> {
 }
 
 /// `None` when `path` is no regular file or its content would have to be read. Without
-/// `metadata`, the caller vouches for a regular file that is not empty.
+/// `metadata`, it is taken for a regular file that is not empty.
 pub(crate) fn of_name(path: &Path, metadata: Option<&std::fs::Metadata>) -> Option<String> {
     if metadata.is_some_and(|metadata| !metadata.is_file()) {
         return None;

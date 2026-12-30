@@ -28,7 +28,7 @@ pub fn startup_sync(
     }
     let roots: Vec<PathBuf> = available.iter().map(|s| s.path.clone()).collect();
     log::debug!("scan sources: {roots:?}");
-    let fingerprint = run_fingerprint(&roots)?;
+    let fingerprint = run_fingerprint(available)?;
     // A removable disk or a network folder changes on other machines, where folder
     // times need not move (FAT and exFAT written by Windows). The scope reads the rules
     // that `run_fingerprint` writes.
@@ -73,7 +73,7 @@ pub fn startup_sync(
 /// What a run is recorded under: the sources, the ignore rules in force and git's
 /// global ignore file, which the walker honors too. `None` when the rules cannot be
 /// written or the global file read, and then the run records nothing.
-fn run_fingerprint(roots: &[PathBuf]) -> Result<Option<i64>> {
+fn run_fingerprint(available: &[&sources::Source]) -> Result<Option<i64>> {
     let rules = match scan::write_effective_ignore() {
         Ok(rules) => rules,
         // With no rules written before, a walk would index what they exclude.
@@ -94,7 +94,7 @@ fn run_fingerprint(roots: &[PathBuf]) -> Result<Option<i64>> {
         },
         None => Vec::new(),
     };
-    Ok(Some(watch::fingerprint(roots, &rules, &git_excludes)))
+    Ok(Some(watch::fingerprint(available, &rules, &git_excludes)))
 }
 
 fn walk_at_start(

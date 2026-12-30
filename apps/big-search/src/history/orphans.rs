@@ -250,7 +250,8 @@ mod tests {
             ..Default::default()
         });
         store.forget(&["/d/other.md"], None, None).unwrap();
-        assert_eq!(files_in(&shard), [""; 0]);
+        assert!(!shard.exists());
+        assert!(!crate::paths::history_db_path().exists());
     }
 
     /// The newest version of a deleted document may be its only copy left.

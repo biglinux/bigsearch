@@ -404,6 +404,8 @@ fn unmounted_disk_stays_in_search() {
         std::fs::write(sandbox.docs.join(step), "x").unwrap();
         assert!(settles(|| sandbox.name_hits(step) == 1), "{step}");
         assert_eq!(sandbox.name_hits("onusb"), 1, "{step}");
+        let on_disk = disk.join("sub/onusb.txt");
+        assert_eq!(sandbox.catalogued_size(&on_disk), Some(5), "{step}");
     };
     std::fs::rename(disk.join("sub"), sandbox.base.join("unmounted")).unwrap();
     stays_after("emptied");
@@ -417,7 +419,16 @@ fn unmounted_disk_stays_in_search() {
     assert_eq!(sandbox.name_hits("beside"), 0);
     assert_eq!(sandbox.name_hits("steady"), 1);
 
+    let elsewhere = sandbox.base.join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
     std::fs::rename(&disk, sandbox.base.join("mounted")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &disk).unwrap();
+    stays_after("linked");
+    std::fs::write(elsewhere.join("beyond.txt"), "x").unwrap();
+    stays_after("followed");
+    assert_eq!(sandbox.name_hits("beyond"), 0);
+
+    std::fs::remove_file(&disk).unwrap();
     std::fs::create_dir(&disk).unwrap();
     stays_after("mountpoint");
     std::fs::write(disk.join("copied.txt"), "x").unwrap();

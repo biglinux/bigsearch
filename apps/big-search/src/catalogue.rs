@@ -36,7 +36,7 @@ pub struct State {
     pending: HashMap<String, PendingChange>,
     /// Folders removed with everything under them since the last persist, which drops
     /// their rows as one key range without reading them.
-    removed_trees: Vec<String>,
+    removed_trees: Vec<RemovedTree>,
     clear_before_persist: bool,
     /// The folders whose rows the clear leaves.
     kept_on_clear: Vec<String>,
@@ -66,6 +66,12 @@ pub(crate) struct StaleEntry {
     pub size: u64,
     /// The `(mtime, size)` of the other namespace.
     pub done: Option<(i64, u64)>,
+}
+
+struct RemovedTree {
+    folder: String,
+    /// The folders in it whose rows stay.
+    kept: Vec<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -178,12 +184,19 @@ impl State {
     /// Forgets `path` and every path under it. A folder moved away, to the trash
     /// included, is one event naming the folder and none for what it held.
     pub(crate) fn remove_tree(&mut self, path: &Path) {
-        let path_key = key(path);
-        let (low, high) = subtree_range(&path_key);
+        self.remove_tree_except(path, &[]);
+    }
+
+    /// [`Self::remove_tree`], less the folders `kept` in it with everything under them.
+    pub(crate) fn remove_tree_except(&mut self, path: &Path, kept: &[PathBuf]) {
+        let tree = RemovedTree {
+            folder: key(path),
+            kept: kept.iter().map(|folder| key(folder)).collect(),
+        };
+        self.pending.retain(|path_key, _| !tree.holds(path_key));
         self.pending
-            .retain(|key, _| !(key.as_str() >= low.as_str() && key.as_str() < high.as_str()));
-        self.pending.insert(path_key.clone(), PendingChange::Remove);
-        self.removed_trees.push(path_key);
+            .insert(tree.folder.clone(), PendingChange::Remove);
+        self.removed_trees.push(tree);
         self.dirty = true;
     }
 
@@ -625,27 +638,23 @@ impl State {
         // a transaction.
         let tx = self.conn.savepoint().context("begin state transaction")?;
         if self.clear_before_persist {
-            // `json_each` has a `path` column of its own.
             tx.execute(
-                "DELETE FROM file_state WHERE namespace = ?1 AND NOT EXISTS (
-                     SELECT 1 FROM json_each(?2) AS kept
-                      WHERE file_state.path = kept.value
-                         OR (file_state.path >= kept.value || '/' AND file_state.path < kept.value || '0'))",
-                params![
-                    self.namespace,
-                    serde_json::to_string(&self.kept_on_clear).context("name the kept folders")?
-                ],
+                &format!("DELETE FROM file_state WHERE namespace = ?1 AND {OUTSIDE_KEPT}"),
+                params![self.namespace, json_list(&self.kept_on_clear)?],
             )
             .context("clear state table")?;
         }
         // Ranges first: a path set again after its folder left must survive.
-        for dir in &self.removed_trees {
-            let (low, high) = subtree_range(dir);
+        for RemovedTree { folder, kept } in &self.removed_trees {
+            let (low, high) = subtree_range(folder);
             tx.execute(
-                "DELETE FROM file_state WHERE namespace = ?1 AND path >= ?2 AND path < ?3",
-                params![self.namespace, low, high],
+                &format!(
+                    "DELETE FROM file_state
+                      WHERE namespace = ?1 AND path >= ?3 AND path < ?4 AND {OUTSIDE_KEPT}"
+                ),
+                params![self.namespace, json_list(kept)?, low, high],
             )
-            .with_context(|| format!("delete state tree {dir}"))?;
+            .with_context(|| format!("delete state tree {folder}"))?;
         }
         write_pending(&tx, &self.namespace, &self.pending)?;
         tx.commit().context("commit state transaction")?;
@@ -659,11 +668,30 @@ impl State {
     }
 
     fn in_removed_tree(&self, path_key: &str) -> bool {
-        self.removed_trees.iter().any(|dir| {
+        self.removed_trees.iter().any(|tree| tree.holds(path_key))
+    }
+}
+
+/// The rows outside the folders named in the JSON list `?2`. `json_each` has a `path`
+/// column of its own.
+const OUTSIDE_KEPT: &str = "NOT EXISTS (
+    SELECT 1 FROM json_each(?2) AS kept
+     WHERE file_state.path = kept.value
+        OR (file_state.path >= kept.value || '/' AND file_state.path < kept.value || '0'))";
+
+fn json_list(folders: &[String]) -> Result<String> {
+    serde_json::to_string(folders).context("name the kept folders")
+}
+
+impl RemovedTree {
+    /// Whether the row of `path_key`, which is not the folder's own, goes with the tree.
+    fn holds(&self, path_key: &str) -> bool {
+        let below = |folder: &str| {
             path_key
-                .strip_prefix(dir.as_str())
+                .strip_prefix(folder)
                 .is_some_and(|rest| rest.starts_with('/'))
-        })
+        };
+        below(&self.folder) && !self.kept.iter().any(|kept| path_key == kept || below(kept))
     }
 }
 

@@ -4,6 +4,7 @@
 use crate::catalogue::State;
 use crate::daemon_status::DaemonStatus;
 use crate::epoch::epoch_secs;
+use crate::sources::Source;
 use anyhow::Result;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::HashSet;
@@ -20,10 +21,18 @@ const RUN_STARTED: &str = "watch_started";
 /// Fingerprint of the sources, the effective ignore rules and the global git
 /// ignore file: when any differs from the last run's, the next start walks. So
 /// does the first start after a toolchain change that alters the hash.
-pub fn fingerprint(roots: &[PathBuf], ignore_rules: &str, git_excludes: &[u8]) -> i64 {
+///
+/// A disk mounted on a source brings its own folder times, which would pass for
+/// unchanged. The root folder of every Btrfs disk has one inode, so the disk counts too.
+pub fn fingerprint(sources: &[&Source], ignore_rules: &str, git_excludes: &[u8]) -> i64 {
     use std::hash::{Hash, Hasher};
+    use std::os::unix::fs::MetadataExt;
     let mut hasher = std::hash::DefaultHasher::new();
-    roots.hash(&mut hasher);
+    sources.len().hash(&mut hasher);
+    for source in sources {
+        let inode = std::fs::metadata(&source.path).ok().map(|m| m.ino());
+        (&source.path, &source.id, inode).hash(&mut hasher);
+    }
     ignore_rules.hash(&mut hasher);
     git_excludes.hash(&mut hasher);
     hasher.finish().cast_signed()
