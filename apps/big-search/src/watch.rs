@@ -137,7 +137,7 @@ pub fn run(
     // covers its saves.
     let walked = matches!(scope.dirs, StartDirs::Walked(..));
     let catch_up = watch_initial_dirs(&mut watches, scope.roots, scope.dirs, scope.started);
-    let mut names = NameIndex { index, open: None };
+    let mut names = NameIndex::from(index);
     let caught_up = catch_up_at_start(
         &mut names,
         &f,
@@ -470,13 +470,16 @@ impl WatchLoop<'_> {
             // Nothing left to read: time to merge segments, unless on battery.
             Ok(true) if !crate::throttle::on_battery() => {
                 self.content_backfill.failures = 0;
-                for (index, writer, label) in [
-                    (&self.names.index, &mut self.names.open, "name"),
-                    (&self.content_index, &mut self.content_writer, "content"),
-                ] {
-                    if let Err(e) = compact_when_worth_it(index, writer, label) {
-                        log::warn!("{label} index not compacted: {e:#}");
-                    }
+                let names = &mut self.names;
+                match compact_when_worth_it(&names.index, &mut names.open, "name") {
+                    Ok(started) => names.merging |= started,
+                    Err(e) => log::warn!("name index not compacted: {e:#}"),
+                }
+                let content_writer = &mut self.content_writer;
+                if let Err(e) =
+                    compact_when_worth_it(&self.content_index, content_writer, "content")
+                {
+                    log::warn!("content index not compacted: {e:#}");
                 }
             }
             Ok(_) => self.content_backfill.failures = 0,
@@ -861,7 +864,11 @@ impl WatchLoop<'_> {
                 .commit()
                 .context("commit incremental")?;
         }
-        close_index_writer(&mut self.names.open)?;
+        // Closing the writer waits for its merge, which a batch without a new name does not need.
+        if outcome.index_changed || !self.names.merging {
+            close_index_writer(&mut self.names.open)?;
+            self.names.merging = false;
+        }
         self.watches.persist()?;
         if outcome.any() {
             self.state.persist()?;
@@ -880,11 +887,24 @@ impl WatchLoop<'_> {
     }
 }
 
-/// The name index and its writer, open from the first change to its commit: one at rest
-/// holds three threads and a queue of 2.4 MB.
+/// The name index and its writer, which is open from the first change to its commit because
+/// an open one holds three threads and a queue of 2.4 MB. One opened for a merge stays until
+/// the next change of a name.
 struct NameIndex {
     index: Index,
     open: Option<IndexWriter>,
+    /// `open` has started a merge that may still run.
+    merging: bool,
+}
+
+impl From<Index> for NameIndex {
+    fn from(index: Index) -> Self {
+        Self {
+            index,
+            open: None,
+            merging: false,
+        }
+    }
 }
 
 impl NameIndex {

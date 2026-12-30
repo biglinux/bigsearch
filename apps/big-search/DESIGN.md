@@ -166,9 +166,10 @@ every few seconds.
 temporary table, read side by side with the catalogue 2048 rows at a time. An
 empty index gets no deletes, which would each take over 1 KB until the commit.
 The content pass takes batches bounded by count and by the bytes they read, a
-picture's or a video's being its header: each batch ends in a commit. A long pass
-takes up to 1000 files a batch while one lasts less than a second, and 250
-otherwise, because the name of a new file waits for the batch under way.
+picture's or a video's being its header: each batch ends in a commit. A batch
+holds 250 files. In a long pass it doubles, up to 1000, while it takes less than a
+second, and returns to 250 past two, because the name of a new file waits for the
+batch under way.
 
 ## Reading untrusted files
 

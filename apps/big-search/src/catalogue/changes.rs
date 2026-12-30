@@ -20,9 +20,8 @@ pub(crate) struct Changes {
     /// Files that may hold text among the paths an overflow left out. One saved again
     /// counts again.
     pub unlisted_texts: usize,
-    /// Paths left that `gone` does not list: those below a folder it lists, or every one
-    /// of an overflow.
-    pub tree_removed: bool,
+    /// An overflow left out paths that were dropped.
+    pub unlisted_removals: bool,
 }
 
 impl Changes {
@@ -32,11 +31,12 @@ impl Changes {
         removed_trees: &[RemovedTree],
         cleared: bool,
     ) {
-        self.tree_removed |= cleared || !removed_trees.is_empty();
         let listed = self.set.len() + self.gone.len() + pending.len() + removed_trees.len();
         self.overflow |= cleared || listed > MAX_LISTED;
         if self.overflow {
-            self.tree_removed |= !self.gone.is_empty()
+            self.unlisted_removals |= cleared
+                || !removed_trees.is_empty()
+                || !self.gone.is_empty()
                 || pending
                     .values()
                     .any(|change| matches!(change, PendingChange::Remove));

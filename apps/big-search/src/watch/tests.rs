@@ -469,6 +469,31 @@ fn pause_stops_indexing() {
     }
 }
 
+/// Closing the writer would hold the watcher until the merge ends.
+#[test]
+fn unchanged_names_leave_the_merge() {
+    let _lock = env_lock();
+    let base = scratch_dir("bs-watch-merge");
+    let _xdg = xdg_dirs_in(&base);
+    let roots = [base.join("docs")];
+    std::fs::create_dir_all(&roots[0]).unwrap();
+    let (mut watch_loop, _tx, _history_rx) = stopping_loop(&base, &roots);
+    let log = roots[0].join("a.log");
+    std::fs::write(&log, "one").unwrap();
+    apply_created(&mut watch_loop, &log);
+    watch_loop.names.writer().unwrap();
+    watch_loop.names.merging = true;
+
+    std::fs::write(&log, "one, two").unwrap();
+    apply_created(&mut watch_loop, &log);
+    assert!(watch_loop.names.open.is_some());
+
+    let named = roots[0].join("b.txt");
+    std::fs::write(&named, "text").unwrap();
+    apply_created(&mut watch_loop, &named);
+    assert!(watch_loop.names.open.is_none() && !watch_loop.names.merging);
+}
+
 /// An open writer holds threads and memory while nothing changes.
 #[test]
 fn applied_batch_closes_the_writer() {
@@ -747,7 +772,7 @@ fn stopping_loop<'a>(
         state: State::open(&state_db, crate::catalogue::NAME_NAMESPACE).unwrap(),
         roots,
         content_index,
-        names: NameIndex { index, open: None },
+        names: NameIndex::from(index),
     };
     (watch_loop, tx, history_rx)
 }

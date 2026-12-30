@@ -14,9 +14,10 @@ const MAX_BUDGET_SHARE_PERCENT: u64 = 10;
 const HOUR: i64 = 60 * 60;
 const DAY: i64 = 24 * HOUR;
 
-/// The versions that count toward the budget: all but the newest of each document, which
-/// shares the live file's blocks or is the only copy left, and every copy without a record.
-/// The indexes find the few documents that can have one, so the other rows stay unread.
+/// The versions that count toward the budget: every copy without a record, and all but the
+/// newest version of each document. The newest shares the live file's blocks, or is the only
+/// copy left. The indexes find the few documents with such a version, so the other rows stay
+/// unread.
 const COUNTED: &str = "(v.file_id IN (SELECT file_id FROM versions
                                        GROUP BY file_id HAVING COUNT(*) > 1
                                       UNION ALL
