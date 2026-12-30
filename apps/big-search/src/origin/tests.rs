@@ -298,7 +298,7 @@ fn store_recording_devices_migrated() {
         dev,
         &[
             (path_key(&file), ino),
-            (path_key(&folder.join("replaced.pdf")), ino + 1),
+            (path_key(&folder.join("replaced.pdf")), ino),
             ("/gone/x.pdf".to_string(), ino),
         ],
     );
