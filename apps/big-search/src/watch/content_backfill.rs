@@ -317,7 +317,7 @@ pub(super) fn run_content_backfill_batch(
     content_backfill: &mut ContentBackfill,
 ) -> Result<bool> {
     let started = Instant::now();
-    crate::throttle::begin_cpu_window();
+    crate::throttle::begin_batch_window();
     prune_orphans_after_deletion(content_index, writer, f, content_backfill)?;
 
     let batch = next_batch(content_backfill)?;

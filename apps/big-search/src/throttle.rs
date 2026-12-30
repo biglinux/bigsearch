@@ -6,7 +6,7 @@ mod pace;
 
 pub use pace::Load;
 pub(crate) use pace::on_battery;
-pub(crate) use pace::{backfill_pace, begin_cpu_window, yield_for_pressure};
+pub(crate) use pace::{backfill_pace, begin_batch_window, yield_for_pressure};
 use std::io::Write as _;
 
 /// `struct sched_attr` as of Linux 5.3 (`SCHED_ATTR_SIZE_VER1`): libc's lacks the
