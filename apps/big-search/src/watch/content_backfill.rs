@@ -3,7 +3,7 @@
 //! watcher loop in `watch.rs` owns the writers and runs the batches; choosing and
 //! reading the files is in `content`.
 use super::{close_index_writer, open_content_writer};
-use crate::catalogue::MAX_LISTED;
+use crate::catalogue::{CONTENT_NAMESPACE, MAX_LISTED, NAME_NAMESPACE, State};
 use crate::content;
 use crate::daemon_status::DaemonStatus;
 use crate::index::ContentFields;
@@ -42,6 +42,7 @@ pub(super) struct ContentBackfill {
     changed_unread: usize,
     /// Files the running pass has not reached.
     pass_ahead: usize,
+    /// Paths that left the name catalogue since the last prune, some of them back since.
     gone: BTreeSet<String>,
     /// Read files still inside the edit cooldown too, for a content search. Reset
     /// when a pass ends.
@@ -67,8 +68,8 @@ pub(super) struct ContentBackfill {
     pass_retry_at: Option<Instant>,
     /// Told how many files wait, so a search can say it may be incomplete.
     status: Arc<DaemonStatus>,
-    /// A deletion went unlisted (a whole folder, or too many files): the next pass
-    /// compares every content row with the catalogue.
+    /// Too many deletions to list: the next pass compares every content row with the
+    /// catalogue.
     deletion_seen: bool,
     /// Batches that failed in a row; each one doubles the wait before the next.
     pub(super) failures: u32,
@@ -126,11 +127,10 @@ impl ContentBackfill {
     /// Take in what the name catalogue changed. A path set and removed since stays
     /// in both lists: the pass and the prune each ask the catalogue about it.
     pub(super) fn note_changes(&mut self, changes: crate::catalogue::Changes) {
-        self.deletion_seen |= changes.tree_removed || changes.overflow;
+        self.deletion_seen |= changes.overflow && changes.tree_removed;
         if changes.overflow {
             self.full = true;
             self.changed.clear();
-            self.gone.clear();
             self.count_changed(changes.unlisted_texts);
         } else {
             for path in changes.set {
@@ -147,7 +147,6 @@ impl ContentBackfill {
     /// List `path` for the next pass, which reads it if its content row is stale.
     pub(super) fn touch(&mut self, path: &Path) {
         let key = path.to_string_lossy().into_owned();
-        self.gone.remove(&key);
         // Counted before any pass runs, for a search made in between.
         if self.changed.insert(key)
             && content::is_extraction_candidate(path).unwrap_or(false)
@@ -187,7 +186,7 @@ impl ContentBackfill {
     fn cap_listed(&mut self) {
         if self.changed.len() + self.gone.len() > MAX_LISTED {
             self.full = true;
-            self.deletion_seen = true;
+            self.deletion_seen |= !self.gone.is_empty();
             self.changed.clear();
             self.gone.clear();
         }
@@ -416,16 +415,16 @@ fn prune_orphans_after_deletion(
         return Ok(());
     }
     if !content_backfill.gone.is_empty() {
-        let removed = content::prune_gone_paths(
-            open_content_writer(content_index, writer)?,
-            f,
-            &content_backfill.gone,
-        )?;
-        content_backfill.gone.clear();
-        if removed > 0 {
+        let orphans = listed_orphans(content_backfill)?;
+        if orphans.len() > MAX_LISTED {
+            content_backfill.deletion_seen = true;
+        } else if !orphans.is_empty() {
+            let writer = open_content_writer(content_index, writer)?;
+            let removed = content::prune_gone_paths(writer, f, &orphans)?;
             // allow-noisy-log: one line per prune that removed documents
             log::info!("content prune: dropped {removed} document(s) for deleted files");
         }
+        content_backfill.gone.clear();
     }
     // This costs a scan of every content row.
     if content_backfill.take_deletion_seen() {
@@ -451,6 +450,27 @@ fn prune_orphans_after_deletion(
         }
     }
     Ok(())
+}
+
+/// The content rows of the listed deletions, folders with what they held; more than
+/// [`MAX_LISTED`] when they are too many to list. A file deleted before it was read has
+/// none, and costs the content index no commit.
+fn listed_orphans(content_backfill: &ContentBackfill) -> Result<BTreeSet<String>> {
+    let content_rows = State::open(&crate::paths::state_db_path(), CONTENT_NAMESPACE)?;
+    // A stop or a failure between a document's commit and its row leaves no row to find.
+    let mut orphans = if content_backfill.full || content_backfill.failures > 0 {
+        content_backfill.gone.clone()
+    } else {
+        BTreeSet::new()
+    };
+    for path in &content_backfill.gone {
+        let found = content_rows.tree_missing_from(NAME_NAMESPACE, path, MAX_LISTED + 1)?;
+        orphans.extend(found.iter().map(|path| path.to_string_lossy().into_owned()));
+        if orphans.len() > MAX_LISTED {
+            break;
+        }
+    }
+    Ok(orphans)
 }
 
 /// End a pass at the end of its list; `true` when the backfill is done.

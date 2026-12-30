@@ -411,6 +411,40 @@ impl State {
         )
     }
 
+    /// The rows of `path` and of everything below it that `other_namespace` lacks, at
+    /// most `limit`. It reads those rows alone, where [`Self::paths_missing_from`] reads
+    /// the whole namespace.
+    pub(crate) fn tree_missing_from(
+        &self,
+        other_namespace: &str,
+        path: &str,
+        limit: usize,
+    ) -> Result<Vec<PathBuf>> {
+        let (low, high) = subtree_range(path);
+        // Two selects: SQLite seeks neither side of `path = ? OR (path >= ? AND ...)`.
+        self.path_page(
+            "
+            SELECT mine.path
+            FROM (SELECT path FROM file_state WHERE namespace = ?1 AND path = ?3
+                  UNION ALL
+                  SELECT path FROM file_state
+                   WHERE namespace = ?1 AND path >= ?4 AND path < ?5) AS mine
+            WHERE NOT EXISTS (
+                SELECT 1 FROM file_state WHERE namespace = ?2 AND path = mine.path)
+            LIMIT ?6
+            ",
+            params![
+                self.namespace,
+                other_namespace,
+                path,
+                low,
+                high,
+                limit as i64
+            ],
+            "orphan tree paths",
+        )
+    }
+
     /// `sql` selects the path in its first column.
     fn path_page(
         &self,
