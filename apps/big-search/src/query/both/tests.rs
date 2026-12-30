@@ -2,6 +2,7 @@ use super::*;
 use crate::query::tests::{content_index_with, content_index_with_profile, index_with};
 use crate::query::{search, search_content};
 
+/// The whole merge of at most `limit` files.
 fn merged(
     names: &IndexReader,
     bodies: &IndexReader,
@@ -28,6 +29,7 @@ fn both_ranks_name_and_content_highest() {
     );
     let hits = merged(&index, &content_index, "alpha", &Filter::default(), 10).unwrap();
     let paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
+    // both-match ranks first; name-only above content-only.
     assert_eq!(paths[0], "/z/alpha_notes.md");
     let name_only = paths
         .iter()
@@ -37,8 +39,14 @@ fn both_ranks_name_and_content_highest() {
     assert!(name_only < content_only);
 }
 
+/// Relevance survives the merge inside every band, and the band a hit is in
+/// is reported to the client.
+///
+/// Two name-only files whose names differ in how well they match come back
+/// in that order, and the same for two body-only files.
 #[test]
 fn both_keeps_relevance_inside_each_band() {
+    // Three name matches for "alpha", one of which also matches in content.
     let index = index_with(
         "band-name",
         &["/x/alpha.md", "/y/alpha_alpha.md", "/z/both_alpha.md"],
@@ -47,12 +55,15 @@ fn both_keeps_relevance_inside_each_band() {
         "band",
         &[
             ("/z/both_alpha.md", "alpha"),
+            // Two body-only files, one mentioning the word far more often:
+            // BM25 must still separate them.
             ("/q/plain.md", "alpha"),
             ("/r/many.md", "alpha alpha alpha alpha alpha alpha"),
         ],
     );
     let hits = merged(&index, &content_index, "alpha", &Filter::default(), 10).unwrap();
 
+    // The band is on the wire, and it is right for each kind.
     let kind_of = |path: &str| {
         hits.iter()
             .find(|hit| hit.path == path)
@@ -63,10 +74,11 @@ fn both_keeps_relevance_inside_each_band() {
     assert_eq!(kind_of("/x/alpha.md"), MatchKind::Name);
     assert_eq!(kind_of("/r/many.md"), MatchKind::Body);
 
+    // The bands do not interleave.
     let tier = |hit: &Hit| match hit.match_kind {
         MatchKind::Both => 0,
         MatchKind::Name => 1,
-        MatchKind::Body | MatchKind::Unknown => 2,
+        MatchKind::Body => 2,
     };
     let tiers: Vec<u8> = hits.iter().map(tier).collect();
     assert!(
@@ -74,6 +86,8 @@ fn both_keeps_relevance_inside_each_band() {
         "a band leaked into another: {tiers:?}"
     );
 
+    // Within the body band, the file mentioning the word six times outranks
+    // the one mentioning it once.
     let position = |path: &str| hits.iter().position(|hit| hit.path == path).unwrap();
     assert!(
         position("/r/many.md") < position("/q/plain.md"),
@@ -83,7 +97,8 @@ fn both_keeps_relevance_inside_each_band() {
     assert_name_band_follows_search(&index, &hits);
 }
 
-/// The expected order and scores are those `search` gives the same files.
+/// The name band of a merged `alpha` result keeps the order and the scores `search`
+/// gives the same files.
 fn assert_name_band_follows_search(index: &tantivy::IndexReader, hits: &[Hit]) {
     let kind_of = |path: &str| {
         hits.iter()
@@ -91,6 +106,9 @@ fn assert_name_band_follows_search(index: &tantivy::IndexReader, hits: &[Hit]) {
             .unwrap_or_else(|| panic!("{path} is missing from {hits:?}"))
             .match_kind
     };
+    // `search` alone is the filename-relevance order, so the name band of a
+    // merged result has to agree with it. Derived from `search` rather than
+    // hardcoded, so the test follows BM25 if it changes.
     let name_only_order: Vec<String> = search(index, "alpha", &Filter::default(), 10)
         .unwrap()
         .into_iter()
@@ -107,7 +125,9 @@ fn assert_name_band_follows_search(index: &tantivy::IndexReader, hits: &[Hit]) {
         "the merge reordered the name band away from filename relevance"
     );
 
-    // Tied scores can agree in order by luck.
+    // An order can agree by luck when scores tie; the scores themselves
+    // cannot. Each name hit must report the score `search` gives it, so two
+    // files whose names match differently report different numbers.
     let name_relevance = |path: &str| {
         search(index, "alpha", &Filter::default(), 10)
             .unwrap()
@@ -126,13 +146,19 @@ fn assert_name_band_follows_search(index: &tantivy::IndexReader, hits: &[Hit]) {
     }
 }
 
+/// Two files matching in both indexes are ordered by their filename score
+/// first, and only then by what the body said.
+///
+/// This is the one ordering rule inside a band that the merge has to get
+/// right on its own: the filename leads and the body is secondary evidence.
 #[test]
 fn filename_leads_between_both_matches() {
     let index = index_with("pair-name", &["/a/omega.md", "/b/omega.md"]);
     let content_index = content_index_with(
         "pair",
         &[
-            // The two names tie, and the bodies do not.
+            // Same name relevance (the ngram field stores no frequencies), and
+            // very different body relevance.
             ("/a/omega.md", "omega"),
             ("/b/omega.md", "omega omega omega omega omega omega"),
         ],
@@ -140,11 +166,14 @@ fn filename_leads_between_both_matches() {
     let hits = merged(&index, &content_index, "omega", &Filter::default(), 10).unwrap();
     assert_eq!(hits.len(), 2);
     assert!(hits.iter().all(|hit| hit.match_kind == MatchKind::Both));
+    // The name scores tie, so the body score decides, in the right
+    // direction.
     assert_eq!(
         hits[0].path, "/b/omega.md",
         "the stronger body evidence did not break the name tie: {hits:?}"
     );
-    // The name's score, never a blend, so it compares with the rest of the name band.
+    // Both report their FILENAME score, never a blend: that is what makes the
+    // number comparable with the rest of the name band.
     let name_score = search(&index, "omega", &Filter::default(), 10).unwrap()[0].score;
     assert!(
         hits.iter().all(|hit| hit.score == name_score),
@@ -152,7 +181,8 @@ fn filename_leads_between_both_matches() {
     );
 }
 
-/// A compact index stores no term frequencies, so repeated words must not count.
+/// A compact index has no term frequencies. Its body relevance still must
+/// survive the merge, but repeated words are not evidence it stored.
 #[test]
 fn basic_content_keeps_band_relevance() {
     let names = index_with("basic-band-name", &["/a/alpha.md", "/b/alpha.md"]);
@@ -203,8 +233,11 @@ fn basic_content_ties_follow_path() {
     }
 }
 
-/// `HashMap` iteration order differs per process, so only the path can order ties the
-/// same way twice.
+/// The same query gives the same order every time, ties included.
+///
+/// Three files whose names match identically well tie on score, and
+/// `HashMap` iteration order differs per process, so the tie-break has to
+/// decide it, and decide it the same way twice.
 #[test]
 fn both_orders_ties_stably() {
     let index = index_with("tie-name", &["/a/tie.md", "/b/tie.md", "/c/tie.md"]);
@@ -222,11 +255,14 @@ fn both_orders_ties_stably() {
     for _ in 0..8 {
         assert_eq!(first, order_of(), "the same query answered in two orders");
     }
+    // Deterministic AND explainable: equal relevance falls back to the path.
     let mut sorted = first.clone();
     sorted.sort();
     assert_eq!(first, sorted, "the tie-break is not the path: {first:?}");
 }
 
+/// A word that matches a name and a body in the same file yields one row, and
+/// a multi-term query still ranks by band.
 #[test]
 fn both_never_lists_one_file_twice() {
     let index = index_with("once-name", &["/n/projeto alpha beta.md"]);
@@ -237,17 +273,20 @@ fn both_never_lists_one_file_twice() {
     assert_eq!(hits.len(), 1, "the same file came back twice: {hits:?}");
     assert_eq!(hits[0].match_kind, MatchKind::Both);
 
+    // Two terms, both present in the name and the body.
     let hits = merged(&index, &content_index, "alpha beta", &Filter::default(), 10).unwrap();
     assert_eq!(hits.len(), 1, "{hits:?}");
     assert_eq!(hits[0].match_kind, MatchKind::Both);
 }
 
+/// Accents fold on both sides of the merge, and the band is still right.
 #[test]
 fn both_folds_accents_on_each_side() {
     let index = index_with("acc-both-name", &["/n/relatório.md", "/n/outro.md"]);
     let content_index =
         content_index_with("acc-both", &[("/n/outro.md", "um relatório de Gonçalves")]);
 
+    // Typed without accents, matching a name with them and a body with them.
     let hits = merged(&index, &content_index, "relatorio", &Filter::default(), 10).unwrap();
     let kind_of = |path: &str| {
         hits.iter()
@@ -257,9 +296,11 @@ fn both_folds_accents_on_each_side() {
     };
     assert_eq!(kind_of("/n/relatório.md"), MatchKind::Name);
     assert_eq!(kind_of("/n/outro.md"), MatchKind::Body);
+    // Name band first, as always.
     assert_eq!(hits[0].path, "/n/relatório.md");
 }
 
+/// A broad query stays bounded by the limit it was given.
 #[test]
 fn both_stays_within_its_limit() {
     let owned: Vec<String> = (0..40).map(|n| format!("/w/wide_{n:02}.md")).collect();
@@ -278,6 +319,8 @@ fn both_stays_within_its_limit() {
     }
 }
 
+/// A folder filter narrows the name search itself: with more names outside
+/// the folder than the limit reads, the one inside is still found.
 #[test]
 fn both_filters_names_by_folder() {
     let mut owned: Vec<String> = (0..60).map(|n| format!("/a/report-{n:02}.md")).collect();
@@ -294,8 +337,8 @@ fn both_filters_names_by_folder() {
     assert_eq!(paths, ["/keep/report-final-2026.md"]);
 }
 
-/// A page can end inside a band, at its edge, or among bodies that only the path
-/// orders.
+/// A page is the start of the whole merge, wherever it ends: inside a band,
+/// at its edge, or among bodies whose equal scores leave the order to the path.
 #[test]
 fn page_starts_the_whole_merge() {
     let index = index_with("prefix-name", &["/n/pauta b.md", "/n/pauta a.md"]);
@@ -338,7 +381,8 @@ fn page_starts_the_whole_merge() {
     }
 }
 
-/// The content index keeps a replaced version of a file until a merge.
+/// The content index keeps a replaced version of a file until a merge: the
+/// file still matches by what it holds, once.
 #[test]
 fn replaced_body_joins_its_name() {
     let index = index_with("replaced-name", &["/n/ata nova.md", "/n/ata velha.md"]);

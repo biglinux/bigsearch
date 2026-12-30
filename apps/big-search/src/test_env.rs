@@ -1,22 +1,27 @@
-//! What the unit tests share: one lock on the environment variables, scratch folders,
-//! stand-in programs and write leases.
+//! Test isolation from the process environment: serialized access to
+//! environment variables, and scratch directories outside `TMPDIR`.
 //!
-//! Tests run in parallel in one process, so each one that sets a variable holds
-//! [`env_lock`]. One lock serves the whole crate: with a lock per module, the modules
-//! would race.
+//! Unit tests share one process and run in parallel, so any two that set
+//! `XDG_*` race: one test's guard restores a value the other is still using, and
+//! the loser reads a config path that has been removed. That failure is
+//! intermittent and looks like a defect in whatever code was under test.
+//!
+//! Every test that mutates the environment must therefore take [`env_lock`]:
+//! one lock for the whole crate, because a per-module lock only serializes that
+//! module and the modules collide with each other.
 use std::ffi::OsString;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
-/// Also taken after a test panicked holding it: that test's guards have restored the
-/// environment by then.
+/// Takes [`ENV_LOCK`], also after a test panicked holding it: its guards have
+/// restored the environment by then.
 pub fn env_lock() -> MutexGuard<'static, ()> {
     ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Sets a variable for as long as it is alive, then restores it. Hold [`env_lock`] for
-/// all of that time.
+/// Sets an environment variable for as long as it is alive, then restores what
+/// was there before. Hold [`env_lock`] for the guard's whole lifetime.
 pub struct EnvVarGuard {
     name: &'static str,
     previous: Option<OsString>,
@@ -50,46 +55,8 @@ impl Drop for EnvVarGuard {
     }
 }
 
-/// The program's data and configuration folders below `base`. Hold [`env_lock`] for as
-/// long as this is alive.
-pub fn xdg_dirs_in(base: &std::path::Path) -> [EnvVarGuard; 2] {
-    [("XDG_DATA_HOME", "data"), ("XDG_CONFIG_HOME", "config")]
-        .map(|(name, folder)| EnvVarGuard::set(name, base.join(folder).to_str().unwrap()))
-}
-
-/// Scripts standing in for the programs that read documents, first on `PATH` and with a
-/// time limit of 1 s for as long as this is alive. It holds [`env_lock`].
-pub struct FakePrograms {
-    // Dropped in this order: the environment is restored under the lock.
-    _environment: [EnvVarGuard; 2],
-    _dir: ScratchDir,
-    _lock: MutexGuard<'static, ()>,
-}
-
-/// Puts `programs`, a name and a script each, on `PATH`.
-pub fn fake_programs(programs: &[(&str, &str)]) -> FakePrograms {
-    use std::os::unix::fs::PermissionsExt as _;
-    let lock = env_lock();
-    let tests = std::env::current_exe().unwrap();
-    let dir = scratch::scratch_dir_in(tests.parent().unwrap(), "bs-programs");
-    for (name, script) in programs {
-        let program = dir.join(name);
-        std::fs::write(&program, script).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let path = std::env::var("PATH").unwrap();
-    FakePrograms {
-        _environment: [
-            EnvVarGuard::set("PATH", &format!("{}:{path}", dir.display())),
-            EnvVarGuard::set("BIG_SEARCH_PDF_TIMEOUT_SECS", "1"),
-        ],
-        _dir: dir,
-        _lock: lock,
-    }
-}
-
 #[path = "../tests/scratch/mod.rs"]
-pub mod scratch;
+mod scratch;
 pub use scratch::{ScratchDir, runs_as_root, scratch_dir};
 
 #[expect(
@@ -105,9 +72,8 @@ pub fn make_fifo(path: &std::path::Path) {
     assert!(status.success(), "mkfifo {}", path.display());
 }
 
-/// A child process holding a write lease on `path`, as a Samba oplock or an NFS
-/// delegation does, that ignores the signal asking for it back. Kill it and wait for it
-/// to release the lease.
+/// A child process holding a write lease on `path` (as a Samba oplock or an NFS
+/// delegation does) that ignores the break signal; kill and wait it to release.
 #[expect(
     clippy::disallowed_methods,
     clippy::disallowed_types,

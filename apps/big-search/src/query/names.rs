@@ -1,6 +1,4 @@
-//! Name search: the grams of the name index find candidates, and the letters of each
-//! name confirm them. Whole names rank first, then names holding the words, then parts
-//! of words.
+//! Name search: ngram recall via Tantivy, then exact substring post-filter.
 use super::{EntryKind, Filter, Hit, count_capped, file_name, stored_documents};
 use crate::index::fields;
 use anyhow::Result;
@@ -10,18 +8,23 @@ use tantivy::query::{BooleanQuery, ConstScoreQuery, Occur, Query, TermQuery};
 use tantivy::schema::{IndexRecordOption, Value};
 use tantivy::{IndexReader, TantivyDocument, Term};
 
-/// Fewest candidates read at a time, against a run of names that the grams found and
-/// the letters turn away.
+/// Fewest candidates read at a time, against a run of names the grams found
+/// and the letters turn away.
 const MIN_READ: usize = 64;
 
-/// Bounds the candidates one search ranks.
+/// Most candidates one search ranks.
 const MAX_CANDIDATES: usize = 50_000;
 
 /// How much larger the pool gets when the letters turned away too many of it.
 const POOL_GROWTH: usize = 16;
 
-/// At most `limit` files whose name contains every word of `q`, in any case and
-/// accents. A word of one or two letters matches only a whole word of the name.
+/// Substring filename search. Returns up to `limit` paths whose file name contains
+/// `q` (case-insensitive). A word of one or two letters matches only a whole word
+/// of the name.
+///
+/// # Errors
+///
+/// Returns an error when the index cannot be read.
 pub fn search(reader: &IndexReader, q: &str, filter: &Filter, limit: usize) -> Result<Vec<Hit>> {
     Ok(ranked_names(reader, q, filter, limit)?
         .into_iter()
@@ -29,19 +32,19 @@ pub fn search(reader: &IndexReader, q: &str, filter: &Filter, limit: usize) -> R
         .collect())
 }
 
-/// [`search`] with how each name answers the query.
+/// The hits of [`search`], each with how its name answers the query.
 pub(super) fn ranked_names(
     reader: &IndexReader,
     q: &str,
     filter: &Filter,
     limit: usize,
 ) -> Result<Vec<(NameMatch, Hit)>> {
-    // A snapshot of the long-lived reader: one reader per query would open and map
-    // every segment again.
+    // A snapshot of the long-lived reader: a reader per query would re-open and
+    // mmap every segment.
     let searcher = reader.searcher();
     let index = searcher.index();
     let f = fields(index)?;
-    let words = crate::analysis::name_words(q);
+    let words = crate::index::name_words(q);
     if words.is_empty() {
         return Ok(Vec::new());
     }
@@ -50,7 +53,8 @@ pub(super) fn ranked_names(
         return Ok(Vec::new());
     };
 
-    // Room for the names turned away, within a bound on the heap of `TopDocs`.
+    // Over-fetch for the post-filter, but cap the candidate pool so a huge
+    // `limit` (e.g. -a) doesn't allocate an enormous TopDocs heap.
     let mut candidate_limit = limit.saturating_mul(4).clamp(40, MAX_CANDIDATES);
     let mut ranked: Vec<(NameMatch, Hit)> = Vec::with_capacity(limit.min(1024));
     let mut seen_paths = HashSet::with_capacity(limit.min(1024));
@@ -58,7 +62,8 @@ pub(super) fn ranked_names(
     loop {
         // The order is total, so a larger pool starts with the smaller one.
         let candidates = newest_first_on_ties(&searcher, &query, candidate_limit)?;
-        // As many at a time as are missing: the first ones nearly always fill the page.
+        // As many at a time as are still missing: the first ones nearly always
+        // fill the page, and a few turned away cost a few more.
         while ranked.len() < limit && read < candidates.len() {
             let missing = (limit - ranked.len()).max(MIN_READ);
             let batch = &candidates[read..candidates.len().min(read + missing)];
@@ -85,14 +90,14 @@ pub(super) fn ranked_names(
             .saturating_mul(POOL_GROWTH)
             .min(MAX_CANDIDATES);
     }
-    // A stable sort: within one kind of match, the index's order (shorter names first)
-    // stays.
+    // Best match first; within one kind of match, the index's order (a
+    // shorter name first) stays.
     ranked.sort_by_key(|(quality, _)| std::cmp::Reverse(*quality));
     Ok(ranked)
 }
 
-/// `None` when the name does not answer `words`: the grams only say that the letters
-/// are there.
+/// The hit `doc` stores and how its name answers `words`; `None` when it does
+/// not: the grams only say the letters are there.
 fn name_hit(
     doc: &TantivyDocument,
     f: &crate::index::Fields,
@@ -114,9 +119,12 @@ fn name_hit(
     Some((quality, hit))
 }
 
-/// The top `limit` matches of `query`, each with its score and the day of its last
-/// change, which only breaks ties: as a stronger factor it moves known-item queries as
-/// often down as up.
+/// The top `limit` matches of `query`, each with its score and the day of
+/// its last change.
+///
+/// The day breaks ties, and only ties: among equal matches (the hundreds of
+/// "1.png") the newest first instead of the index's order. As a stronger
+/// factor it moves known-item queries as often down as up.
 fn newest_first_on_ties(
     searcher: &tantivy::Searcher,
     query: &BooleanQuery,
@@ -137,15 +145,22 @@ fn newest_first_on_ties(
     )?)
 }
 
-/// The names holding every word in any order, narrowed by `filter`; `None` when no word
-/// gives the index anything to look up. The `Should` clauses rank and never widen: they
-/// lift an exact name, then words that start or end where the query's do, into the
-/// candidates a page reads.
+/// The query for names holding every word in `words`, narrowed by the index
+/// clauses of `filter`; `None` when no word gives the index anything to look
+/// up (a single CJK character).
+///
+/// Each word is matched on its own, so a name holds all of them in any order
+/// (`raio bruno` finds `Raio-X Bruno ….pdf`). The grams are cut from the same
+/// text the field indexes (`index::name_text`), spaces at word edges included.
+/// Should clauses rank, they never widen: an exact name, then words that
+/// start or end where the query does, are lifted above the rest, so they are
+/// among the candidates even when only a page of them is read.
 fn name_query(f: &crate::index::Fields, words: &[String], filter: &Filter) -> Option<BooleanQuery> {
     let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
     for word in words {
         let chars: Vec<char> = word.chars().collect();
         if is_whole_word_query(word) {
+            // One or two letters stand for a name or a word that is exactly them:
             // "go" is "GO.pdf" or "Contrato GO.pdf", not "Google.pdf".
             let grams = if chars.len() == 1 {
                 vec![format!(" {word} ")]
@@ -157,9 +172,9 @@ fn name_query(f: &crate::index::Fields, words: &[String], filter: &Filter) -> Op
             }
             continue;
         }
-        // Three-letter grams imply the two-letter ones, whose posting lists are the
-        // longest reads on a cold disk. One CJK character is a gram of its own
-        // (`analysis::NameGrams`).
+        // Three-letter grams only: they imply the two-letter ones, whose
+        // posting lists are the longest reads on a cold disk. One CJK
+        // character is a gram of its own (`index::NameGrams`).
         let mut grams: Vec<String> = if chars.len() < 3 {
             vec![word.clone()]
         } else {
@@ -191,14 +206,17 @@ fn name_query(f: &crate::index::Fields, words: &[String], filter: &Filter) -> Op
             WHOLE_NAME_SCORE,
         )),
     ));
-    // Filtering afterwards would spend the candidate ceiling on names outside the
-    // filter.
+    // The folder and the extensions narrow the index's own answer: filtered
+    // only afterwards, the candidate ceiling would be spent on whatever
+    // matched the words, and `pr` would find no video among thousands of
+    // other files.
     clauses.extend(filter_clauses(f, filter));
     Some(BooleanQuery::new(clauses))
 }
 
-/// How many names answer `q` under `filter`, up to `cap`, from the grams alone: it can
-/// count a rare name whose letters would turn it away.
+/// How many names answer `q` under `filter`, up to `cap`, from the index
+/// alone: the grams say a name holds the letters, so this can count a rare
+/// name the post-filter turns away.
 pub(super) fn count_names(
     reader: &IndexReader,
     q: &str,
@@ -207,39 +225,40 @@ pub(super) fn count_names(
 ) -> Result<usize> {
     let searcher = reader.searcher();
     let f = fields(searcher.index())?;
-    match name_query(&f, &crate::analysis::name_words(q), filter) {
+    match name_query(&f, &crate::index::name_words(q), filter) {
         Some(query) => count_capped(&searcher, &query, cap),
         None => Ok(0),
     }
 }
 
-/// Lifts a name that is exactly the query (see [`name_query`]).
+/// Score that lifts a name that is exactly the query (see [`name_query`]).
 const WHOLE_NAME_SCORE: f32 = 100_000.0;
 
-/// Added for each query word whose start or end is a word edge in the name. It is far
-/// above the grams' own BM25, so the kind of match orders names before their length
-/// does.
+/// Score added for each query word whose start or end is a word edge in the
+/// name, far above what the grams' own BM25 adds, so it orders kinds of match
+/// before name length does.
 const WORD_EDGE_SCORE: f32 = 1000.0;
 
-/// One or two letters stand for a whole word of a name. Two CJK characters are searched
-/// inside names like a longer word.
+/// Whether `word` (folded) stands for a whole word of a name: one or two
+/// letters of a spaced script. Two CJK characters are a word on their own and
+/// are searched inside names like any longer word.
 fn is_whole_word_query(word: &str) -> bool {
     word.chars().count() <= 2 && !word.chars().any(crate::cjk_tokenizer::is_unspaced)
 }
 
-/// How a name answers the query, best last: whether it is the whole name without its
-/// extension, then the sum over the query's words of 3 for a word of the name, 2 for
-/// the start of one and 1 for a part.
+/// How a name answers the query: the whole name (without its extension) is
+/// the query; then the sum, over the query words, of 3 for a word of the name,
+/// 2 for the start of one, 1 for a part of one. Ordered best last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct NameMatch {
     whole_name: bool,
     words: u32,
 }
 
-/// `None` when a query word is missing: a short one must be a word of its own, a longer
-/// one may stand anywhere.
+/// `None` when the name does not hold every query word the way it must: a
+/// short word as a word of its own, a longer one anywhere.
 pub(super) fn name_match(name: &str, words: &[String]) -> Option<NameMatch> {
-    let text = crate::analysis::name_text(name);
+    let text = crate::index::name_text(name);
     let name_words: Vec<&str> = text.split(' ').filter(|w| !w.is_empty()).collect();
     let mut quality = 0;
     for word in words {
@@ -256,16 +275,18 @@ pub(super) fn name_match(name: &str, words: &[String]) -> Option<NameMatch> {
         };
     }
     Some(NameMatch {
-        // The key the index stores, so a hit ranks as whole exactly when the stem query
-        // finds it.
-        whole_name: crate::analysis::stem_key(name) == words.join(" "),
+        // The key the index stores for the name, so a hit ranks as whole
+        // exactly when the stem query would find it.
+        whole_name: crate::index::stem_key(name) == words.join(" "),
         words: quality,
     })
 }
 
-/// The index clauses of `filter`, none for a filter that asks nothing of the index.
-/// [`run_query`](super::run_query) checks the filters again, for the content modes that
-/// cannot narrow by them.
+/// The index clauses for `filter.under`, `filter.ext`, `filter.mime` and
+/// `filter.kind`, none for a filter without them: the folder is one term of
+/// the `dir` field, the extensions and types terms of their own fields, and a
+/// folder is its type. `run_query` still checks them afterwards, for the
+/// content modes that do not narrow by them.
 pub(super) fn filter_clauses(
     f: &crate::index::Fields,
     filter: &Filter,
@@ -284,7 +305,7 @@ pub(super) fn filter_clauses(
             .map(|ext| ext.trim_start_matches('.').to_lowercase());
         clauses.push((Occur::Must, any_of(f.ext, exts)));
     }
-    // The document holds both its type and its `major/*` group.
+    // A type or a `major/*` group: the document holds both as terms.
     if !filter.mime.is_empty() {
         clauses.push((Occur::Must, any_of(f.mime, filter.mime.iter().cloned())));
     }
@@ -298,6 +319,7 @@ pub(super) fn filter_clauses(
     clauses
 }
 
+/// Documents whose `field` holds `text` as one term.
 fn term(field: tantivy::schema::Field, text: &str) -> Box<dyn Query> {
     Box::new(TermQuery::new(
         Term::from_field_text(field, text),
@@ -305,6 +327,7 @@ fn term(field: tantivy::schema::Field, text: &str) -> Box<dyn Query> {
     ))
 }
 
+/// Documents whose `field` holds any of `texts`.
 fn any_of(field: tantivy::schema::Field, texts: impl Iterator<Item = String>) -> Box<dyn Query> {
     let any: Vec<(Occur, Box<dyn Query>)> = texts
         .map(|text| (Occur::Should, term(field, &text)))
@@ -312,7 +335,7 @@ fn any_of(field: tantivy::schema::Field, texts: impl Iterator<Item = String>) ->
     Box::new(BooleanQuery::new(any))
 }
 
-/// Empty when the document stores no type.
+/// The exact media type a name document stores; empty for none.
 pub(super) fn stored_mime(doc: &TantivyDocument, f: &crate::index::Fields) -> String {
     doc.get_first(f.mime)
         .and_then(|v| v.as_str())
@@ -320,7 +343,8 @@ pub(super) fn stored_mime(doc: &TantivyDocument, f: &crate::index::Fields) -> St
         .to_string()
 }
 
-/// The media type the name index holds for `path`; empty when it has none.
+/// The media type the name index holds for `path`, for a hit that came
+/// through the content index; empty when it has none.
 pub(super) fn indexed_mime(
     searcher: &tantivy::Searcher,
     f: &crate::index::Fields,

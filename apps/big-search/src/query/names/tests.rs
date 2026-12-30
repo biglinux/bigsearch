@@ -20,6 +20,8 @@ fn substring_case_insensitive() {
     );
 }
 
+/// One or two letters find the names that are exactly them, then the names
+/// where they stand as a word, and never a name that merely contains them.
 #[test]
 fn short_queries_prefer_whole_names() {
     let index = index_with(
@@ -46,8 +48,8 @@ fn short_queries_prefer_whole_names() {
     );
 }
 
-/// `arquivo familiar` starts and ends a word with the letters of `ar`, so the index
-/// offers it, and its shorter names rank before the ones that match.
+/// `arquivo familiar` starts and ends a word with the letters of `ar`, so the
+/// index offers it, and its shorter names rank before the ones that match.
 #[test]
 fn rejected_names_do_not_hide_matches() {
     let mut paths: Vec<String> = (0..300)
@@ -65,6 +67,8 @@ fn rejected_names_do_not_hide_matches() {
     assert!(all.iter().all(|name| name.contains(" ar ")));
 }
 
+/// A name is found the way a person types it, whatever script, accents,
+/// decomposition or letter forms it was written with.
 #[test]
 fn names_match_across_letter_forms() {
     let index = index_with(
@@ -94,6 +98,8 @@ fn names_match_across_letter_forms() {
     }
 }
 
+/// The whole name first, then names holding the word, then names where a
+/// word starts with it, then the rest.
 #[test]
 fn names_rank_by_how_they_match() {
     let index = index_with(
@@ -103,7 +109,7 @@ fn names_rank_by_how_they_match() {
             "/h/pre-relatorios-antigos.pdf",
             "/h/meu relatorio de vendas.pdf",
             "/h/relatorio a.md",
-            // Longer than "relatorio a.md".
+            // The whole name, though longer than "relatorio a.md".
             "/h/relatorio.markdown",
         ],
     );
@@ -119,6 +125,7 @@ fn names_rank_by_how_they_match() {
     );
 }
 
+/// Among names that match equally, the one changed most recently first.
 #[test]
 fn equal_names_rank_newest_first() {
     let dir = crate::test_env::scratch_dir("lsearch-recent");
@@ -162,6 +169,7 @@ fn name_search_sees_past_the_ceiling() {
         ext: vec!["mkv".into(), "mov".into(), "mp4".into()],
         ..Default::default()
     };
+    // A ceiling smaller than the other files that match the word.
     let mut found: Vec<String> = search(&index, "pro", &filter, 5)
         .unwrap()
         .into_iter()
@@ -172,6 +180,7 @@ fn name_search_sees_past_the_ceiling() {
         found,
         ["/home/u/Videos/Promo.mkv", "/home/u/Videos/prores.mov"]
     );
+    // No filter, no narrowing: the words alone decide.
     assert_eq!(
         search(&index, "prompt", &Filter::default(), 50)
             .unwrap()
@@ -199,13 +208,15 @@ fn name_search_dedups_stale_duplicate_paths() {
     );
 }
 
+/// Several words match a name that holds them all, in any order and with
+/// anything in between: `raio bruno` finds what `raio` and `bruno` each find.
 #[test]
 fn every_typed_word_matches_separately() {
     let index = index_with(
         "words",
         &[
-            "/d/Raio-X Paulo Goncalves 29 de outubro de 2021 (3).pdf",
-            "/d/Paulo currículo.pdf",
+            "/d/Raio-X Bruno Goncalves 29 de outubro de 2021 (3).pdf",
+            "/d/Bruno currículo.pdf",
         ],
     );
     let paths = |q: &str| -> Vec<String> {
@@ -217,12 +228,15 @@ fn every_typed_word_matches_separately() {
         found.sort();
         found
     };
-    let raio_x = "/d/Raio-X Paulo Goncalves 29 de outubro de 2021 (3).pdf".to_string();
-    assert_eq!(paths("raio paulo"), vec![raio_x.clone()]);
-    assert_eq!(paths("paulo raio"), vec![raio_x.clone()]);
+    let raio_x = "/d/Raio-X Bruno Goncalves 29 de outubro de 2021 (3).pdf".to_string();
+    assert_eq!(paths("raio bruno"), vec![raio_x.clone()]);
+    // Order is irrelevant, and so is what sits between the words.
+    assert_eq!(paths("bruno raio"), vec![raio_x.clone()]);
     assert_eq!(paths("raio 2021"), vec![raio_x]);
+    // Every word still has to be there.
     assert!(paths("raio inexistente").is_empty());
-    assert_eq!(paths("paulo").len(), 2);
+    // A word shared by both files keeps both.
+    assert_eq!(paths("bruno").len(), 2);
 }
 
 #[test]
@@ -242,7 +256,7 @@ fn rejects_short_and_misses() {
 
 #[test]
 fn no_false_positive_from_ngram_recall() {
-    // The grams "ab" and "cd" are both present, "abcd" in neither name.
+    // "ab" + "cd" grams both present but "abcd" is not a substring of either name.
     let index = index_with("fp", &["/x/ab_xx.txt", "/y/cd_yy.txt"]);
     assert!(
         search(&index, "abcd", &Filter::default(), 10)
@@ -251,6 +265,7 @@ fn no_false_positive_from_ngram_recall() {
     );
 }
 
+/// One CJK character finds the names it stands in, wherever it stands.
 #[test]
 fn one_cjk_character_finds_names() {
     let index = index_with(

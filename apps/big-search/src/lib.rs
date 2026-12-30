@@ -1,46 +1,28 @@
-//! The library behind the `big-search` binary, its integration tests and the fuzz
-//! targets.
+//! Library surface for big-search: the modules the `big-search` binary drives,
+//! re-exported so test and fuzz harnesses can call into them directly (notably
+//! `extract`, the untrusted-document parsing path the fuzz targets exercise).
 //!
-//! - `analysis`: the terms names and text are cut into.
-//! - `browser_downloads`: the download histories of the browsers.
-//! - `catalogue`: the paths found in the sources, with their times and sizes.
-//! - `cjk_tokenizer`: words, and bigrams for scripts written without spaces.
-//! - `content`: the background pass that reads documents into the content index.
-//! - `daemon_status`: what the running service says it is doing.
-//! - `epoch`: the times the stores keep.
-//! - `extract`: the text of a document, whatever its format.
+//! - `config`, `settings`: data and runtime paths; the configured sources and policy.
+//! - `scan`, `scan_roots`, `watch`, `mounts`: walking the sources and following changes.
+//! - `index`, `nosync_dir`, `catalogue`: the tantivy indexes and the state they are
+//!   checked against.
+//! - `content`, `extract`, `extract_pdf`, `extract_mail`,
+//!   `extract_rtf`, `prominent`, `meta`, `mime`: reading what files say.
 //! - `fold`: the one form names, pages and content words are compared in.
-//! - `history`: earlier versions of documents.
-//! - `index`: the two tantivy indexes, their schemas and their merges.
-//! - `ipc`: the socket server.
-//! - `meta`: a file's kind, duration, dimensions and tags, as words of its body.
-//! - `mime`: the media type of a file.
-//! - `mounts`: which mount holds a path.
-//! - `nosync_dir`: the index directory, written without `fsync`.
-//! - `origin`: where a file came from.
-//! - `paths`: where the indexes, the catalogue and the socket live.
-//! - `query`: name, content and combined search.
-//! - `recovery`: bringing the indexes and the catalogue back in line after a crash.
-//! - `regular_file`: opening an untrusted path that must be a regular file.
-//! - `scan`, `scan_roots`: the walk of visible files; the folders it starts from.
-//! - `settings`: the settings in force.
-//! - `simplified_chinese`: Traditional to Simplified Chinese characters.
-//! - `sources`: the folders to index.
-//! - `sqlite`: how the stores are opened.
-//! - `throttle`: background priority and the pacing of the content pass.
-//! - `watch`: following changes with inotify.
-#![expect(
-    clippy::missing_errors_doc,
-    reason = "the binary's own library: a section names only an error its caller tells apart"
-)]
-mod analysis;
+//! - `cjk_tokenizer`, `simplified_chinese`: indexing scripts written without spaces.
+//! - `query`, `ipc`: answering searches, in-process and over the socket.
+//! - `origin`, `browser_downloads`, `history`: where a file came from and its
+//!   earlier versions.
+//! - `throttle`: staying out of the person's way.
 pub mod browser_downloads;
 pub mod catalogue;
 pub mod cjk_tokenizer;
+pub mod config;
 pub mod content;
-pub mod daemon_status;
-pub mod epoch;
 pub mod extract;
+mod extract_mail;
+mod extract_pdf;
+mod extract_rtf;
 pub mod fold;
 pub mod history;
 pub mod index;
@@ -50,24 +32,21 @@ pub mod mime;
 pub mod mounts;
 mod nosync_dir;
 pub mod origin;
-pub mod paths;
+pub mod prominent;
 pub mod query;
-pub mod recovery;
-mod regular_file;
 pub mod scan;
 pub mod scan_roots;
 pub mod settings;
 mod simplified_chinese;
-pub mod sources;
-mod sqlite;
 #[cfg(test)]
 mod test_env;
 pub mod throttle;
 pub mod watch;
 
-/// `text` with its control and bidirectional characters written as escapes (`\u{1b}`):
-/// a file name can hold a sequence that sets the clipboard, or an override that shows
-/// `exe.txt` for `txt.exe`.
+/// `text` for a terminal, its control characters written as escapes (`\u{1b}`):
+/// a file name or a document can hold a sequence that retitles the window or
+/// sets the clipboard, or a bidirectional override that shows `exe.txt` for
+/// `txt.exe`.
 #[must_use]
 pub fn terminal_text(text: &str) -> std::borrow::Cow<'_, str> {
     let hidden = |c: char| {

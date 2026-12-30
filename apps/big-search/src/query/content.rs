@@ -1,8 +1,6 @@
-//! Content search: the words of a query and their inflected forms, matched against the
-//! `body` field and ranked by BM25. The last word is read as typed so far.
+//! Content search: words of the query matched against the `body` field.
 use super::{Hit, MatchKind, count_capped, file_name, stored_documents};
-use crate::analysis::BODY_QUERY;
-use crate::index::content_fields;
+use crate::index::{BODY_QUERY, content_fields};
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::path::Path;
@@ -12,6 +10,7 @@ use tantivy::schema::{IndexRecordOption, Value};
 use tantivy::tokenizer::TokenStream;
 use tantivy::{DocAddress, IndexReader, Score, Term};
 
+/// Full-text content search over the `body` field (word match, ranked by BM25).
 pub(crate) fn search_content(reader: &IndexReader, q: &str, limit: usize) -> Result<Vec<Hit>> {
     let searcher = reader.searcher();
     let top = top_documents(&searcher, q, limit)?;
@@ -53,9 +52,9 @@ pub(super) fn content_hits(
                 path: path.to_string(),
                 name,
                 score: *score,
-                source: crate::sources::name_of(Path::new(path)),
-                // A plain content query carries it too, so a client can explain the
-                // result.
+                source: crate::settings::source_name(Path::new(path)),
+                // Found inside the file, not by its name; a plain `content`
+                // query carries it too, so the GUI can explain the result.
                 match_kind: MatchKind::Body,
                 ..Default::default()
             });
@@ -64,12 +63,14 @@ pub(super) fn content_hits(
     Ok(hits)
 }
 
-/// Documents holding every word of `q`; `None` for a query with no word.
+/// The query for documents holding every word of `q`, the last one as typed
+/// so far (see [`word_query`]); `None` for a query with no word.
 fn content_query(searcher: &tantivy::Searcher, q: &str) -> Result<Option<BooleanQuery>> {
     let index = searcher.index();
     let f = content_fields(index)?;
-    // The index says whether it keeps frequencies: the settings may resolve another
-    // mode than the one it was built with.
+    // Reader policy follows the index it opened, not the current writer's
+    // memory profile/config. Resolve once, rather than rereading configuration
+    // for every term; requesting frequencies from Basic cannot invent them.
     let schema = index.schema();
     let indexing = match schema.get_field_entry(f.body).field_type() {
         tantivy::schema::FieldType::Str(options) => options.get_indexing_options(),
@@ -107,21 +108,25 @@ fn content_query(searcher: &tantivy::Searcher, q: &str) -> Result<Option<Boolean
     Ok(Some(BooleanQuery::new(clauses)))
 }
 
-/// Shorter last words begin too many others.
+/// Shortest last word read as a prefix: shorter ones begin too many words.
 const MIN_PREFIX_CHARS: usize = 3;
 /// Most indexed words a prefix stands for.
 const MAX_PREFIX_TERMS: usize = 32;
-/// Documents read for a prefix, summed over the words it stands for: on a cold disk the
-/// reads follow the postings.
+/// Most documents, summed over the words a prefix stands for, read for it:
+/// the bound that matters on a cold disk, where reads follow the postings.
 const PREFIX_DOC_BUDGET: u64 = 50_000;
-/// Indexed words looked at per segment, against a very short prefix in a large
-/// vocabulary.
+/// Indexed words looked at per segment for a prefix, against a very short
+/// one in a large vocabulary.
 const MAX_SCANNED_TERMS: usize = 20_000;
 
-/// One word of a query: the word itself, ranked first, its plural or singular (see
-/// [`inflections`]) and its Russian or Ukrainian case endings (see [`slavic_stem`]).
-/// The `last` word also finds the indexed words it begins. A CJK bigram or character is
-/// matched exactly.
+/// One word of a content query: the word itself, ranked first, or its plural
+/// or singular (see [`inflections`]): "relatorios" finds "relatorio", "acao"
+/// finds "acoes". The last word is also read as typed so far: it finds any
+/// indexed word it begins (as-you-type in a launcher), the most frequent
+/// first (see [`words_beginning`]). A Russian or Ukrainian word also matches
+/// its other case endings (see [`slavic_stem`]). Every form keeps its BM25
+/// score. A CJK bigram or character is matched exactly, and a last word
+/// shorter than [`MIN_PREFIX_CHARS`] begins nothing.
 fn word_query(
     searcher: &tantivy::Searcher,
     field: tantivy::schema::Field,
@@ -132,7 +137,8 @@ fn word_query(
     if word.chars().any(crate::cjk_tokenizer::is_unspaced) {
         return Ok(with_forms(word, Vec::new(), field, record));
     }
-    // Only forms the index holds: any other would cost a lookup in every segment.
+    // Only forms the index holds: a query term for a word no document has
+    // would cost a lookup for nothing on every segment.
     let mut forms: Vec<String> = inflections(word)
         .into_iter()
         .filter(|form| {
@@ -155,10 +161,10 @@ fn word_query(
         forms.extend(words_beginning(searcher, field, word, |rest| {
             !rest.is_empty()
         })?);
-        // Indexed Arabic words lost their article (`analysis::ScriptFold`), which a
-        // word still being typed keeps: "الات" is on its way to "الاتصال", indexed as
-        // "اتصال".
-        if let Some(rest) = crate::analysis::ARABIC_ARTICLES
+        // Indexed Arabic words lost their article (`index::ScriptFold`), which
+        // a word still being typed keeps: "الات" is on its way to "الاتصال",
+        // indexed as "اتصال".
+        if let Some(rest) = crate::index::ARABIC_ARTICLES
             .iter()
             .find_map(|article| word.strip_prefix(article))
             .filter(|rest| rest.chars().count() >= 2)
@@ -169,7 +175,7 @@ fn word_query(
     Ok(with_forms(word, forms, field, record))
 }
 
-/// `word`, ranked first, or any of `forms`.
+/// `word`, ranked first, or any of `forms` other than it.
 fn with_forms(
     word: &str,
     mut forms: Vec<String>,
@@ -194,8 +200,9 @@ fn with_forms(
     Box::new(BooleanQuery::new(clauses))
 }
 
-/// The indexed words that begin with `prefix` and end with a rest `keep` accepts, the
-/// most frequent first, within [`MAX_PREFIX_TERMS`] and [`PREFIX_DOC_BUDGET`].
+/// The indexed words that begin with `prefix` and go on with a rest `keep`
+/// accepts, the most frequent first, within [`MAX_PREFIX_TERMS`] and
+/// [`PREFIX_DOC_BUDGET`].
 fn words_beginning(
     searcher: &tantivy::Searcher,
     field: tantivy::schema::Field,
@@ -235,9 +242,16 @@ fn words_beginning(
     Ok(forms)
 }
 
-/// The plural and singular forms of a folded Portuguese, Spanish or English word, by
-/// suffix ("acao", "acoes"): Snowball stemming joins no such pair and merges "casa"
-/// with "caso". A form needs four letters, or "tres" would give "tre" and "pais" "pai".
+/// The plural and singular forms of a folded Portuguese, Spanish or English
+/// word, by suffix: "acao" ↔ "acoes", "responsavel" ↔ "responsaveis",
+/// "imagem" ↔ "imagens", "flor" ↔ "flores", "relatorio" ↔ "relatorios".
+///
+/// Snowball stemming does not fit folded words: it joins none of the
+/// -ões/-ais/-eis/-ns plurals to their singulars and merges "casa" with
+/// "caso", "casado" and "case". These rules join such pairs in both
+/// directions. A form counts only if it has four
+/// letters or more (against "tres" → "tre", "pais" → "pai"), and it ranks below
+/// the word as typed.
 fn inflections(word: &str) -> Vec<String> {
     const PLURAL_TO_SINGULAR: &[(&str, &[&str])] = &[
         ("oes", &["ao"]),
@@ -293,7 +307,8 @@ fn inflections(word: &str) -> Vec<String> {
     forms
 }
 
-/// Russian and Ukrainian noun, adjective and participle endings, folded ("ё" is "е").
+/// Russian and Ukrainian noun, adjective and participle endings, folded ("ё"
+/// is "е"): "квартал", "квартала", "квартале", "кварталами" are one word.
 const SLAVIC_ENDINGS: &[&str] = &[
     "а", "я", "о", "е", "ы", "и", "у", "ю", "ь", "і", "ї", "є", "ом", "ем", "ой", "ей", "ою", "ею",
     "ам", "ям", "ах", "ях", "ов", "ев", "ів", "їв", "ий", "ій", "ия", "ие", "ии", "ию", "ью", "ья",
@@ -302,9 +317,10 @@ const SLAVIC_ENDINGS: &[&str] = &[
     "іми", "ием", "иям", "иях", "ьям", "ьях", "ьев", "иями", "ьями",
 ];
 
-/// The word without the longest of [`SLAVIC_ENDINGS`] that leaves four letters, or the
-/// word itself. A shorter stem joins unrelated words: "сто" (a hundred) would find
-/// "стой" (stop).
+/// The stem of a folded Russian or Ukrainian word: the word without the
+/// longest of [`SLAVIC_ENDINGS`] that leaves four letters or more, or the word
+/// itself ("квартал"). A shorter stem joins unrelated words: "сто" (a
+/// hundred) would find "стой" (stop) and "стою" (I stand).
 fn slavic_stem(word: &str) -> Option<&str> {
     if !word
         .chars()
@@ -321,11 +337,11 @@ fn slavic_stem(word: &str) -> Option<&str> {
     (stem.chars().count() >= 4).then_some(stem)
 }
 
-/// The weight of the word as typed against its other forms.
+/// The word as typed weighs this much more than the words it begins.
 const EXACT_WORD_BOOST: f32 = 2.0;
 
-/// The first byte string after every string that starts with `prefix`; `None` when all
-/// its bytes are 0xFF.
+/// The first byte string after every string starting with `prefix`; `None`
+/// when there is none (all 0xFF).
 fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
     let mut end = prefix.to_vec();
     while let Some(last) = end.pop() {
@@ -337,7 +353,7 @@ fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-/// How many documents hold the words of `q`, up to `cap`, from the postings alone.
+/// How many documents hold `q`'s words, up to `cap`, from the postings alone.
 pub(super) fn count_content(reader: &IndexReader, q: &str, cap: usize) -> Result<usize> {
     let searcher = reader.searcher();
     match content_query(&searcher, q)? {

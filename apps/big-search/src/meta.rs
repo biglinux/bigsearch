@@ -1,60 +1,179 @@
-//! What a file says about itself besides its text, indexed as words of its body: the
-//! tags of audio and video, a picture's dimensions and the person's own tags.
+//! Optional metadata enrichment: content-based file kind plus media/image
+//! metadata, indexed as searchable `body` text (no schema change, no new wire
+//! fields). Every metadata parser is pure safe Rust (`symphonia` is
+//! `#![forbid(unsafe)]`, `file-format`/`imagesize` are pure Rust), so a malicious
+//! media file cannot trigger the C memory-corruption class that forces other
+//! indexers to sandbox gstreamer. The one exception is an extension-less document
+//! found by sniffing: when its source indexes content, its text comes from
+//! [`crate::extract`], which runs `pdftotext` for a PDF. Work is still bounded
+//! (max file size) and runs only in the throttled background pass. Each feature is individually switchable by env so
+//! the daemon can be tuned (and a parser disabled instantly if a CVE lands).
 //!
-//! `symphonia` and `imagesize` are Rust without `unsafe`, so a crafted media file cannot
-//! corrupt memory.
-use crate::extract::ext_of;
-use crate::regular_file::{self, OpenedFile};
-use std::io::{self, Read, Seek, SeekFrom};
+//! Env (all default on; `0`/`false`/`no`/`off` disables):
+//!   BIG_SEARCH_META            master switch
+//!   BIG_SEARCH_META_SNIFF      file-format content sniff for extension-less files
+//!   BIG_SEARCH_META_AUDIO      audio duration + tags (symphonia)
+//!   BIG_SEARCH_META_VIDEO      mkv/webm/mp4 duration (symphonia)
+//!   BIG_SEARCH_META_IMAGE      image dimensions (imagesize)
+//!   BIG_SEARCH_META_MAX_MB     skip metadata parse above this size (default 64)
+use crate::extract::{ext_of, open_regular};
 use std::path::Path;
+use std::sync::OnceLock;
 
-/// Most bytes read of one media file, whatever its size: `symphonia` holds a tag or an
-/// index whole in memory, and `imagesize` looks for the size until the file ends. An
-/// hour of sound has under 1 MiB of them.
-const MAX_HEADER_BYTES: usize = 32 << 20;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Media {
-    /// Audio or video.
-    Stream,
-    Picture,
+/// Per-feature switches + bounds, read once from the environment.
+#[derive(Clone, Copy, Debug)]
+pub struct MetaConfig {
+    pub sniff_type: bool,
+    pub audio: bool,
+    pub video: bool,
+    pub image: bool,
+    pub max_bytes: u64,
+    /// True if any extraction feature is enabled (fast bail).
+    pub any: bool,
 }
 
-/// The formats `symphonia` and `imagesize` read. Another one would be read in search of
-/// a header neither knows.
-fn media_from_ext(ext: &str) -> Option<Media> {
-    Some(match ext {
-        "flac" | "m4a" | "m4b" | "m4v" | "mka" | "mkv" | "mov" | "mp3" | "mp4" | "oga" | "ogg"
-        | "ogv" | "opus" | "spx" | "webm" => Media::Stream,
-        "avif" | "bmp" | "dib" | "exr" | "gif" | "heic" | "heif" | "ico" | "jpe" | "jpeg"
-        | "jpg" | "jxl" | "pam" | "pbm" | "pgm" | "png" | "pnm" | "ppm" | "psd" | "qoi" | "tga"
-        | "tif" | "tiff" | "webp" => Media::Picture,
-        _ => return None,
+impl MetaConfig {
+    fn from_env() -> Self {
+        let on = |key: &str, default: bool| crate::settings::env_bool(key).unwrap_or(default);
+        let master = on("BIG_SEARCH_META", true);
+        let sniff_type = master && on("BIG_SEARCH_META_SNIFF", true);
+        let audio = master && on("BIG_SEARCH_META_AUDIO", true);
+        let video = master && on("BIG_SEARCH_META_VIDEO", true);
+        let image = master && on("BIG_SEARCH_META_IMAGE", true);
+        let max_mb: u64 = std::env::var("BIG_SEARCH_META_MAX_MB")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(64);
+        Self {
+            sniff_type,
+            audio,
+            video,
+            image,
+            max_bytes: max_mb.saturating_mul(1 << 20),
+            any: sniff_type || audio || video || image,
+        }
+    }
+}
+
+/// Process-wide config (env read once).
+pub fn config() -> &'static MetaConfig {
+    static META_CONFIG: OnceLock<MetaConfig> = OnceLock::new();
+    META_CONFIG.get_or_init(MetaConfig::from_env)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Audio,
+    Video,
+    Image,
+    Document,
+    Archive,
+    Other,
+}
+
+fn kind_word(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Audio => "audio",
+        Kind::Video => "video",
+        Kind::Image => "image",
+        Kind::Document => "document",
+        Kind::Archive => "archive",
+        Kind::Other => "file",
+    }
+}
+
+fn kind_from_ext(ext: &str) -> Option<Kind> {
+    const VIDEO_EXTENSIONS: &[&str] = &[
+        "3gp", "asf", "avi", "divx", "f4v", "flv", "m2ts", "m4v", "mkv", "mov", "mp4", "mpeg",
+        "mpg", "mts", "ogv", "ts", "vob", "webm", "wmv",
+    ];
+    const AUDIO_EXTENSIONS: &[&str] = &[
+        "aac", "ac3", "aif", "aiff", "ape", "dts", "flac", "m4a", "mka", "mp3", "oga", "ogg",
+        "opus", "wav", "wma", "wv",
+    ];
+    const IMAGE_EXTENSIONS: &[&str] = &[
+        "avif", "bmp", "dib", "exr", "gif", "heic", "heif", "ico", "jpe", "jpeg", "jpg", "pam",
+        "pbm", "pgm", "png", "pnm", "ppm", "qoi", "svg", "tga", "tif", "tiff", "webp",
+    ];
+    Some(if AUDIO_EXTENSIONS.contains(&ext) {
+        Kind::Audio
+    } else if VIDEO_EXTENSIONS.contains(&ext) {
+        Kind::Video
+    } else if IMAGE_EXTENSIONS.contains(&ext) {
+        Kind::Image
+    } else {
+        return None;
     })
 }
 
-/// Audio, video and pictures, of which only the header is read.
-pub(crate) fn is_media_path(path: &Path) -> bool {
-    ext_of(path).as_deref().and_then(media_from_ext).is_some()
+fn kind_from_mime(mime: &str) -> Kind {
+    let major = mime.split('/').next().unwrap_or("");
+    match major {
+        "audio" => Kind::Audio,
+        "video" => Kind::Video,
+        "image" => Kind::Image,
+        _ if mime == "application/pdf" || mime.starts_with("text/") => Kind::Document,
+        _ if mime.contains("zip") || mime.contains("tar") || mime.contains("compress") => {
+            Kind::Archive
+        }
+        _ => Kind::Other,
+    }
 }
 
-/// Whether the person gave `path` a tag. An error when its attributes cannot be read.
-pub(crate) fn is_tagged(path: &Path) -> io::Result<bool> {
-    Ok(tag_text(path)?.is_some())
+/// Whether the background pass should enrich `path` with metadata: known media/
+/// image extensions, or any extension-less file when sniffing is on (the cheap
+/// path that catches e.g. a PDF saved without a `.pdf` suffix).
+pub fn is_meta_candidate(path: &Path) -> bool {
+    let metadata_config = config();
+    if !metadata_config.any {
+        return false;
+    }
+    // A tagged file is a candidate whatever it is: the tag is the only thing
+    // making it findable, and it lives on the file rather than in it.
+    if !read_tags(path).is_empty() {
+        return true;
+    }
+    match ext_of(path).as_deref() {
+        Some(ext) => matches!(
+            kind_from_ext(ext),
+            Some(Kind::Audio | Kind::Video | Kind::Image)
+        ),
+        None => metadata_config.sniff_type,
+    }
 }
 
-/// The extended attribute desktops store user tags in.
+/// The extended attribute KDE and this desktop store user tags in.
 const TAGS_XATTR: &str = "user.xdg.tags";
-/// Longest attribute read, for a tag list or a source address; a longer one counts as
-/// absent.
+/// Longest extended attribute this reads: a tag list or a source address. A tag
+/// list is a handful of words; anything larger is not one.
 const MAX_XATTR_BYTES: usize = 4 * 1024;
+/// The prefix a tag carries in the index.
+///
+/// Reserved on purpose: indexing the bare word would make a document *about*
+/// holidays match a search for files *tagged* holidays, in both directions.
+pub const TAG_TOKEN_PREFIX: &str = "xdgtag";
 
-/// `None` when the attribute is absent, empty or over [`MAX_XATTR_BYTES`], or when the
-/// filesystem has none.
-pub(crate) fn read_xattr(path: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
+/// The tags on `path`, as the person wrote them.
+#[must_use]
+pub fn read_tags(path: &Path) -> Vec<String> {
+    let Some(raw) = read_xattr(path, TAGS_XATTR) else {
+        return Vec::new();
+    };
+    let Ok(text) = String::from_utf8(raw) else {
+        return Vec::new();
+    };
+    text.split(',')
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// One extended attribute, bounded, or `None` when it is absent or too large.
+pub(crate) fn read_xattr(path: &Path, name: &str) -> Option<Vec<u8>> {
     use std::os::unix::ffi::OsStrExt as _;
-    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
-    let name = std::ffi::CString::new(name)?;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let name = std::ffi::CString::new(name).ok()?;
     let mut buffer = vec![0_u8; MAX_XATTR_BYTES];
     // SAFETY: both strings are NUL-terminated and the buffer is `len` bytes.
     let read = unsafe {
@@ -65,100 +184,121 @@ pub(crate) fn read_xattr(path: &Path, name: &str) -> io::Result<Option<Vec<u8>>>
             buffer.len(),
         )
     };
-    if let Ok(read) = usize::try_from(read) {
-        buffer.truncate(read);
-        return Ok((read > 0).then_some(buffer));
+    if read <= 0 {
+        return None;
     }
-    let error = io::Error::last_os_error();
-    match error.raw_os_error() {
-        Some(libc::ENODATA | libc::ERANGE | libc::ENOTSUP) => Ok(None),
-        _ => Err(error),
+    buffer.truncate(usize::try_from(read).ok()?);
+    Some(buffer)
+}
+
+/// The tags of `path` as the tokens the index stores, or `None` when it has
+/// none.
+#[must_use]
+pub fn tag_text(path: &Path) -> Option<String> {
+    let tags = read_tags(path);
+    if tags.is_empty() {
+        return None;
     }
+    Some(
+        tags.iter()
+            .map(|tag| format!("{TAG_TOKEN_PREFIX}{}", normalize_tag(tag)))
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
 }
 
-/// The person's tags on `path`, which the attribute separates with commas.
-fn tag_text(path: &Path) -> io::Result<Option<String>> {
-    let Some(list) = read_xattr(path, TAGS_XATTR)?.and_then(|list| String::from_utf8(list).ok())
-    else {
-        return Ok(None);
-    };
-    let tags: Vec<&str> = list
-        .split(',')
-        .map(str::trim)
-        .filter(|tag| !tag.is_empty())
-        .collect();
-    Ok((!tags.is_empty()).then(|| tags.join(" ")))
+/// A tag as it is searched: lowercased, and with the separators the tokenizer
+/// would split on removed, so "Imposto 2026" is one token either way.
+#[must_use]
+pub fn normalize_tag(tag: &str) -> String {
+    tag.to_lowercase()
+        .chars()
+        .filter(|character| character.is_alphanumeric())
+        .collect()
 }
 
-/// The person's tags and the media facts of `path`, as words of its body.
-pub(crate) fn metadata_text(path: &Path) -> Option<String> {
-    let mut parts: Vec<String> = tag_text(path).ok().flatten().into_iter().collect();
-    match ext_of(path).as_deref().and_then(media_from_ext) {
-        Some(Media::Stream) => parts.extend(stream_tags(path)),
-        Some(Media::Picture) => parts.extend(picture_size(path)),
-        None => {}
+/// Searchable metadata text for `path` (kind keyword + media/image facts), or
+/// `None` when nothing applies. Indexed into `body`, so `big-search content
+/// <artist|1920x1080|video|…>` finds it.
+///
+/// `with_text`: the source indexes content. It adds the text of a document
+/// found by sniffing; one with an extension [`crate::extract::content`] takes
+/// had its text read there.
+pub fn metadata_text(path: &Path, with_text: bool) -> Option<String> {
+    let metadata_config = config();
+    if !metadata_config.any {
+        return None;
     }
-    // A crafted comment tag can hold megabytes.
-    let mut text = parts.join(" ");
-    text.truncate(text.floor_char_boundary(crate::extract::max_extract_bytes()));
-    (!text.is_empty()).then_some(text)
-}
-
-/// Reads until [`MAX_HEADER_BYTES`] are spent, then fails.
-struct Header {
-    file: OpenedFile,
-    left: usize,
-}
-
-impl Header {
-    fn open(path: &Path) -> Option<Self> {
-        Some(Self {
-            file: regular_file::open(path)?,
-            left: MAX_HEADER_BYTES,
-        })
+    // The tags come first and are kept whatever the file turns out to be: a
+    // tagged file with no readable metadata is still findable by its tag.
+    let tags = tag_text(path);
+    if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) > metadata_config.max_bytes {
+        return tags;
     }
-}
-
-impl Read for Header {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.left == 0 {
-            return Err(io::ErrorKind::FileTooLarge.into());
+    let ext = ext_of(path);
+    let mut kind = ext.as_deref().and_then(kind_from_ext);
+    let mut sniffed_mime: Option<String> = None;
+    if kind.is_none()
+        && metadata_config.sniff_type
+        && let Some(file) = open_regular(path)
+        && let Ok(fmt) = file_format::FileFormat::from_reader(file)
+    {
+        let mime = fmt.media_type();
+        if mime != "application/octet-stream" {
+            kind = Some(kind_from_mime(mime));
+            sniffed_mime = Some(mime.to_string());
         }
-        let wanted = buf.len().min(self.left);
-        let read = self.file.read(&mut buf[..wanted])?;
-        self.left -= read;
-        Ok(read)
     }
-}
-
-impl Seek for Header {
-    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
-        self.file.seek(to)
-    }
-}
-
-impl symphonia::core::io::MediaSource for Header {
-    fn is_seekable(&self) -> bool {
-        true
-    }
-
-    fn byte_len(&self) -> Option<u64> {
-        self.file.size().ok()
-    }
-}
-
-/// The values of the container's text tags; probing reads the header and decodes nothing.
-fn stream_tags(path: &Path) -> Vec<String> {
-    use symphonia::core::formats::FormatOptions;
-    use symphonia::core::formats::probe::Hint;
-    use symphonia::core::io::MediaSourceStream;
-    use symphonia::core::meta::{MetadataOptions, RawValue};
-
-    let mut values = Vec::new();
-    let Some(header) = Header::open(path) else {
-        return values;
+    let Some(kind) = kind else {
+        // No kind, but tags: index those alone.
+        return tags;
     };
-    let mss = MediaSourceStream::new(Box::new(header), Default::default());
+
+    let mut parts: Vec<String> = tags.into_iter().collect();
+    parts.push(kind_word(kind).to_string());
+    match kind {
+        Kind::Audio if metadata_config.audio => parts.extend(media_text(path)),
+        Kind::Video if metadata_config.video => parts.extend(media_text(path)),
+        Kind::Image if metadata_config.image => parts.extend(image_text(path)),
+        // Document found by sniffing → extract its text so it is searchable
+        // like a normally-suffixed file would be.
+        Kind::Document if with_text && !crate::extract::is_content_path(path) => {
+            if let Some(mime) = sniffed_mime.as_deref()
+                && let Some(text) = crate::extract::content_for_mime(path, mime)
+            {
+                parts.push(text);
+            }
+        }
+        _ => {}
+    }
+    if parts.len() == 1 && kind == Kind::Other {
+        return None;
+    }
+    // Container tag values are pushed verbatim, so a crafted comment frame can
+    // be megabytes: cap the output like every `extract::content` path does.
+    let mut text = parts.join(" ");
+    let cap = crate::extract::max_extract_bytes();
+    if text.len() > cap {
+        crate::extract::truncate_to_char_boundary(&mut text, cap);
+    }
+    Some(text)
+}
+
+/// Audio/video facts via symphonia: container tag values (artist/album/title/…)
+/// and duration in seconds. Probing reads the container header only, without
+/// decoding.
+fn media_text(path: &Path) -> Vec<String> {
+    use symphonia::core::formats::probe::Hint;
+    use symphonia::core::formats::{FormatOptions, TrackType};
+    use symphonia::core::io::MediaSourceStream;
+    use symphonia::core::meta::MetadataOptions;
+    use symphonia::core::units::{Duration, Timestamp};
+
+    let mut out = Vec::new();
+    let Some(file) = open_regular(path) else {
+        return out;
+    };
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
     if let Some(ext) = ext_of(path) {
         hint.with_extension(&ext);
@@ -169,46 +309,57 @@ fn stream_tags(path: &Path) -> Vec<String> {
         FormatOptions::default(),
         MetadataOptions::default(),
     ) else {
-        return values;
+        return out;
     };
-    let mut metadata = format_reader.metadata();
-    // A file may carry several sets of tags, each a revision.
-    while let Some(revision) = metadata.current() {
-        let tracks = revision.per_track.iter().map(|track| &track.metadata);
-        for tag in std::iter::once(&revision.media)
-            .chain(tracks)
-            .flat_map(|container| &container.tags)
-        {
-            match &tag.raw.value {
-                RawValue::String(value) => values.push(value.to_string()),
-                RawValue::StringList(list) => values.extend(list.iter().cloned()),
-                // A year or a track number.
-                RawValue::SignedInt(_) | RawValue::UnsignedInt(_) => {
-                    values.push(tag.raw.value.to_string());
-                }
-                // A program's private data, or a flag.
-                _ => {}
+
+    let push_tags = |rev: &symphonia::core::meta::MetadataRevision, out: &mut Vec<String>| {
+        for tag in &rev.media.tags {
+            let value = tag.raw.value.to_string();
+            if !value.is_empty() {
+                out.push(value);
             }
         }
-        if metadata.pop().is_none() {
-            break;
+    };
+    if let Some(rev) = format_reader.metadata().current() {
+        push_tags(rev, &mut out);
+    }
+    let duration_track = format_reader
+        .default_track(TrackType::Audio)
+        .or_else(|| format_reader.default_track(TrackType::Video));
+    if let Some(track) = duration_track
+        && let Some(time_base) = track.time_base
+    {
+        let duration = track
+            .duration
+            .or_else(|| track.num_frames.map(Duration::new));
+        if let Some(seconds) = duration
+            .and_then(|duration| i64::try_from(duration.get()).ok())
+            .and_then(|duration_ticks| time_base.calc_time(Timestamp::new(duration_ticks)))
+            .map(|time| time.as_secs())
+            && seconds > 0
+        {
+            out.push(seconds.to_string());
         }
     }
-    values
+    out
 }
 
-/// The dimensions from the header alone.
-fn picture_size(path: &Path) -> Option<String> {
-    let header = io::BufReader::new(Header::open(path)?);
-    let size = imagesize::reader_size(header).ok()?;
-    Some(format!("{}x{}", size.width, size.height))
+/// Image dimensions via imagesize (header only, no decode).
+fn image_text(path: &Path) -> Vec<String> {
+    let Some(file) = open_regular(path) else {
+        return Vec::new();
+    };
+    match imagesize::reader_size(std::io::BufReader::new(file)) {
+        Ok(size) => vec![format!("{}x{}", size.width, size.height)],
+        Err(_) => Vec::new(),
+    }
 }
 
 #[cfg(test)]
 pub(crate) mod tag_tests {
     use super::*;
 
-    /// Whether the filesystem accepted the attribute.
+    /// Set one extended attribute, reporting whether the filesystem accepted it.
     pub(crate) fn write_xattr(path: &Path, name: &str, value: &[u8]) -> bool {
         use std::os::unix::ffi::OsStrExt as _;
         let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
@@ -230,20 +381,34 @@ pub(crate) mod tag_tests {
         written == 0
     }
 
+    /// A tag is stored under a reserved prefix so a document that merely
+    /// *mentions* the word cannot answer a search for files *tagged* with it.
+    #[test]
+    fn tags_are_indexed_as_reserved_tokens() {
+        assert_eq!(normalize_tag("Imposto 2026"), "imposto2026");
+        assert_eq!(normalize_tag("férias-verão"), "fériasverão");
+        assert_eq!(normalize_tag("  "), "");
+    }
+
     #[test]
     fn desktop_tag_list_is_read() {
         let dir = crate::test_env::scratch_dir("big-search-tags");
         let file = dir.join("tagged.bin");
         std::fs::write(&file, b"contents").expect("write");
-        assert_eq!(tag_text(&file).unwrap(), None);
+        assert!(read_tags(&file).is_empty(), "no attribute, no tags");
+        assert_eq!(tag_text(&file), None);
 
-        // As the desktop writes it: comma-separated, with spaces.
+        // Written the way the desktop writes it: comma separated, with spaces.
         if write_xattr(&file, TAGS_XATTR, "Férias, Imposto 2026,, ".as_bytes()) {
+            assert_eq!(read_tags(&file), ["Férias", "Imposto 2026"]);
             assert_eq!(
-                tag_text(&file).unwrap().as_deref(),
-                Some("Férias Imposto 2026")
+                tag_text(&file).as_deref(),
+                Some("xdgtagférias xdgtagimposto2026")
             );
-            assert_eq!(metadata_text(&file), tag_text(&file).unwrap());
+            assert!(
+                is_meta_candidate(&file),
+                "a tagged file must be indexed whatever its type"
+            );
         }
     }
 }
@@ -252,7 +417,31 @@ pub(crate) mod tag_tests {
 mod tests {
     use super::*;
 
-    /// The signature and an IHDR, all `imagesize` reads.
+    #[test]
+    fn kind_from_ext_maps_media() {
+        assert_eq!(kind_from_ext("mp3"), Some(Kind::Audio));
+        assert_eq!(kind_from_ext("mkv"), Some(Kind::Video));
+        assert_eq!(kind_from_ext("mp4"), Some(Kind::Video));
+        assert_eq!(kind_from_ext("png"), Some(Kind::Image));
+        assert_eq!(kind_from_ext("jpeg"), Some(Kind::Image));
+        assert_eq!(kind_from_ext("txt"), None); // text handled by the content pass
+        assert_eq!(kind_from_ext("pdf"), None); // ditto
+    }
+
+    #[test]
+    fn kind_from_mime_maps_major_type() {
+        assert_eq!(kind_from_mime("audio/mpeg"), Kind::Audio);
+        assert_eq!(kind_from_mime("video/x-matroska"), Kind::Video);
+        assert_eq!(kind_from_mime("image/png"), Kind::Image);
+        assert_eq!(kind_from_mime("application/pdf"), Kind::Document);
+        assert_eq!(kind_from_mime("text/plain"), Kind::Document);
+        assert_eq!(kind_from_mime("application/zip"), Kind::Archive);
+        assert_eq!(kind_from_mime("application/x-spurious"), Kind::Other);
+    }
+
+    /// A minimal PNG (signature + IHDR only) so `imagesize` reads dimensions from
+    /// the header without any decode, which proves the image metadata path end
+    /// to end.
     fn minimal_png(width: u32, height: u32) -> Vec<u8> {
         let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
         png.extend_from_slice(&[0, 0, 0, 13]); // IHDR length
@@ -260,98 +449,59 @@ mod tests {
         png.extend_from_slice(&width.to_be_bytes());
         png.extend_from_slice(&height.to_be_bytes());
         png.extend_from_slice(&[8, 2, 0, 0, 0]); // bit depth, color type, etc.
-        png.extend_from_slice(&[0, 0, 0, 0]); // CRC, which imagesize ignores
+        png.extend_from_slice(&[0, 0, 0, 0]); // CRC placeholder (imagesize ignores it)
         png
     }
 
-    /// An ID3v2.4 tag with `frames`, then silence in 128 kbit/s MPEG-1 Layer III.
-    fn minimal_mp3(frames: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
-        // Seven bits a byte, so no size looks like the start of audio.
-        let size = |bytes: usize| [21, 14, 7, 0].map(|shift| (bytes >> shift) as u8 & 0x7F);
-        let mut tag = Vec::new();
-        for (name, body) in frames {
-            tag.extend_from_slice(*name);
-            tag.extend_from_slice(&size(body.len()));
-            tag.extend_from_slice(&[0, 0]);
-            tag.extend_from_slice(body);
-        }
-        let mut mp3 = b"ID3\x04\x00\x00".to_vec();
-        mp3.extend_from_slice(&size(tag.len()));
-        mp3.append(&mut tag);
-        for _ in 0..8 {
-            let mut frame = [0_u8; 417];
-            frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
-            mp3.extend_from_slice(&frame);
-        }
-        mp3
-    }
-
     #[test]
-    fn media_facts_are_read() {
+    fn image_text_reads_png_dimensions() {
         let dir = crate::test_env::scratch_dir("bsmeta");
-        let song = minimal_mp3(&[
-            (b"TPE1", b"\x03Elis Regina"),
-            (b"PRIV", b"player\0\xDE\xAD\xBE\xEF"),
-            (b"TDRC", b"\x031974"),
-        ]);
-        for (name, bytes, facts) in [
-            ("pic.png", minimal_png(320, 240), Some("320x240")),
-            ("song.mp3", song, Some("Elis Regina 1974")),
-            ("notes.txt", b"Elis Regina".to_vec(), None),
-        ] {
-            let path = dir.join(name);
-            std::fs::write(&path, bytes).unwrap();
-            assert_eq!(metadata_text(&path).as_deref(), facts, "{name}");
-        }
+        let path = dir.join("pic.png");
+        std::fs::write(&path, minimal_png(320, 240)).unwrap();
+        assert_eq!(image_text(&path), vec!["320x240".to_string()]);
+        let _ = std::fs::remove_file(&path);
     }
 
+    /// Guards: bound: the kind word and tags joined to a capped body keep the
+    /// whole text within the extraction cap.
     #[test]
-    fn crafted_tag_is_cut() {
+    fn metadata_text_within_cap() {
         use crate::test_env::{EnvVarGuard, env_lock};
         let _lock = env_lock();
         let _cap = EnvVarGuard::set("BIG_SEARCH_EXTRACT_MAX_MB", "1");
         let dir = crate::test_env::scratch_dir("bsmeta-cap");
-        let path = dir.join("song.mp3");
-        let title = [b"\x03".as_slice(), &b"x".repeat(3 << 19)].concat();
-        std::fs::write(&path, minimal_mp3(&[(b"TIT2", &title)])).unwrap();
-        assert_eq!(metadata_text(&path).map(|text| text.len()), Some(1 << 20));
+        let path = dir.join("script");
+        let mut script = b"#!/bin/sh\n".to_vec();
+        script.extend(b"echo x\n".repeat(300_000));
+        std::fs::write(&path, script).unwrap();
+        let text = metadata_text(&path, true).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(text.starts_with("document #!/bin/sh"), "{}", &text[..40]);
+        assert_eq!(text.len(), 1 << 20);
     }
 
-    /// The size of the file does not count, only what is read of it.
     #[test]
-    fn header_over_limit_unread() {
-        use std::os::unix::fs::FileExt as _;
-        let dir = crate::test_env::scratch_dir("bsmeta-limit");
-        let path = dir.join("pic.jpg");
-        let picture = std::fs::File::create(&path).unwrap();
-        // Each skipped segment costs the reader one buffer, 8 KiB.
-        for (segments, facts) in [(1, Some("320x240")), (MAX_HEADER_BYTES as u64 >> 13, None)] {
-            picture.write_all_at(b"\xFF\xD8", 0).unwrap();
-            for segment in 0..segments {
-                picture
-                    .write_all_at(b"\xFF\xE1\xFF\xFF", 2 + segment * 0x1_0001)
-                    .unwrap();
-            }
-            picture
-                .write_all_at(
-                    b"\xFF\xC0\x00\x11\x08\x00\xF0\x01\x40",
-                    2 + segments * 0x1_0001,
-                )
-                .unwrap();
-            assert_eq!(metadata_text(&path).as_deref(), facts, "{segments}");
+    fn tag_kept_past_size_cap() {
+        let dir = crate::test_env::scratch_dir("bsmeta-large-tagged");
+        let path = dir.join("viagem.mp4");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(config().max_bytes + 1).unwrap();
+        if !tag_tests::write_xattr(&path, TAGS_XATTR, b"ferias") {
+            eprintln!("skipped: no user attributes on this filesystem");
+            return;
         }
+        assert_eq!(metadata_text(&path, true).as_deref(), Some("xdgtagferias"));
+    }
 
-        let path = dir.join("song.mp3");
-        let artist = (b"TPE1", b"\x03Elis Regina".as_slice());
-        let padding = vec![0; MAX_HEADER_BYTES];
-        for (frames, facts) in [
-            (vec![artist], Some("Elis Regina")),
-            (vec![artist, (b"PRIV", &padding)], None),
-        ] {
-            std::fs::write(&path, minimal_mp3(&frames)).unwrap();
-            let file = std::fs::File::options().append(true).open(&path).unwrap();
-            file.set_len(4 * MAX_HEADER_BYTES as u64).unwrap();
-            assert_eq!(metadata_text(&path).as_deref(), facts);
-        }
+    #[test]
+    fn sniffed_document_text_follows_content_policy() {
+        let dir = crate::test_env::scratch_dir("bsmeta-policy");
+        let path = dir.join("notes");
+        std::fs::write(&path, "#!/bin/sh\necho segredo\n").unwrap();
+        let with = metadata_text(&path, true).unwrap_or_default();
+        let without = metadata_text(&path, false).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(with.contains("segredo"), "{with:?}");
+        assert_eq!(without, "document");
     }
 }

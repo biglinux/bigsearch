@@ -1,33 +1,36 @@
-//! The lines a document sets in large type at its opening, which `big-docinfo` weighs
-//! as its title: line heights on page 1 of a PDF (`pdftotext -bbox-layout`), the size
-//! each paragraph and run resolves to through its styles in ODF and docx, the first
-//! slide's title box in a presentation.
+//! The lines a document sets in large type at its opening: what a reader takes
+//! for its title, and what `big-docinfo` weighs as one.
 //!
-//! Markdown and HTML headings need no size and are read by `extract` itself.
-use super::archive::{attributes, open_archive, push_xml_text, zip_entry_bytes};
-use super::office::slide_names;
-use super::pdf;
-use quick_xml::events::{BytesStart, Event};
+//! Every format gives the same answer: runs of consecutive lines in one type
+//! size, keeping those set clearly larger than the body text, largest first.
+//! PDF: line heights on page 1 from `pdftotext -bbox-layout`. ODF and OOXML:
+//! the font size each paragraph and run resolves to through its styles.
+//! Presentations: the first slide's title box. Markdown and HTML: their top
+//! headings, which name their own prominence.
+
 use std::collections::HashMap;
 use std::path::Path;
 
-/// Times the body's size from which a run is prominent.
+use quick_xml::events::{BytesStart, Event};
+
+/// A run counts as prominent when its type is this much larger than the body.
 const PROMINENT: f32 = 1.15;
+/// Prominent runs handed on; a title is among the first few.
 const MAX_RUNS: usize = 8;
-/// How far into an office document type sizes are read.
+/// Paragraphs of an office document read for type sizes: its opening.
 const OPENING_PARAGRAPHS: usize = 40;
-/// Anything longer is body text.
+/// Text kept per run; anything longer is body, not a title.
 const MAX_RUN_CHARS: usize = 300;
 
-/// Largest type first; empty when nothing stands out.
-pub(super) fn prominent_lines(path: &Path, ext: &str) -> Vec<String> {
+/// Prominent lines of `path`, largest type first; empty when nothing stands out.
+pub fn prominent_lines(path: &Path, ext: &str) -> Vec<String> {
     match ext {
         // A PDF title broken over lines is one run; an office paragraph is one already.
-        "pdf" => pdf::first_page_layout(path)
+        "pdf" => crate::extract_pdf::read_pdf_first_page_layout(path)
             .map(|xhtml| ranked(pdf_lines(&xhtml), true))
             .unwrap_or_default(),
-        // An office document's next sizes are its section headings: only the largest is
-        // a title.
+        // Below an office document's largest type come its section headings
+        // ("QUADRO RESUMO", "Introdução"): only the largest is a title there.
         "odt" => ranked(odf_lines(path), false).into_iter().take(1).collect(),
         "docx" => ranked(docx_lines(path), false)
             .into_iter()
@@ -39,9 +42,11 @@ pub(super) fn prominent_lines(path: &Path, ext: &str) -> Vec<String> {
     }
 }
 
-/// Runs of consecutive lines in one size (with `join`; otherwise a run per line) that
-/// are larger than the body, the size carrying the most characters. Empty when three
-/// runs or more share the largest size, the style of section headings.
+/// Runs of consecutive lines in one size (with `join`; otherwise each line is
+/// its own run), kept when set larger than the body, the size that carries
+/// the most characters. A largest size shared by three runs or more marks
+/// section headings, and then nothing is kept. When large type is no small part of the opening
+/// (scanned pages, slides saved as text), no size stands out and none is kept.
 fn ranked(lines: Vec<(String, f32)>, join: bool) -> Vec<String> {
     let same = |a: f32, b: f32| (a - b).abs() <= a.max(b) * 0.03;
     let lines: Vec<(String, f32)> = lines
@@ -75,8 +80,10 @@ fn ranked(lines: Vec<(String, f32)>, join: bool) -> Vec<String> {
         .into_iter()
         .filter(|(_, size)| *size >= body * PROMINENT)
         .collect();
-    // A stable sort: among equal sizes the earlier run stays first.
+    // Stable: among equal sizes the earlier run stays first.
     prominent.sort_by(|a, b| b.1.total_cmp(&a.1));
+    // The largest size set three times or more is the style of section
+    // headings ("OBJETO", "APRESENTAÇÃO", "Introduction", "Results"), not a title.
     let top = prominent.first().map_or(0.0, |(_, size)| *size);
     if prominent
         .iter()
@@ -94,21 +101,23 @@ fn ranked(lines: Vec<(String, f32)>, join: bool) -> Vec<String> {
 }
 
 fn attr(e: &BytesStart<'_>, name: &str) -> Option<String> {
-    attributes(e)
+    crate::extract::attributes(e)
         .find(|a| a.key.as_ref() == name)
         .map(|a| a.value.into_owned())
 }
 
-/// Appends a text event and raises `largest` to `size` when it holds visible text.
+/// Appends a text event to a paragraph; visible text raises the paragraph's
+/// `largest` size to the `size` it is set in.
 fn push_sized_text(event: &Event<'_>, text: &mut String, largest: &mut f32, size: f32) {
     let before = text.len();
-    push_xml_text(event, text);
+    crate::extract::push_xml_text(event, text);
     if text[before..].chars().any(|c| !c.is_whitespace()) {
         *largest = largest.max(size);
     }
 }
 
-/// Keeps a finished paragraph unless it is blank; true once the opening is complete.
+/// Keeps a finished paragraph unless it is blank; `true` once the opening
+/// paragraphs are all collected.
 fn keep_opening(lines: &mut Vec<(String, f32)>, text: String, size: f32) -> bool {
     if !text.trim().is_empty() {
         lines.push((text, size));
@@ -116,8 +125,8 @@ fn keep_opening(lines: &mut Vec<(String, f32)>, text: String, size: f32) -> bool
     lines.len() == OPENING_PARAGRAPHS
 }
 
-/// The lines of page 1 with their heights. A line taller than it is wide runs
-/// vertically (a publisher's stamp in the margin) and is left out.
+/// Lines of page 1 with their heights. A line taller than it is wide runs
+/// vertically (a publisher's stamp up the margin) and is left out.
 fn pdf_lines(xhtml: &[u8]) -> Vec<(String, f32)> {
     let mut reader = quick_xml::Reader::from_reader(xhtml);
     let mut buf = Vec::new();
@@ -142,7 +151,7 @@ fn pdf_lines(xhtml: &[u8]) -> Vec<(String, f32)> {
                 text.push(' ');
             }
             Ok(ev @ (Event::Text(_) | Event::GeneralRef(_))) if in_word => {
-                push_xml_text(ev, &mut text);
+                crate::extract::push_xml_text(ev, &mut text);
             }
             Ok(Event::End(e)) if e.name().as_ref() == "line" => {
                 if let Some((height, width)) = line.take()
@@ -159,7 +168,7 @@ fn pdf_lines(xhtml: &[u8]) -> Vec<(String, f32)> {
     lines
 }
 
-/// Points from an ODF length (`18pt`, `0.5in`, or `130%` of `parent`).
+/// A font size in points from an ODF length ("18pt", "0.5in", "130%" of `parent`).
 fn odf_size(value: &str, parent: f32) -> Option<f32> {
     let number = |suffix: &str| value.strip_suffix(suffix)?.trim().parse::<f32>().ok();
     number("pt")
@@ -170,7 +179,7 @@ fn odf_size(value: &str, parent: f32) -> Option<f32> {
         .or_else(|| number("px").map(|v| v * 0.75))
 }
 
-/// Each style's parent and its own size, still as written: it may be relative.
+/// Named styles: parent and own size (absolute, or relative as a raw value).
 #[derive(Default)]
 struct Styles {
     by_name: HashMap<String, (Option<String>, Option<String>)>,
@@ -178,10 +187,11 @@ struct Styles {
 }
 
 impl Styles {
+    /// The size `name` resolves to, through its parents, down to the default.
     fn size(&self, name: Option<&str>, fallback: f32) -> f32 {
         let base = self.default.unwrap_or(fallback);
-        // A relative size needs its parent's first: walk up, then apply back down. The
-        // cap stops a style that names itself.
+        // Sizes relative to a parent need the parent first: walk up, then apply
+        // back down. Depth-capped against a style that names itself.
         let mut chain = Vec::new();
         let mut current = name.map(str::to_owned);
         while let Some(style) = current.take() {
@@ -202,7 +212,7 @@ impl Styles {
     }
 }
 
-/// Reads `styles.xml`, or the automatic styles in `content.xml`.
+/// ODF styles from one part (`styles.xml`, or the automatic ones in `content.xml`).
 fn read_odf_styles(xml: &[u8], styles: &mut Styles) {
     let mut reader = quick_xml::Reader::from_reader(xml);
     let mut buf = Vec::new();
@@ -249,21 +259,21 @@ fn read_odf_styles(xml: &[u8], styles: &mut Styles) {
     }
 }
 
-/// The opening paragraphs with the largest size any of their text is set in, since a
-/// span may be larger than its paragraph.
+/// Opening paragraphs of an ODF text with the largest size any of their text
+/// is set in (a span may be larger than its paragraph).
 fn odf_lines(path: &Path) -> Vec<(String, f32)> {
     let mut styles = Styles::default();
-    if let Some(xml) = zip_entry_bytes(path, "styles.xml") {
+    if let Some(xml) = crate::extract::zip_entry_bytes(path, "styles.xml") {
         read_odf_styles(&xml, &mut styles);
     }
-    let Some(content) = zip_entry_bytes(path, "content.xml") else {
+    let Some(content) = crate::extract::zip_entry_bytes(path, "content.xml") else {
         return Vec::new();
     };
     read_odf_styles(&content, &mut styles);
     odf_opening_paragraphs(&content, &styles)
 }
 
-/// Annotations are skipped.
+/// The paragraph walk of [`odf_lines`] over `content.xml`; annotations are skipped.
 fn odf_opening_paragraphs(content: &[u8], styles: &Styles) -> Vec<(String, f32)> {
     let mut reader = quick_xml::Reader::from_reader(content);
     let mut buf = Vec::new();
@@ -317,7 +327,7 @@ fn odf_opening_paragraphs(content: &[u8], styles: &Styles) -> Vec<(String, f32)>
     lines
 }
 
-/// A span's size may be relative to the span or paragraph it sits in.
+/// The size a `text:span` sets, relative to the span or paragraph it sits in.
 fn odf_span_size(
     e: &BytesStart<'_>,
     styles: &Styles,
@@ -332,10 +342,10 @@ fn odf_span_size(
         .unwrap_or(12.0)
 }
 
-/// A style id to its `w:basedOn` style and its size in half-points.
+/// A docx style id to its `w:basedOn` style and its size in half-points.
 type DocxStyles = HashMap<String, (Option<String>, Option<f32>)>;
 
-/// The styles, and the document's default size in half-points.
+/// OOXML styles: each style's base and size in half-points; the document default.
 fn read_docx_styles(xml: &[u8]) -> (DocxStyles, f32) {
     let mut reader = quick_xml::Reader::from_reader(xml);
     let mut buf = Vec::new();
@@ -384,19 +394,19 @@ fn read_docx_styles(xml: &[u8]) -> (DocxStyles, f32) {
     (styles, default)
 }
 
-/// The opening paragraphs with the largest size their text is set in: the run's own,
-/// else its style's or the paragraph's.
+/// Opening paragraphs of a docx with the largest size their text is set in:
+/// direct run formatting, else the run's or the paragraph's style.
 fn docx_lines(path: &Path) -> Vec<(String, f32)> {
-    let (styles, default) = zip_entry_bytes(path, "word/styles.xml")
+    let (styles, default) = crate::extract::zip_entry_bytes(path, "word/styles.xml")
         .map(|xml| read_docx_styles(&xml))
         .unwrap_or_else(|| (HashMap::new(), 20.0));
-    let Some(xml) = zip_entry_bytes(path, "word/document.xml") else {
+    let Some(xml) = crate::extract::zip_entry_bytes(path, "word/document.xml") else {
         return Vec::new();
     };
     docx_opening_paragraphs(&xml, &styles, default)
 }
 
-/// In half-points, inherited through at most 16 `w:basedOn` steps.
+/// The size a docx style sets, inherited through at most 16 `w:basedOn` steps.
 fn docx_style_size(styles: &DocxStyles, id: Option<&str>) -> Option<f32> {
     let mut current = id.map(str::to_owned);
     for _ in 0..16 {
@@ -411,7 +421,8 @@ fn docx_style_size(styles: &DocxStyles, id: Option<&str>) -> Option<f32> {
     None
 }
 
-/// Sizes are in half-points until a paragraph is kept.
+/// The paragraph walk of [`docx_lines`] over `word/document.xml`; sizes are in
+/// half-points until a paragraph is kept.
 fn docx_opening_paragraphs(xml: &[u8], styles: &DocxStyles, default: f32) -> Vec<(String, f32)> {
     let mut reader = quick_xml::Reader::from_reader(xml);
     let mut buf = Vec::new();
@@ -433,7 +444,7 @@ fn docx_opening_paragraphs(xml: &[u8], styles: &DocxStyles, default: f32) -> Vec
                 }
             }
             Ok(Event::Start(e)) if e.name().as_ref() == "w:r" => run = None,
-            // The size inside `w:pPr` is the paragraph mark's, not its text's.
+            // The paragraph mark's own size (inside w:pPr) is not its text's.
             Ok(Event::Start(e) | Event::Empty(e)) if !in_ppr && e.name().as_ref() == "w:rStyle" => {
                 run = run.or(docx_style_size(styles, attr(e, "w:val").as_deref()));
             }
@@ -467,10 +478,11 @@ fn docx_opening_paragraphs(xml: &[u8], styles: &DocxStyles, default: f32) -> Vec
     lines
 }
 
+/// The text of the first slide's title placeholder.
 fn pptx_title(path: &Path) -> Option<String> {
-    let zip = open_archive(path)?;
-    let first = slide_names(&zip).into_iter().next()?;
-    let xml = zip_entry_bytes(path, &first)?;
+    let zip = crate::extract::open_archive(path)?;
+    let first = crate::extract::slide_names(&zip).into_iter().next()?;
+    let xml = crate::extract::zip_entry_bytes(path, &first)?;
     let mut reader = quick_xml::Reader::from_reader(xml.as_slice());
     let mut buf = Vec::new();
     let (mut depth, mut shape_start, mut is_title, mut in_text) = (0usize, None, false, false);
@@ -494,7 +506,7 @@ fn pptx_title(path: &Path) -> Option<String> {
                 is_title |= matches!(attr(e, "type").as_deref(), Some("title" | "ctrTitle"));
             }
             Ok(ev @ (Event::Text(_) | Event::GeneralRef(_))) if in_text => {
-                push_xml_text(ev, &mut text)
+                crate::extract::push_xml_text(ev, &mut text)
             }
             Ok(Event::End(e)) => {
                 match e.name().as_ref() {
@@ -517,8 +529,9 @@ fn pptx_title(path: &Path) -> Option<String> {
     }
 }
 
+/// The text of the first page's title frame in an ODF presentation.
 fn odp_title(path: &Path) -> Option<String> {
-    let xml = zip_entry_bytes(path, "content.xml")?;
+    let xml = crate::extract::zip_entry_bytes(path, "content.xml")?;
     let mut reader = quick_xml::Reader::from_reader(xml.as_slice());
     let mut buf = Vec::new();
     let (mut in_title, mut pages) = (false, 0);
@@ -536,7 +549,7 @@ fn odp_title(path: &Path) -> Option<String> {
                 in_title = attr(e, "presentation:class").as_deref() == Some("title");
             }
             Ok(ev @ (Event::Text(_) | Event::GeneralRef(_))) if in_title => {
-                push_xml_text(ev, &mut text)
+                crate::extract::push_xml_text(ev, &mut text)
             }
             Ok(Event::End(e)) if in_title && e.name().as_ref() == "text:p" => text.push(' '),
             Ok(Event::End(e)) if e.name().as_ref() == "draw:frame" && in_title => {
@@ -586,12 +599,14 @@ mod tests {
             ranked(lines, true),
             ["Early mobilization after cardiac surgery and length of hospital stay"]
         );
+        // Section headings in the largest size: no title stands out.
         let sections = ["OBJETO", "APRESENTAÇÃO", "ACOMPANHAMENTO"]
             .iter()
             .map(|h| ((*h).to_owned(), 14.0))
             .chain((0..6).map(|i| (format!("Corpo do plano de trabalho, parágrafo {i}."), 10.0)))
             .collect();
         assert!(ranked(sections, false).is_empty());
+        // One size throughout: nothing stands out.
         assert!(
             ranked(
                 vec![("Ata".to_owned(), 12.0), ("Texto".to_owned(), 12.0)],

@@ -1,15 +1,16 @@
-//! Traditional Chinese characters and their simplified forms, so a search typed in
-//! either script finds text written in the other.
+//! Traditional Chinese characters and their simplified forms, so a search
+//! typed in either script finds text written in the other.
 //!
-//! Generated from ICU 78.3's `Traditional-Simplified` transform, one character at a
-//! time so that no phrase rule applies (CJK Unified Ideographs, extensions A and B):
+//! Generated from ICU 78.3's `Traditional-Simplified` transform, one character
+//! at a time so no phrase rule applies (CJK Unified Ideographs, extensions A
+//! and B):
 //!
 //! ```text
 //! uconv -x Traditional-Simplified  # one character per line
 //! ```
 //!
-//! The transform's one cycle (苎 ↔ 苧) folds to its smallest character, so the mapping is
-//! idempotent.
+//! The transform's one cycle (苎 ↔ 苧) folds to its smallest character, so the
+//! mapping is idempotent.
 //!
 //! `LICENSES/Unicode-3.0.txt` holds the notice the ICU data is under.
 //!
@@ -25,7 +26,7 @@ pub(crate) fn simplified(c: char) -> char {
         .map_or(c, |at| TRADITIONAL[at].1)
 }
 
-/// 3079 pairs, sorted by the traditional character for the binary search.
+/// (3079 pairs, sorted by the traditional character.)
 #[rustfmt::skip]
 static TRADITIONAL: &[(char, char)] = &[
     ('㑳', '㑇'), ('㘚', '㘎'), ('㠏', '㟆'), ('㠣', '𫵷'), ('㥮', '㤘'), ('㩜', '㨫'), ('㩳', '㧐'), ('㼆', '𬎆'),

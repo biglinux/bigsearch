@@ -1,40 +1,58 @@
-//! The two tantivy indexes: names (one document per visible file) and content (`path`
-//! and `body`). This file owns their schemas, how they are opened, recreated and
-//! merged, and the markers kept beside them.
-//!
-//! The terms a field holds are cut in `analysis`; the documents are written by `scan`
-//! and `content`.
-use crate::analysis::{BODY, NGRAM, register_body_tokenizer, register_name_tokenizer};
+//! Tantivy indexes: a compact name index (`path`, `name`, `source`) and a
+//! separate content index (`path`, `body`).
+use crate::catalogue::State;
+use crate::cjk_tokenizer::CjkFriendlyTokenizer;
 use crate::settings::{ContentIndexMode, ResolvedContentIndexMode};
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use tantivy::indexer::IndexWriterOptions;
-use tantivy::postings::TermInfo;
 use tantivy::schema::{
     Field, IndexRecordOption, NumericOptions, Schema, TextFieldIndexing, TextOptions, Value,
 };
+use tantivy::tokenizer::{
+    AsciiFoldingFilter, LowerCaser, RemoveLongFilter, TextAnalyzer, Token, TokenFilter,
+    TokenStream, Tokenizer,
+};
 use tantivy::{Index, IndexWriter, TantivyDocument};
 
-/// The least tantivy accepts.
-const BACKGROUND_WRITER_BYTES: usize = 15 << 20;
-const BULK_WRITER_BYTES: usize = 32 << 20;
-const LOW_MEMORY_BULK_WRITER_BYTES: usize = 16 << 20;
+/// Registered analyzer for the `name` field: `NameGrams` of [`name_text`].
+/// Its name changes with what it emits, so the on-disk schema differs and
+/// the name index rebuilds. A retired name, never to be used again: `name_grams`.
+pub const NGRAM: &str = "name_nfkc";
+/// Registered analyzer for the `body` field: CJK-bigram aware with every CJK
+/// character alone too, word-splitting otherwise, folded like names
+/// ([`ScriptFold`] then ASCII folding). Renamed the same way, and when
+/// extraction changes the text it is handed, so the content index rebuilds
+/// and every file is read again. Names already used, never to
+/// be used again since an index left by an older build would match them:
+/// `body_folded`, `body_nfkc`, `body_text`, `body_words`.
+pub const BODY: &str = "body_readable";
+/// The analyzer content queries go through: [`BODY`] without the single
+/// characters of a CJK run (see [`CjkFriendlyTokenizer`]).
+pub const BODY_QUERY: &str = "body_query";
+const DEFAULT_BACKGROUND_WRITER_MEMORY_MB: usize = 15;
+const DEFAULT_BULK_WRITER_MEMORY_MB: usize = 32;
+const MIN_WRITER_MEMORY_MB: usize = 15;
+const MAX_INDEX_TO_STATE_EXTRA_PERCENT: u64 = 20;
+const MAX_INDEX_TO_STATE_SURPLUS: u64 = 10_000;
+const MIN_REPAIRABLE_NAME_DEFICIT: u64 = 1_000;
 
-/// The posting detail of a new content index. An explicit mode that differs from the
-/// stored one recreates the index at the next open for writing; `auto` keeps what is
-/// stored (see [`reusable_content_schema`]).
-pub(crate) fn content_record_option() -> IndexRecordOption {
+/// Posting detail for a new content index. An explicit mode that differs from
+/// the stored one recreates the content index at the next writer open; `auto`
+/// keeps what is stored (see `reusable_content_schema`).
+pub fn content_record_option() -> IndexRecordOption {
     match crate::settings::resolved_content_index_mode() {
         ResolvedContentIndexMode::Basic => IndexRecordOption::Basic,
         ResolvedContentIndexMode::Freqs => IndexRecordOption::WithFreqs,
     }
 }
 
+/// Build the name schema: `path` (stored identity) + `name` (ngram-indexed for substring).
 fn build_name_schema() -> Schema {
     let mut sb = Schema::builder();
     sb.add_text_field("path", raw_identifier_options(true));
-    // Field norms rank the shorter of two names with the same grams first, which is
-    // most often the one meant: "go" finds "GO.pdf".
+    // Field norms make a shorter name rank above a longer one with the same
+    // grams, which is most often the one meant: "go" -> "GO.pdf" first.
     let name_indexing = TextFieldIndexing::default()
         .set_tokenizer(NGRAM)
         .set_index_option(IndexRecordOption::Basic);
@@ -42,23 +60,28 @@ fn build_name_schema() -> Schema {
         "name",
         TextOptions::default().set_indexing_options(name_indexing),
     );
-    // Kept so that a hit names its device while it is offline.
+    // Source/device display name (stored, untokenised) so a hit can report which
+    // device it lives on, kept even when that device is offline.
     sb.add_text_field("source", TextOptions::default().set_stored());
-    // Every folder above the file, and its lowercase extension, one exact term each:
-    // "under this folder" and "only this extension" are single posting lists.
+    // Every folder above the file and its lowercase extension, one exact term
+    // each, so "under DIR" and "ext only" filters are single posting lists.
     sb.add_text_field("dir", raw_identifier_options(false));
     sb.add_text_field("ext", raw_identifier_options(false));
-    // The media type, then its `major/*` group: "every video" is one term.
+    // The media type (see `mime`), then its `major/*` group: "every video" is
+    // one term, extension or not. Stored for the hits to carry.
     sb.add_text_field("mime", raw_identifier_options(true));
-    // The whole name without its extension (`analysis::stem_key`), so the exact name
-    // ranks first even when only a page of candidates is read.
+    // The whole name without its extension, folded, as one term (see
+    // `stem_key`): the exact name ranks first even when only a page of
+    // candidates is read.
     sb.add_text_field("stem", raw_identifier_options(false));
-    // For ranking recent files first among equal matches. The day and not the second: a
-    // file saved again the same day keeps its name document (`scan::name_doc_stale`).
+    // The day the file last changed, for ranking recent files first among
+    // equal matches. A day and not the second, so saving a file again the same
+    // day leaves its name document alone (see `scan::name_doc_stale`).
     sb.add_u64_field("mtime_day", NumericOptions::default().set_fast());
     sb.build()
 }
 
+/// Build the content schema: `path` identity + full-text `body`.
 fn build_content_schema() -> Schema {
     build_content_schema_for(content_record_option())
 }
@@ -89,6 +112,240 @@ fn raw_identifier_options(stored: bool) -> TextOptions {
     }
 }
 
+/// Register the name analyzer: plain grams, because [`name_text`] already
+/// folded the text. Folding after cutting the grams changed their length
+/// ("ß" -> "ss") and broke every gram across the letter.
+fn register_name_tokenizer(index: &Index) {
+    index
+        .tokenizers()
+        .register(NGRAM, TextAnalyzer::builder(NameGrams).build());
+}
+
+/// The `name` field's grams: every two- and three-character slice of
+/// [`name_text`], and each character of a space-less script alone, since one
+/// Chinese or Korean character is often a word.
+#[derive(Clone)]
+struct NameGrams;
+
+impl Tokenizer for NameGrams {
+    type TokenStream<'a> = NameGramStream<'a>;
+
+    fn token_stream<'a>(&'a mut self, text: &'a str) -> NameGramStream<'a> {
+        NameGramStream {
+            text,
+            start: 0,
+            length: 0,
+            token: Token {
+                position: 0,
+                ..Token::default()
+            },
+        }
+    }
+}
+
+/// Like tantivy's `NgramTokenizer`, every token is at position 0: the field
+/// keeps no positions.
+struct NameGramStream<'a> {
+    text: &'a str,
+    /// Byte offset of the character the next grams start at.
+    start: usize,
+    /// Characters in the gram last considered at `start`.
+    length: usize,
+    token: Token,
+}
+
+impl TokenStream for NameGramStream<'_> {
+    fn advance(&mut self) -> bool {
+        while let Some(first) = self.text[self.start..].chars().next() {
+            self.length += 1;
+            if self.length == 1 && !crate::cjk_tokenizer::is_unspaced(first) {
+                continue;
+            }
+            if self.length <= 3
+                && let Some((at, last)) =
+                    self.text[self.start..].char_indices().nth(self.length - 1)
+            {
+                let end = self.start + at + last.len_utf8();
+                self.token.offset_from = self.start;
+                self.token.offset_to = end;
+                self.token.text.clear();
+                self.token.text.push_str(&self.text[self.start..end]);
+                return true;
+            }
+            self.start += first.len_utf8();
+            self.length = 0;
+        }
+        false
+    }
+
+    fn token(&self) -> &Token {
+        &self.token
+    }
+
+    fn token_mut(&mut self) -> &mut Token {
+        &mut self.token
+    }
+}
+
+/// The text the `name` field indexes and every name comparison reads: folded
+/// (see [`crate::fold::fold_lower`]), separators as spaces, and a space at
+/// each end. The spaces make the edges of words grams of their own (" go"
+/// exists only where a word starts with "go", "go " only where one ends with
+/// it), so one or two letters find the names that are those letters
+/// ("GO.pdf", "Contrato GO.pdf") instead of every name containing them.
+pub fn name_text(name: &str) -> String {
+    let mut text = String::with_capacity(name.len() + 2);
+    text.push(' ');
+    for word in name_words(name) {
+        text.push_str(&word);
+        text.push(' ');
+    }
+    text
+}
+
+/// The `stem` term of a file name: its words without the extension, folded and
+/// joined by single spaces, what a query for exactly that name joins to.
+pub fn stem_key(name: &str) -> String {
+    let stem = Path::new(name)
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    name_words(&stem).join(" ")
+}
+
+/// The folded words of a name or of a name query, split at separators.
+pub fn name_words(text: &str) -> Vec<String> {
+    crate::fold::fold_lower(text)
+        .split(is_name_separator)
+        .filter(|word| !word.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// What separates the words of a file name: spaces, ASCII punctuation
+/// ("relatorio_final-v2.pdf") and the common dashes, quotes and CJK marks.
+fn is_name_separator(c: char) -> bool {
+    c.is_whitespace()
+        || c.is_ascii_punctuation()
+        || matches!(
+            c,
+            '–' | '—'
+                | '‐'
+                | '·'
+                | '•'
+                | '«'
+                | '»'
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+                | '、'
+                | '。'
+                | '，'
+                | '（'
+                | '）'
+                | '【'
+                | '】'
+                | '「'
+                | '」'
+        )
+}
+
+/// Register the content word analyzers, for the index and for queries.
+fn register_body_tokenizer(index: &Index) {
+    for (name, unigrams) in [(BODY, true), (BODY_QUERY, false)] {
+        index.tokenizers().register(
+            name,
+            TextAnalyzer::builder(CjkFriendlyTokenizer { unigrams })
+                .filter(RemoveLongFilter::limit(40))
+                .filter(LowerCaser)
+                .filter(ScriptFold)
+                .filter(AsciiFoldingFilter)
+                .build(),
+        );
+    }
+}
+
+/// The folding of `fold::fold_script_into` for content words, so a
+/// word is indexed and queried the way names are compared: "отчет" finds
+/// "Отчёт", "αναφορα" "Αναφορά", "احمد" "أحمد", a decomposed accent its
+/// precomposed twin. An Arabic word also loses its article (ال, وال, بال,
+/// كال, فال, لل) when three letters or more remain, so "مبيعات" and
+/// "المبيعات" are one word.
+#[derive(Clone)]
+pub struct ScriptFold;
+
+/// The Arabic article and the prepositions that fuse with it, longest first.
+pub(crate) const ARABIC_ARTICLES: &[&str] = &["وال", "بال", "كال", "فال", "ال", "لل"];
+
+impl TokenFilter for ScriptFold {
+    type Tokenizer<T: Tokenizer> = ScriptFoldFilter<T>;
+
+    fn transform<T: Tokenizer>(self, tokenizer: T) -> Self::Tokenizer<T> {
+        ScriptFoldFilter {
+            tokenizer,
+            buffer: String::new(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct ScriptFoldFilter<T> {
+    tokenizer: T,
+    buffer: String,
+}
+
+impl<T: Tokenizer> Tokenizer for ScriptFoldFilter<T> {
+    type TokenStream<'a> = ScriptFoldStream<'a, T::TokenStream<'a>>;
+
+    fn token_stream<'a>(&'a mut self, text: &'a str) -> Self::TokenStream<'a> {
+        ScriptFoldStream {
+            tail: self.tokenizer.token_stream(text),
+            buffer: &mut self.buffer,
+        }
+    }
+}
+
+pub struct ScriptFoldStream<'a, T> {
+    buffer: &'a mut String,
+    tail: T,
+}
+
+impl<T: TokenStream> TokenStream for ScriptFoldStream<'_, T> {
+    fn advance(&mut self) -> bool {
+        if !self.tail.advance() {
+            return false;
+        }
+        let text = &self.tail.token().text;
+        if text.is_ascii() {
+            return true;
+        }
+        self.buffer.clear();
+        crate::fold::fold_script_into(text, self.buffer);
+        if self
+            .buffer
+            .starts_with(|c: char| ('\u{0600}'..='\u{06FF}').contains(&c))
+            && let Some(rest) = ARABIC_ARTICLES
+                .iter()
+                .find_map(|article| self.buffer.strip_prefix(article))
+                .filter(|rest| rest.chars().count() >= 3)
+        {
+            *self.buffer = rest.to_owned();
+        }
+        std::mem::swap(&mut self.tail.token_mut().text, self.buffer);
+        true
+    }
+
+    fn token(&self) -> &Token {
+        self.tail.token()
+    }
+
+    fn token_mut(&mut self) -> &mut Token {
+        self.tail.token_mut()
+    }
+}
+
+/// Resolved field handles for the name index schema.
 pub struct Fields {
     pub path: Field,
     pub name: Field,
@@ -100,11 +357,17 @@ pub struct Fields {
     pub mtime_day: Field,
 }
 
-pub(crate) struct ContentFields {
+/// Resolved field handles for the content index schema.
+pub struct ContentFields {
     pub path: Field,
     pub body: Field,
 }
 
+/// The name index's field handles, looked up by name in `index`'s schema.
+///
+/// # Errors
+///
+/// Returns an error when the schema lacks a field this build expects.
 pub fn fields(index: &Index) -> Result<Fields> {
     let schema = index.schema();
     Ok(Fields {
@@ -127,35 +390,46 @@ pub(crate) fn content_fields(index: &Index) -> Result<ContentFields> {
     })
 }
 
-/// Opens an existing index for a command that only reads, without ever repairing it:
-/// [`open_or_create`] would delete an index of another schema under the service
-/// that writes it.
+/// Open an existing index without ever repairing it, for commands that only read.
+///
+/// [`open_or_create`] deletes and recreates on a schema mismatch or an unreadable
+/// index. That is right for the daemon, which owns the data, but wrong for a
+/// query: `count`, `list` and the daemonless `search` fallback would silently
+/// wipe the catalogue, and a query racing a daemon that holds the writer lock
+/// but has not yet bound its socket would do it underneath the daemon. A read
+/// command must fail instead.
+///
+/// # Errors
+///
+/// Returns an error when the index is missing or unreadable. An index of
+/// another schema opens without its analyzers.
 pub fn open_read_only(dir: &Path) -> Result<Index> {
     open_read_only_with(dir, crate::nosync_dir::NoFsyncDirectory::open)
 }
 
-/// [`open_read_only`] for searching, mapped for small random reads (see
-/// `NoFsyncDirectory::open_for_queries`). Commands that walk every document keep the
-/// kernel's read-ahead.
+/// [`open_read_only`] for searching: mapped for small random reads (see
+/// `NoFsyncDirectory::open_for_queries`). Commands that walk every document
+/// (`count`, `list`) keep [`open_read_only`] and the kernel's read-ahead.
+///
+/// # Errors
+///
+/// Returns an error when the index is missing or unreadable. An index of
+/// another schema opens without its analyzers.
 pub fn open_for_queries(dir: &Path) -> Result<Index> {
     open_read_only_with(dir, crate::nosync_dir::NoFsyncDirectory::open_for_queries)
 }
 
-/// A reader for answering queries, which read only the few store blocks of their page:
-/// it caches 8 decompressed blocks per segment instead of tantivy's 100.
+/// A reader for answering queries on an index from [`open_for_queries`]: its
+/// cache of decompressed store blocks holds 8 per segment instead of tantivy's
+/// 100. A query reads only the documents of its page, a few blocks.
+///
+/// # Errors
+///
+/// Returns an error when the index cannot be read.
 pub fn query_reader(index: &Index) -> Result<tantivy::IndexReader> {
     Ok(index
         .reader_builder()
         .doc_store_cache_num_blocks(8)
-        .try_into()?)
-}
-
-/// A reader of what `index` holds when called. One that follows later commits keeps a
-/// thread and an inotify watch until the index is closed.
-pub fn fixed_reader(index: &Index) -> Result<tantivy::IndexReader> {
-    Ok(index
-        .reader_builder()
-        .reload_policy(tantivy::ReloadPolicy::Manual)
         .try_into()?)
 }
 
@@ -172,20 +446,20 @@ fn open_read_only_with(
     if index.schema() == build_name_schema() {
         register_name_tokenizer(&index);
     } else if content_record_of(&index.schema()).is_some() {
-        // The stored schema decides: this process may resolve another mode from its own
-        // memory limit than the writer did.
+        // A read-only client must follow the stored schema. Its current RAM,
+        // cgroup or configuration may differ from the writer's profile; that
+        // changes future builds, not how an existing content index is queried.
         register_body_tokenizer(&index);
     }
     Ok(index)
 }
 
-/// Opens the name index, creating it on first use and recreating it when it is damaged
-/// or of another schema.
+/// Open the on-disk index, creating it on first use. Tokenizer is always registered.
 ///
 /// # Errors
 ///
-/// When the directory cannot be created, when the system fails the open, which leaves
-/// the index as it is, or when a damaged index cannot be recreated.
+/// Returns an error when the directory cannot be created or the index cannot be opened or
+/// recreated.
 pub fn open_or_create(dir: &Path) -> Result<Index> {
     let index = open_or_create_with_schema(dir, build_name_schema, |schema| {
         *schema == build_name_schema()
@@ -194,17 +468,22 @@ pub fn open_or_create(dir: &Path) -> Result<Index> {
     Ok(index)
 }
 
-/// [`open_or_create`] for the content index.
+/// Open the on-disk content index, creating it on first use.
+///
+/// # Errors
+///
+/// Returns an error when the directory cannot be created or the index cannot be opened or
+/// recreated.
 pub fn open_content_or_create(dir: &Path) -> Result<Index> {
     let index = open_or_create_with_schema(dir, build_content_schema, reusable_content_schema)?;
     register_body_tokenizer(&index);
     Ok(index)
 }
 
-/// Whether an existing content index of `schema` is kept. In `auto` mode either posting
-/// detail is: the service resolves the mode by its `MemoryHigh` and a shell by the
-/// machine's RAM, so applying it at every open would rebuild the index each time the
-/// two alternate.
+/// Whether an existing content index of `schema` is kept. In `auto` mode either
+/// posting detail is: the memory rule sizes by the caller's limit (the unit's
+/// `MemoryHigh` for the service, the machine's RAM in a shell), so applying it at
+/// every open would rebuild the index each time the two alternate.
 fn reusable_content_schema(schema: &Schema) -> bool {
     match crate::settings::content_index_mode() {
         ContentIndexMode::Auto => content_record_of(schema).is_some(),
@@ -212,15 +491,15 @@ fn reusable_content_schema(schema: &Schema) -> bool {
     }
 }
 
-/// `None` when `schema` is not a content index's.
+/// The posting detail of a content index of `schema`, `None` for any other schema.
 fn content_record_of(schema: &Schema) -> Option<IndexRecordOption> {
     [IndexRecordOption::Basic, IndexRecordOption::WithFreqs]
         .into_iter()
         .find(|record| *schema == build_content_schema_for(*record))
 }
 
-/// The posting detail `index` holds, which in `auto` mode may differ from what the
-/// settings resolve to; `None` when it is not a content index.
+/// The posting detail `index` holds, which in `auto` mode may differ from what
+/// [`content_record_option`] resolves now; `None` when it is no content index.
 pub fn stored_content_mode(index: &Index) -> Option<ResolvedContentIndexMode> {
     content_record_of(&index.schema()).map(|record| {
         if record == IndexRecordOption::Basic {
@@ -231,7 +510,8 @@ pub fn stored_content_mode(index: &Index) -> Option<ResolvedContentIndexMode> {
     })
 }
 
-/// Sets the posting detail without the environment, which other running tests share.
+/// Test fixtures select posting detail explicitly rather than depending on RAM
+/// or mutating process-wide environment while other tests are running.
 #[cfg(test)]
 pub(crate) fn create_content_fixture(dir: &Path, record: IndexRecordOption) -> Result<Index> {
     std::fs::create_dir_all(dir)?;
@@ -255,12 +535,9 @@ fn open_or_create_with_schema(
             );
             recreate(dir, build_schema)
         }
-        Err(error) if is_passing_fault(&error) => {
-            Err(error.context(format!("open the index at {}", dir.display())))
-        }
         Err(error) if is_non_empty_dir(dir) => {
             log::warn!(
-                "damaged index at {}; recreating it: {error:#}",
+                "failed to open index at {}; recreating it: {error:#}",
                 dir.display()
             );
             recreate(dir, build_schema)
@@ -269,30 +546,12 @@ fn open_or_create_with_schema(
     }
 }
 
-/// Whether the system failed the open, which says nothing of the files. Tantivy reports
-/// a truncated or foreign file as an I/O error without a system code. EIO counts as
-/// damage: a block with a wrong checksum gives it at every read, and the service would
-/// never start again.
-fn is_passing_fault(error: &anyhow::Error) -> bool {
-    use tantivy::TantivyError;
-    use tantivy::directory::error::{OpenDirectoryError, OpenReadError};
-    match error.downcast_ref::<TantivyError>() {
-        Some(TantivyError::LockFailure(..) | TantivyError::SystemError(_)) => true,
-        Some(
-            TantivyError::IoError(io_error)
-            | TantivyError::OpenDirectoryError(OpenDirectoryError::IoError { io_error, .. })
-            | TantivyError::OpenReadError(OpenReadError::IoError { io_error, .. }),
-        ) => io_error
-            .raw_os_error()
-            .is_some_and(|code| code != libc::EIO),
-        _ => false,
-    }
-}
-
-/// Opens the index and every segment of it. Writes skip `fsync` (see
-/// [`crate::nosync_dir`]), so a power cut can leave `meta.json` naming segments that
-/// never reached the disk: that has to fail here, where the caller recreates the index,
-/// and not at the first query.
+/// Open the index and prove it is actually readable.
+///
+/// Writes skip `fsync` (see [`crate::nosync_dir`]), so a power cut can leave
+/// `meta.json` naming segments whose bytes never landed. Building a searcher
+/// opens every segment, turning that into an open error the caller recovers
+/// from by recreating the index, instead of a failure on the first query.
 fn open_existing(dir: &Path) -> Result<Index> {
     open_existing_with(dir, crate::nosync_dir::NoFsyncDirectory::open)
 }
@@ -302,7 +561,11 @@ fn open_existing_with(
     directory: fn(&Path) -> tantivy::Result<crate::nosync_dir::NoFsyncDirectory>,
 ) -> Result<Index> {
     let index = Index::open(directory(dir)?)?;
-    fixed_reader(&index).context("open index reader")?;
+    index
+        .reader()
+        .context("open index reader")?
+        .searcher()
+        .segment_readers();
     Ok(index)
 }
 
@@ -321,12 +584,22 @@ fn is_non_empty_dir(dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
-pub(crate) fn recreate_on_disk(dir: &Path) -> Result<Index> {
+/// Deletes the name index in `dir` and creates an empty one.
+///
+/// # Errors
+///
+/// Returns an error when the old index cannot be removed or the new one created.
+pub fn recreate_on_disk(dir: &Path) -> Result<Index> {
     let index = recreate(dir, build_name_schema)?;
     register_name_tokenizer(&index);
     Ok(index)
 }
 
+/// Deletes the content index in `dir` and creates an empty one.
+///
+/// # Errors
+///
+/// Returns an error when the old index cannot be removed or the new one created.
 pub fn recreate_content_on_disk(dir: &Path) -> Result<Index> {
     let index = recreate(dir, build_content_schema)?;
     register_body_tokenizer(&index);
@@ -337,10 +610,15 @@ pub fn is_content_state_synced(dir: &Path) -> bool {
     content_state_sync_marker(dir).exists()
 }
 
+/// Records that the content state matches the content index in `dir`.
+///
+/// # Errors
+///
+/// Returns an error when the marker file cannot be written.
 pub fn mark_content_state_synced(dir: &Path) -> Result<()> {
     let marker = content_state_sync_marker(dir);
     if marker.exists() {
-        return Ok(()); // a pass ends here each time: spare the write
+        return Ok(()); // already marked: avoid a disk write per backfill pass
     }
     std::fs::write(marker, b"1\n")
         .with_context(|| format!("write content sync marker {}", dir.display()))
@@ -350,10 +628,15 @@ fn content_state_sync_marker(dir: &Path) -> std::path::PathBuf {
     dir.join(".content-state-synced")
 }
 
-/// Whether the index was swept for documents without a content row, which costs a walk
-/// of every live document. Only [`crate::content::clear_content_state`] leaves such
-/// documents, and it clears this marker.
-pub(crate) fn is_unreferenced_pruned(dir: &Path) -> bool {
+/// Whether the index has already been swept for documents no state row
+/// references (the sweep walks every live document).
+///
+/// The marker is only trustworthy because exactly one thing creates such
+/// documents ([`crate::content::clear_content_state`], which drops the rows
+/// outside the folders it keeps and leaves the documents behind) and that
+/// function clears this marker. A "done once" flag without that coupling would
+/// suppress the repair precisely when it became necessary again.
+pub fn is_unreferenced_pruned(dir: &Path) -> bool {
     unreferenced_prune_marker(dir).exists()
 }
 
@@ -366,7 +649,9 @@ pub(crate) fn mark_unreferenced_pruned(dir: &Path) -> Result<()> {
         .with_context(|| format!("write unreferenced-prune marker {}", dir.display()))
 }
 
-pub(crate) fn clear_unreferenced_pruned(dir: &Path) {
+/// Called when content state is cleared: the documents it abandons must be
+/// swept again.
+pub fn clear_unreferenced_pruned(dir: &Path) {
     let _ = std::fs::remove_file(unreferenced_prune_marker(dir));
 }
 
@@ -386,87 +671,103 @@ fn recreate(dir: &Path, build_schema: fn() -> Schema) -> Result<Index> {
     create_in(dir, build_schema()).context("recreate index")
 }
 
-/// For the changes the watcher hears, and for the content index.
 pub(crate) fn background_writer(index: &Index) -> Result<IndexWriter<TantivyDocument>> {
-    low_impact_writer(index, BACKGROUND_WRITER_BYTES)
+    low_impact_writer(
+        index,
+        writer_memory_budget_mb(
+            "BIG_SEARCH_BACKGROUND_WRITER_MB",
+            DEFAULT_BACKGROUND_WRITER_MEMORY_MB,
+        ),
+    )
 }
 
-/// With the memory budget of a full walk.
+/// A writer with the memory budget of a full walk.
+///
+/// # Errors
+///
+/// Returns an error when the writer cannot be created, as when another process holds the
+/// index lock.
 pub fn bulk_writer(index: &Index) -> Result<IndexWriter<TantivyDocument>> {
-    let budget = if crate::settings::low_memory_machine() {
-        LOW_MEMORY_BULK_WRITER_BYTES
+    low_impact_writer(
+        index,
+        writer_memory_budget_mb("BIG_SEARCH_BULK_WRITER_MB", DEFAULT_BULK_WRITER_MEMORY_MB),
+    )
+}
+
+/// A writer for the content index, with the background budget.
+///
+/// # Errors
+///
+/// Returns an error when the writer cannot be created, as when another process holds the
+/// index lock.
+pub fn content_writer(index: &Index) -> Result<IndexWriter<TantivyDocument>> {
+    low_impact_writer(
+        index,
+        writer_memory_budget_mb(
+            "BIG_SEARCH_CONTENT_WRITER_MB",
+            DEFAULT_BACKGROUND_WRITER_MEMORY_MB,
+        ),
+    )
+}
+
+fn writer_memory_budget_mb(env_name: &str, default_mb: usize) -> usize {
+    let adaptive_default = if crate::settings::low_memory_machine() {
+        match default_mb {
+            DEFAULT_BULK_WRITER_MEMORY_MB => 16,
+            _ => MIN_WRITER_MEMORY_MB,
+        }
     } else {
-        BULK_WRITER_BYTES
+        default_mb
     };
-    low_impact_writer(index, budget)
+    std::env::var(env_name)
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|megabytes| *megabytes >= MIN_WRITER_MEMORY_MB)
+        .unwrap_or(adaptive_default)
+        .saturating_mul(1 << 20)
 }
 
-/// The indexed paths equal to `path` or below it.
-pub(crate) fn indexed_tree(
-    searcher: &tantivy::Searcher,
-    field: tantivy::schema::Field,
-    path: &str,
-) -> Result<Vec<String>> {
-    let (low, high) = crate::sqlite::subtree_range(path);
-    let mut found = Vec::new();
-    for segment in searcher.segment_readers() {
-        let paths = segment.inverted_index(field)?;
-        // The term of a deleted document stays until a merge.
-        let indexed = |term: &TermInfo| -> Result<bool> {
-            let Some(alive) = segment.alive_bitset() else {
-                return Ok(true);
-            };
-            let documents = paths.read_postings_from_terminfo(term, IndexRecordOption::Basic)?;
-            Ok(documents.doc_freq_given_deletes(alive) > 0)
-        };
-        if let Some(term) = paths.terms().get(path)?
-            && indexed(&term)?
-        {
-            found.push(path.to_owned());
-        }
-        let mut below = paths.terms().range().ge(&low).lt(&high).into_stream()?;
-        while below.advance() {
-            if indexed(below.value())? {
-                found.push(String::from_utf8_lossy(below.key()).into_owned());
-            }
-        }
-    }
-    Ok(found)
-}
-
-/// Deletes every document of either index, or those of the folder `within` and below,
-/// except those of the folders `kept` and below. It includes what `writer` has not
-/// committed, which `delete_all_documents` leaves.
-pub(crate) fn delete_except(
+/// Deletes every document of either index but those of the folders `kept` and
+/// below, including those `writer` has not committed, which its own
+/// `delete_all_documents` leaves.
+///
+/// # Errors
+///
+/// Returns an error when the writer refuses the deletion.
+pub(crate) fn delete_all_except(
     writer: &IndexWriter<TantivyDocument>,
     path: Field,
-    within: Option<&Path>,
     kept: &[PathBuf],
 ) -> Result<()> {
     use std::ops::Bound;
     use tantivy::query::{AllQuery, BooleanQuery, Occur, Query, RangeQuery, TermQuery};
     let term = |text: &str| tantivy::Term::from_field_text(path, text);
-    let in_tree = |folder: &Path| -> Box<dyn Query> {
+    let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![(Occur::Must, Box::new(AllQuery))];
+    for folder in kept {
         let folder = folder.to_string_lossy();
-        let (low, high) = crate::sqlite::subtree_range(&folder);
-        Box::new(BooleanQuery::union(vec![
-            Box::new(TermQuery::new(term(&folder), IndexRecordOption::Basic)),
-            Box::new(RangeQuery::new(
-                Bound::Included(term(&low)),
-                Bound::Excluded(term(&high)),
-            )),
-        ]))
-    };
-    let deleted = within.map_or_else(|| Box::new(AllQuery) as Box<dyn Query>, in_tree);
-    let mut clauses = vec![(Occur::Must, deleted)];
-    clauses.extend(kept.iter().map(|folder| (Occur::MustNot, in_tree(folder))));
+        let itself = TermQuery::new(term(&folder), IndexRecordOption::Basic);
+        clauses.push((Occur::MustNot, Box::new(itself)));
+        // `0` follows `/`: every path that starts with the folder's.
+        let below = RangeQuery::new(
+            Bound::Included(term(&format!("{folder}/"))),
+            Bound::Excluded(term(&format!("{folder}0"))),
+        );
+        clauses.push((Occur::MustNot, Box::new(below)));
+    }
     writer.delete_query(Box::new(BooleanQuery::new(clauses)))?;
     Ok(())
 }
 
-/// Merges every segment into one and closes the writer. `reindex` writes with
-/// [`tantivy::indexer::NoMergePolicy`] and ends here: tantivy's own policy would
-/// rewrite the same documents in each larger merge.
+/// Merges every segment of the writer's index into one, then closes the
+/// writer. `reindex` writes with [`tantivy::indexer::NoMergePolicy`] and ends
+/// here whatever it wrote: tantivy's policy merges the small segments as they
+/// appear and rewrites the same documents again in each larger merge, and one
+/// merge at the end writes them once and leaves the single segment a cold
+/// query reads fastest.
+///
+/// # Errors
+///
+/// Returns an error when the segments cannot be listed or a merge fails.
 pub fn merge_into_one_segment(mut writer: IndexWriter<TantivyDocument>) -> Result<()> {
     let segments = writer.index().searchable_segment_ids()?;
     if segments.len() > 1 {
@@ -486,11 +787,19 @@ fn low_impact_writer(index: &Index, memory_budget: usize) -> Result<IndexWriter<
         .context("open low-impact index writer")
 }
 
-/// Whether to merge every segment into one: when a tenth of the index has changed,
-/// since Tantivy never merges a large segment for its deletes. A new file lands outside
-/// the largest segment, a removed one is a deletion and an edit is both, so the larger
-/// of the two counts each changed file once.
-pub(crate) fn worth_compacting(segments: &[(u32, u32)]) -> bool {
+/// Whether merging every segment into one is worth what it costs, given each
+/// segment's `(documents, deleted)`: when a tenth of the index has changed.
+/// A new file lands outside the largest segment, a removed one is a deletion,
+/// and an edit is both, so the larger of the two counts the changed files,
+/// each once.
+///
+/// One segment answers a cold query with a fraction of the disk reads, and a
+/// merged index is smaller. Deleted documents only leave a segment when it is
+/// merged, and tantivy's merge policy never merges a large segment for its
+/// deletes: the daemon's largest segments carry many dead documents. Each merge
+/// rewrites the whole index, so it waits until a tenth has changed, which keeps
+/// merge writes a small share of what the edits themselves write.
+pub fn worth_compacting(segments: &[(u32, u32)]) -> bool {
     let total: u64 = segments.iter().map(|&(docs, _)| u64::from(docs)).sum();
     let Some(&(largest, _)) = segments.iter().max_by_key(|&&(docs, _)| docs) else {
         return false;
@@ -508,14 +817,15 @@ pub fn document_count(reader: &tantivy::IndexReader) -> u64 {
     reader.searcher().num_docs()
 }
 
-/// Visits the `path` of every live document of either index, so it cannot use
-/// [`fields`].
+/// Visit the `path` of every live document. Resolves the field by name rather
+/// than through [`fields`] so it serves the content index too: that schema has
+/// no `name`/`source`, and the orphan sweep has to walk it.
 pub(crate) fn for_each_indexed_path(
     index: &Index,
     mut visit: impl FnMut(&Path) -> Result<()>,
 ) -> Result<()> {
     let path_field = index.schema().get_field("path").context("field path")?;
-    let searcher = fixed_reader(index)?.searcher();
+    let searcher = index.reader()?.searcher();
     for segment in searcher.segment_readers() {
         let store = segment.get_store_reader(0)?;
         for doc in store.iter::<TantivyDocument>(segment.alive_bitset()) {
@@ -527,6 +837,63 @@ pub(crate) fn for_each_indexed_path(
         }
     }
     Ok(())
+}
+
+pub fn max_repairable_name_deficit(cached_paths: u64) -> u64 {
+    cached_paths
+        .saturating_div(100)
+        .max(MIN_REPAIRABLE_NAME_DEFICIT)
+}
+
+/// Adds back the name documents of catalogued paths the index lost, and
+/// returns how many.
+///
+/// # Errors
+///
+/// Returns an error when the index or the catalogue cannot be read or written.
+pub fn repair_deflated_against_state(index: &Index, state: &mut State) -> Result<u64> {
+    let f = fields(index)?;
+    state.begin_scan()?;
+    for_each_indexed_path(index, |path| state.mark_seen(path, None))?;
+
+    let mut writer = bulk_writer(index)?;
+    let mut repaired = 0u64;
+    let mut after: Option<String> = None;
+    loop {
+        let missing = state.unseen_paths_after(after.as_deref(), 2048)?;
+        if missing.is_empty() {
+            break;
+        }
+        after = missing
+            .last()
+            .map(|path| path.to_string_lossy().into_owned());
+        for path in missing {
+            crate::scan::add_name_only(&writer, &f, &path, None)?;
+            repaired = repaired.saturating_add(1);
+        }
+    }
+    writer.commit().context("commit repaired name index")?;
+    Ok(repaired)
+}
+
+pub fn is_inflated_document_count(indexed_documents: u64, cached_paths: u64) -> bool {
+    if cached_paths == 0 {
+        return indexed_documents > 0;
+    }
+    let allowed_surplus = cached_paths
+        .saturating_mul(MAX_INDEX_TO_STATE_EXTRA_PERCENT)
+        .saturating_div(100)
+        .max(MAX_INDEX_TO_STATE_SURPLUS);
+    indexed_documents > cached_paths.saturating_add(allowed_surplus)
+}
+
+pub fn is_deflated_document_count(indexed_documents: u64, cached_paths: u64) -> bool {
+    cached_paths > indexed_documents
+}
+
+pub fn is_divergent_document_count(indexed_documents: u64, cached_paths: u64) -> bool {
+    is_inflated_document_count(indexed_documents, cached_paths)
+        || is_deflated_document_count(indexed_documents, cached_paths)
 }
 
 #[cfg(test)]
