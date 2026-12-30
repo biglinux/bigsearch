@@ -70,4 +70,4 @@ Atenciosamente,
 
 Eduardo Kremer Bittencourt
 Executivo de Contas - Luminar Sistemas Ltda
-(48) 3028-7750 | eduardo.kremer@luminarsistemas.com.br (fictício)
+(48) 3028-7750 | eduardo.kremer@luminarsistemas.example (fictício)

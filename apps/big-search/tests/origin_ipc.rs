@@ -1,5 +1,5 @@
-//! Origin/provenance IPC contract: apps can register a file origin and later ask
-//! for it directly or as an opt-in query enrichment.
+//! Where a file came from, over the socket: a client records it, then asks for it
+//! alone or with the hits of a query.
 #![cfg(not(miri))]
 #![expect(
     clippy::unwrap_used,
@@ -14,124 +14,53 @@
 mod daemon;
 mod scratch;
 
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
+use daemon::{Sandbox, ask, path_cmd, send_daemon_request};
 use std::path::Path;
-use std::process::{Child, Command};
-use std::thread::sleep;
-use std::time::{Duration, Instant};
-
-struct KillOnDrop(Child);
-
-impl Drop for KillOnDrop {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn env_cmd(args: &[&str], home: &Path, xdg_storage_home: &Path, run: &Path) -> Command {
-    let mut command = daemon::env_cmd(args, home, xdg_storage_home, run);
-    command.env("BIG_SEARCH_ORIGIN_WATCH", "0");
-    command
-}
-
-fn send_daemon_request(sock: &Path, json: &str) -> String {
-    let mut stream = UnixStream::connect(sock).expect("connect daemon");
-    stream.write_all(json.as_bytes()).unwrap();
-    stream.write_all(b"\n").unwrap();
-    let mut line = String::new();
-    BufReader::new(&stream).read_line(&mut line).unwrap();
-    line
-}
-
-fn wait_socket(sock: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if sock.exists() {
-            return;
-        }
-        sleep(Duration::from_millis(50));
-    }
-    panic!("daemon never bound socket");
-}
-
-fn run_stdout(args: &[&str], home: &Path, xdg_storage_home: &Path, run: &Path) -> String {
-    let output = env_cmd(args, home, xdg_storage_home, run)
-        .output()
-        .expect("spawn cli");
-    assert!(
-        output.status.success(),
-        "args {args:?} failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).unwrap()
-}
-
-fn reindex(home: &Path, xdg_storage_home: &Path, run: &Path) {
-    assert!(
-        env_cmd(
-            &["reindex", home.to_str().unwrap()],
-            home,
-            xdg_storage_home,
-            run
-        )
-        .status()
-        .unwrap()
-        .success()
-    );
-}
-
-/// Start the daemon and return once it listens on `sock`.
-fn serve(home: &Path, xdg_storage_home: &Path, run: &Path, sock: &Path) -> KillOnDrop {
-    let daemon = KillOnDrop(
-        env_cmd(&["daemon"], home, xdg_storage_home, run)
-            .spawn()
-            .unwrap(),
-    );
-    wait_socket(sock);
-    daemon
-}
+use std::time::Duration;
 
 #[test]
 fn register_created_then_query_origin() {
-    let base = scratch::scratch_dir("bs-origin-ipc");
-    let home = base.join("home");
-    let xdg_storage_home = base.join("data");
-    let run = base.join("run");
-    std::fs::create_dir_all(home.join("docs")).unwrap();
-    std::fs::create_dir_all(&run).unwrap();
-    let note = home.join("docs/note.txt");
+    let sandbox = Sandbox::new("bs-origin-ipc");
+    let note = sandbox.docs.join("note.txt");
     std::fs::write(&note, "remember this").unwrap();
     let note_path = note.to_string_lossy();
 
-    reindex(&home, &xdg_storage_home, &run);
-
-    let sock = run.join("biglinux/indexd.sock");
-    let _daemon = serve(&home, &xdg_storage_home, &run, &sock);
+    sandbox.reindex();
+    let _daemon = sandbox.start();
 
     let register = format!(
         r#"{{"v":2,"cmd":"register_created","path":"{}","app_id":"big-text-editor"}}"#,
         note_path
     );
-    assert!(send_daemon_request(&sock, &register).contains(r#""kind":"ok""#));
-    // A path no source holds is no file of this index, nor one reached
-    // through a symlink inside a source: the origin store refuses both.
-    let outside = base.join("elsewhere/note.txt");
-    std::fs::create_dir_all(base.join("elsewhere")).unwrap();
+    assert!(send_daemon_request(&sandbox.sock, &register).contains(r#""kind":"ok""#));
+    // No source holds the first path, and the second leads out through a link.
+    let outside = sandbox.base.join("elsewhere/note.txt");
+    std::fs::create_dir_all(sandbox.base.join("elsewhere")).unwrap();
     std::fs::write(&outside, "elsewhere").unwrap();
-    std::os::unix::fs::symlink(base.join("elsewhere"), home.join("docs/link")).unwrap();
-    for asked in [outside, home.join("docs/link/note.txt")] {
-        let refused = format!(
-            r#"{{"v":2,"cmd":"register_created","path":"{}"}}"#,
-            asked.to_string_lossy()
-        );
-        let reply = send_daemon_request(&sock, &refused);
-        assert!(reply.contains(r#""kind":"error""#), "{reply}");
+    std::os::unix::fs::symlink(sandbox.base.join("elsewhere"), sandbox.docs.join("link")).unwrap();
+    let through_link = sandbox.docs.join("link/note.txt");
+    let climbing = sandbox.docs.join("../docs/note.txt");
+    for asked in [outside.as_path(), &through_link, &climbing] {
+        let reply = ask(&sandbox.sock, &path_cmd("register_created", asked));
+        assert_eq!(reply["code"], "outside_sources", "{reply}");
     }
 
+    // The same file by a name outside every source: its origin is not told, since
+    // the daemon does not look at the file.
+    std::fs::hard_link(&note, sandbox.base.join("elsewhere/twin.txt")).unwrap();
+    let twin = sandbox.base.join("elsewhere/twin.txt");
+    let reply = ask(&sandbox.sock, &path_cmd("origin", &twin));
+    assert_eq!(reply["origin"], serde_json::Value::Null, "{reply}");
+    let reply = ask(&sandbox.sock, &path_cmd("origin", &climbing));
+    assert_eq!(reply["code"], "outside_sources", "{reply}");
+    // Nor does a move from that name take the origin of the file inside.
+    let arrived = sandbox.docs.join("arrived.txt");
+    std::fs::write(&arrived, "another file").unwrap();
+    let moved = serde_json::json!({"v": 2, "cmd": "register_move", "src": twin, "dst": arrived});
+    assert_eq!(ask(&sandbox.sock, &moved)["kind"], "ok");
+
     let origin = format!(r#"{{"v":2,"cmd":"origin","path":"{}"}}"#, note_path);
-    let origin_reply = send_daemon_request(&sock, &origin);
+    let origin_reply = send_daemon_request(&sandbox.sock, &origin);
     assert!(
         origin_reply.contains(r#""kind":"origin""#),
         "{origin_reply}"
@@ -146,7 +75,7 @@ fn register_created_then_query_origin() {
     );
 
     let query = r#"{"v":2,"cmd":"query","q":"note","mode":"name","include_origin":true,"page":{"limit":5}}"#;
-    let query_reply = send_daemon_request(&sock, query);
+    let query_reply = send_daemon_request(&sandbox.sock, query);
     assert!(query_reply.contains(r#""kind":"query""#), "{query_reply}");
     assert!(query_reply.contains(r#""origin""#), "{query_reply}");
     assert!(query_reply.contains(r#""app_created""#), "{query_reply}");
@@ -154,47 +83,36 @@ fn register_created_then_query_origin() {
 
 #[test]
 fn cli_exposes_origin_commands() {
-    let base = scratch::scratch_dir("bs-origin-cli");
-    let home = base.join("home");
-    let xdg_storage_home = base.join("data");
-    let run = base.join("run");
-    std::fs::create_dir_all(home.join("docs")).unwrap();
-    std::fs::create_dir_all(&run).unwrap();
-    let note = home.join("docs/note.txt");
+    let sandbox = Sandbox::new("bs-origin-cli");
+    let note = sandbox.docs.join("note.txt");
     std::fs::write(&note, "remember this").unwrap();
     let note_path = note.to_str().unwrap();
 
-    reindex(&home, &xdg_storage_home, &run);
+    sandbox.reindex();
+    let _daemon = sandbox.start();
 
-    let sock = run.join("biglinux/indexd.sock");
-    let _daemon = serve(&home, &xdg_storage_home, &run, &sock);
-
-    let created = run_stdout(
-        &["register-created", note_path, "big-text-editor"],
-        &home,
-        &xdg_storage_home,
-        &run,
-    );
+    let created = sandbox.stdout_of(&["register-created", note_path, "big-text-editor"]);
     assert_eq!(created.trim(), "ok");
 
-    let origin = run_stdout(&["origin", note_path], &home, &xdg_storage_home, &run);
+    let origin = sandbox.stdout_of(&["origin", note_path]);
     assert!(origin.contains("kind: app_created"), "{origin}");
     assert!(origin.contains("label: Created by Text Editor"), "{origin}");
     assert!(origin.contains("source_app: big-text-editor"), "{origin}");
 
     // Read against the caller's folder, not the daemon's.
-    let relative = daemon::env_cmd(&["origin", "note.txt"], &home, &xdg_storage_home, &run)
-        .current_dir(home.join("docs"))
+    let relative = sandbox
+        .command(&["origin", "note.txt"])
+        .current_dir(&sandbox.docs)
         .output()
         .unwrap();
     let relative = String::from_utf8_lossy(&relative.stdout);
     assert!(relative.contains("kind: app_created"), "{relative}");
 
-    let query = run_stdout(&["--origin", "note"], &home, &xdg_storage_home, &run);
+    let query = sandbox.stdout_of(&["--origin", "note"]);
     assert!(query.contains("note.txt"), "{query}");
     assert!(query.contains("origin: Created by Text Editor"), "{query}");
 
-    let capabilities = run_stdout(&["capabilities"], &home, &xdg_storage_home, &run);
+    let capabilities = sandbox.stdout_of(&["capabilities"]);
     assert!(capabilities.contains("file_origin"), "{capabilities}");
     assert!(
         capabilities.contains("file_origin_register"),
@@ -202,19 +120,19 @@ fn cli_exposes_origin_commands() {
     );
 }
 
-/// A move keeps where the file came from, whatever is recorded at the name it
-/// takes, also after a rename nobody registered.
 #[test]
 fn registered_move_keeps_download_origin() {
-    let base = scratch::scratch_dir("bs-origin-move");
-    let (home, data, run) = (base.join("home"), base.join("data"), base.join("run"));
-    let docs = home.join("docs");
-    std::fs::create_dir_all(&docs).unwrap();
-    std::fs::create_dir_all(&run).unwrap();
-    let sock = run.join("biglinux/indexd.sock");
-    let _daemon = serve(&home, &data, &run, &sock);
+    let sandbox = Sandbox::new("bs-origin-move");
+    let Sandbox {
+        home,
+        docs,
+        data,
+        sock,
+        ..
+    } = &sandbox;
+    let _daemon = sandbox.start();
     let request = |cmd: &str, fields: &str| {
-        send_daemon_request(&sock, &format!(r#"{{"v":2,"cmd":"{cmd}",{fields}}}"#))
+        send_daemon_request(sock, &format!(r#"{{"v":2,"cmd":"{cmd}",{fields}}}"#))
     };
     let origin = |path: &Path| request("origin", &format!(r#""path":"{}""#, path.display()));
     let register_move = |src: &Path, dst: &Path| {
@@ -240,7 +158,7 @@ fn registered_move_keeps_download_origin() {
         copied.display()
     );
     request("register_copy", &fields);
-    // As a download is recorded, which replaces no record of another kind.
+    // No request records a download, so the store is told it is one.
     let changed = rusqlite::Connection::open(data.join("big-search/origin.sqlite"))
         .unwrap()
         .execute(
@@ -265,17 +183,20 @@ fn registered_move_keeps_download_origin() {
     assert!(origin(&last).contains("web_download"), "{}", origin(&last));
 }
 
-/// Guards: privacy: what is recorded of where a file came from goes with the
-/// file: a new file under a deleted one's name has no origin, and a renamed
-/// file takes its own along. A save that deletes the original first keeps it.
+/// A new file under a deleted one's name must not show where the other came from.
 #[test]
 fn origin_leaves_with_its_file() {
-    let base = scratch::scratch_dir("bs-origin-departures");
-    let (home, data, run) = (base.join("home"), base.join("data"), base.join("run"));
-    let docs = home.join("docs");
+    let sandbox = Sandbox::new("bs-origin-departures");
+    let Sandbox {
+        base,
+        home,
+        docs,
+        data,
+        sock,
+        ..
+    } = &sandbox;
     std::fs::create_dir_all(docs.join("folder")).unwrap();
     std::fs::create_dir_all(docs.join("moved")).unwrap();
-    std::fs::create_dir_all(&run).unwrap();
     let names = [
         "deleted.zip",
         "saved.zip",
@@ -287,32 +208,19 @@ fn origin_leaves_with_its_file() {
     for name in names {
         std::fs::write(docs.join(name), name).unwrap();
     }
-    reindex(&home, &data, &run);
-    let sock = run.join("biglinux/indexd.sock");
-    let _daemon = KillOnDrop(
-        daemon::env_cmd(&["daemon"], &home, &data, &run)
-            .env("BIG_SEARCH_ORIGIN_WATCH", "1")
-            .spawn()
-            .unwrap(),
-    );
-    wait_socket(&sock);
-    let ask = |command: &str, name: &str| {
-        let path = docs.join(name);
-        send_daemon_request(
-            &sock,
-            &format!(r#"{{"v":2,"cmd":"{command}","path":"{}"}}"#, path.display()),
-        )
-    };
-    let has_origin = |name: &str| ask("origin", name).contains("app_created");
-    // The watches are placed once a change is indexed.
+    sandbox.reindex();
+    let _daemon = sandbox.start();
+    let answer = |command: &str, name: &str| ask(sock, &path_cmd(command, &docs.join(name)));
+    let has_origin = |name: &str| answer("origin", name)["origin"]["kind"] == "app_created";
+    // The watches are in place once a change is indexed.
     std::fs::write(docs.join("watched.zip"), "").unwrap();
     assert!(daemon::settles(|| {
-        !daemon::query_paths(&sock, "name", "watched", &home)
+        !daemon::query_paths(sock, "name", "watched", home)
             .1
             .is_empty()
     }));
     for name in names {
-        assert!(ask("register_created", name).contains(r#""kind":"ok""#));
+        assert_eq!(answer("register_created", name)["kind"], "ok");
         assert!(has_origin(name), "{name}");
     }
 

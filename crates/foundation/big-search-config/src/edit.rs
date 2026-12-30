@@ -4,15 +4,17 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::{Preset, SourceEntry, home_dir, parse, path};
+use crate::{
+    Defaults, Preset, SourceEntry, apply_preset_in_memory, home_dir, parse, path, text_at,
+};
 
-/// Write one preset's whole set of values.
+/// Writes the values of one preset into `[defaults]`.
 ///
 /// # Errors
 ///
 /// When the file cannot be written.
 pub fn apply_preset(preset: Preset) -> io::Result<()> {
-    let values = preset.values();
+    let values = preset_values(preset);
     let pairs: Vec<(&str, &str)> = values
         .iter()
         .map(|(key, literal)| (*key, literal.as_str()))
@@ -20,10 +22,32 @@ pub fn apply_preset(preset: Preset) -> io::Result<()> {
     set_defaults(&pairs)
 }
 
-/// Set keys in `[defaults]`, leaving the rest of the file as it was.
-///
-/// `literal` is written as it stands, so a string value has to arrive quoted;
-/// [`string_literal`] does that.
+/// The keys [`apply_preset_in_memory`] sets for `preset`, as the file writes them.
+pub(crate) fn preset_values(preset: Preset) -> Vec<(&'static str, String)> {
+    let mut defaults = Defaults::default();
+    apply_preset_in_memory(&mut defaults, preset);
+    let mode = string_literal(defaults.content_index_mode.as_str());
+    let mut values = vec![
+        ("names_only", defaults.names_only.to_string()),
+        ("content", defaults.content.to_string()),
+        ("metadata", defaults.metadata.to_string()),
+        ("content_index_mode", mode),
+        ("extract_max_mb", defaults.extract_max_mb.to_string()),
+    ];
+    if preset != Preset::NamesOnly {
+        values.extend([
+            ("text_max_mb", defaults.text_max_mb.to_string()),
+            ("office_max_mb", defaults.office_max_mb.to_string()),
+            ("pdf_max_mb", defaults.pdf_max_mb.to_string()),
+            ("pdf_timeout_secs", defaults.pdf_timeout_secs.to_string()),
+        ]);
+    }
+    values
+}
+
+/// Sets keys in `[defaults]`, leaving the rest of the file as it was. A value is
+/// written as it stands, so a string has to arrive quoted, as [`string_literal`] writes
+/// it.
 ///
 /// # Errors
 ///
@@ -32,8 +56,7 @@ pub fn set_defaults(values: &[(&str, &str)]) -> io::Result<()> {
     edit(|lines| set_table_values(lines, "[defaults]", values))
 }
 
-/// Set keys in `[origin]`, the block that says what may be remembered about
-/// where files came from.
+/// Sets keys in `[origin]`, as [`set_defaults`] does.
 ///
 /// # Errors
 ///
@@ -42,8 +65,7 @@ pub fn set_origin(values: &[(&str, &str)]) -> io::Result<()> {
     edit(|lines| set_table_values(lines, "[origin]", values))
 }
 
-/// Set keys in `[history]`, the block that says whether earlier versions of
-/// documents are kept.
+/// Sets keys in `[history]`, as [`set_defaults`] does.
 ///
 /// # Errors
 ///
@@ -52,21 +74,21 @@ pub fn set_history(values: &[(&str, &str)]) -> io::Result<()> {
     edit(|lines| set_table_values(lines, "[history]", values))
 }
 
-/// Add a folder to the catalogue.
+/// Adds a folder to index. One the file already lists is left as it is.
 ///
-/// Adding the first one also writes the home folder, because a file with no
-/// folders in it means "my home folder", and adding an external disk must not
-/// take the person's own files out of the search.
+/// The first one added also writes the home folder: a file that lists none means home,
+/// which would otherwise leave the search.
 ///
 /// # Errors
 ///
 /// When the file cannot be read or written.
 pub fn add_source(source: &SourceEntry) -> io::Result<()> {
-    edit(|lines| add_source_to(lines, source, &home_dir()))
+    let home = home_dir()?;
+    edit(|lines| add_source_to(lines, source, &home))
 }
 
-/// Decided on the lines read under the write lock, so a folder another writer
-/// added a moment ago is not added twice.
+/// Decided on the lines read under the write lock, so a folder another writer just
+/// added is not added twice.
 pub(crate) fn add_source_to(
     lines: &mut Vec<String>,
     source: &SourceEntry,
@@ -77,23 +99,20 @@ pub(crate) fn add_source_to(
     if sources.iter().any(|entry| is_folder(entry, &source.path)) {
         return Ok(());
     }
-    // No `[[source]]` means the home folder alone; adding a folder must keep
-    // it, unless the folder is home itself.
+    // A file that lists no folder means home, which has to stay.
     let mut added = Vec::new();
     if sources.is_empty() && source.path != home {
         added.push(SourceEntry::new(home));
     }
     added.push(source.clone());
-    // TOML strings are UTF-8: another name would be written as a different
-    // path, the home folder written for the file's first folder included.
+    // TOML strings are UTF-8: another name would be written as a different path.
     if let Some(entry) = added.iter().find(|entry| entry.path.to_str().is_none()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("{} is not a UTF-8 path", entry.path.display()),
         ));
     }
-    // Built from the entries, not from the lines the writer makes, so a field
-    // the writer leaves out is refused.
+    // Built from the entries, so a field that `append_source` leaves out is refused.
     let expected = with_sources(
         before,
         [sources, added.iter().map(source_value).collect()].concat(),
@@ -138,9 +157,8 @@ fn with_sources(mut table: toml::Table, sources: Vec<toml::Value>) -> toml::Tabl
     table
 }
 
-/// Apply an edit by line and keep it only when the file then reads as
-/// `expected`, key for key: the line editor sees headers, TOML also sees
-/// strings and inline arrays, so an edit that touched anything else is refused.
+/// Keeps an edit by line only when the file then reads as `expected`, key for key: the
+/// line editor sees headers, and TOML also sees strings and inline arrays.
 fn edit_lines_to(
     lines: &mut Vec<String>,
     expected: &toml::Table,
@@ -155,8 +173,7 @@ fn edit_lines_to(
     Ok(())
 }
 
-/// Value equality with a NaN equal to itself, so a file holding one can be
-/// edited like any other.
+/// A NaN equals itself here, so a file holding one can be edited like any other.
 fn same_table(left: &toml::Table, right: &toml::Table) -> bool {
     left.len() == right.len()
         && left
@@ -181,17 +198,17 @@ fn same_value(left: &toml::Value, right: &toml::Value) -> bool {
     }
 }
 
-/// Take a folder out of the catalogue. A folder the file does not list is
-/// out already, so the request holds and the file is left as it was.
+/// Takes a folder out of the file. One it does not list is out already, and the file is
+/// left as it was.
 ///
 /// # Errors
 ///
-/// [`io::ErrorKind::NotFound`] for the home folder of a file that lists no
-/// folder, and [`io::ErrorKind::InvalidInput`] for the last folder listed,
-/// since a file that lists none catalogues home; otherwise when the file
-/// cannot be read or written.
+/// [`io::ErrorKind::NotFound`] for the home folder of a file that lists no folder, and
+/// [`io::ErrorKind::InvalidInput`] for the last folder listed, since a file that lists
+/// none means home; otherwise when the file cannot be read or written.
 pub fn remove_source(path: &Path) -> io::Result<()> {
-    edit(|lines| remove_source_from(lines, path, &home_dir()))
+    let home = home_dir()?;
+    edit(|lines| remove_source_from(lines, path, &home))
 }
 
 pub(crate) fn remove_source_from(
@@ -226,18 +243,17 @@ pub(crate) fn remove_source_from(
     })
 }
 
-/// Turn reading the text inside a folder's files on or off.
-///
-/// A file with no `[[source]]` catalogues the home folder alone; setting it for
-/// home writes that folder's block.
+/// Turns reading the text of a folder's files on or off. A file that lists no folder
+/// means home: setting it for home writes that folder's block.
 ///
 /// # Errors
 ///
 /// [`io::ErrorKind::NotFound`] when the file has no `[[source]]` for `path`;
 /// otherwise when the file cannot be read or written.
 pub fn set_source_content(path: &Path, content: bool) -> io::Result<()> {
+    let home = home_dir()?;
     edit(|lines| {
-        if set_content_in(lines, path, &home_dir(), content)? {
+        if set_content_in(lines, path, &home, content)? {
             Ok(())
         } else {
             Err(missing_source(path))
@@ -245,8 +261,8 @@ pub fn set_source_content(path: &Path, content: bool) -> io::Result<()> {
     })
 }
 
-/// Set `content` in the block for `path`, reporting whether there was one.
-/// Decided on the lines read under the write lock, like [`add_source`].
+/// Returns whether the file has a block for `path`. Decided on the lines read under the
+/// write lock, like [`add_source`].
 pub(crate) fn set_content_in(
     lines: &mut Vec<String>,
     path: &Path,
@@ -296,9 +312,8 @@ fn missing_source(path: &Path) -> io::Error {
     io::Error::new(
         io::ErrorKind::NotFound,
         format!(
-            "no [[source]] for {} in {}",
-            path.display(),
-            self::path().display()
+            "no [[source]] for {} in the search settings file",
+            path.display()
         ),
     )
 }
@@ -322,50 +337,37 @@ pub fn string_literal(value: &str) -> String {
     literal
 }
 
-/// Read the file, hand its lines to `change`, and put it back atomically.
-///
-/// Only a missing file reads as empty: any other read error (permissions, bytes
-/// that are not UTF-8) and a file that does not parse are returned before
-/// anything is written, so the person's file is never replaced by one holding
-/// only the new setting.
-///
-/// The read, the change and the rename happen under a lock on a file beside
-/// the config, so two writers at once keep both changes. The lines keep the
-/// file's own line ending.
+/// Reads the file, hands its lines to `change` and replaces it atomically, under a lock
+/// beside it so that two writers at once keep both changes. Only a missing file reads
+/// as empty: after any other read error, the person's file would be replaced by one
+/// holding only the new setting.
 pub(crate) fn edit(change: impl FnOnce(&mut Vec<String>) -> io::Result<()>) -> io::Result<()> {
-    edit_file(&path(), change)
+    edit_file(&path()?, change)
 }
 
 pub(crate) fn edit_file(
     path: &Path,
     change: impl FnOnce(&mut Vec<String>) -> io::Result<()>,
 ) -> io::Result<()> {
-    // A symbolic link (a dotfiles checkout, say) is edited where it points, so
-    // the rename replaces the target and the link stays.
+    // A link (a dotfiles checkout, say) is edited where it points: the rename replaces
+    // the target and the link stays.
     let path = match std::fs::canonicalize(path) {
         Ok(target) => target,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => path.to_path_buf(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !path.is_symlink() => {
+            path.to_path_buf()
+        }
         Err(error) => return Err(error),
     };
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(lock_path(&path))?;
-    lock.lock()?;
-    let (text, permissions) = match std::fs::read_to_string(&path) {
-        Ok(text) => (text, Some(std::fs::metadata(&path)?.permissions())),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => (String::new(), None),
-        Err(error) => return Err(error),
+    let _lock = lock_beside(&path)?;
+    let (text, permissions) = match text_at(&path)? {
+        Some(text) => (text, Some(std::fs::metadata(&path)?.permissions())),
+        None => (String::new(), None),
     };
     if let Err(error) = parse(&text) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, error));
     }
-    // The rename would replace a file somebody made read-only, so its mode is
-    // the refusal the write itself never meets.
+    // The rename would replace a file somebody made read-only, so its mode is checked
+    // here.
     if permissions
         .as_ref()
         .is_some_and(std::fs::Permissions::readonly)
@@ -388,24 +390,58 @@ pub(crate) fn edit_file(
     };
     let before = lines.clone();
     change(&mut lines)?;
-    // Rewriting the same settings would still restart the service that
-    // watches the file, and would create a file that was not there.
+    // Writing the same settings again would restart the service that watches the file,
+    // or create a file that was not there.
     if lines == before {
         return Ok(());
     }
     let edited = format!("{}{ending}", lines.join(ending));
-    // A table the line editor does not read (an inline table, say) could get
-    // a second definition; the file is never left unreadable.
+    // A table the line editor does not read (an inline one, say) could get a second
+    // definition.
     if let Err(error) = parse(&edited) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, error));
     }
     write_atomically(&path, &edited, permissions)
 }
 
-/// The lock beside the file a link points at, so two names for one config
-/// share one lock. It is never removed: a writer waiting on a removed lock
-/// would hold a lock nobody else sees.
-pub(crate) fn lock_path(path: &Path) -> PathBuf {
+/// Writes `text` as the file at `path` unless one is there. A link whose target is away
+/// counts as a file.
+///
+/// # Errors
+///
+/// When the file cannot be looked for or written.
+pub fn seed(path: &Path, text: &str) -> io::Result<()> {
+    let taken = || Ok::<_, io::Error>(path.is_symlink() || path.try_exists()?);
+    if taken()? {
+        return Ok(());
+    }
+    let _lock = lock_beside(path)?;
+    // Another writer may have created it while this one waited.
+    if taken()? {
+        return Ok(());
+    }
+    write_atomically(path, text, None)
+}
+
+/// The lock every writer of the file at `path` takes, held while the returned file is
+/// open; it creates the folder. Taken beside the file a link points at, so two names
+/// for one file share it.
+fn lock_beside(path: &Path) -> io::Result<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(lock_path(path))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+/// Never removed: a writer waiting on a removed lock would hold a lock nobody
+/// else sees.
+fn lock_path(path: &Path) -> PathBuf {
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -413,16 +449,16 @@ pub(crate) fn lock_path(path: &Path) -> PathBuf {
     path.with_file_name(format!(".{name}.lock"))
 }
 
-/// Write beside the file and rename over it, keeping `permissions` when the
-/// file had some.
+/// Writes beside the file and renames over it, with `permissions` when given: a reader
+/// sees the old text or the new one.
 ///
-/// A rename is the one filesystem operation that either happened or did not, so
-/// a reader either sees the old configuration or the new one and never half of
-/// each, including the reader that is a running service. There is no fsync:
-/// this is program state, and losing the last change to a power cut costs
-/// repeating it. The temporary name is unique per writer and created new, so
-/// no writer ever writes into another's.
-pub(crate) fn write_atomically(
+/// Nothing is fsynced: a power cut may lose the last change, which costs repeating it.
+///
+/// # Errors
+///
+/// When the file beside it cannot be written or renamed; the file at `path` is
+/// then as it was.
+pub fn write_atomically(
     path: &Path,
     text: &str,
     permissions: Option<std::fs::Permissions>,
@@ -458,9 +494,9 @@ pub(crate) fn write_atomically(
     written
 }
 
-/// Set `values` in `table`, kept only when the file then reads with exactly
-/// those values there and nothing else changed; values it holds already leave
-/// the file as it was.
+/// Sets `values` in `table`, kept only when the file then reads with exactly those
+/// values there and nothing else changed. Values it already holds leave the file as it
+/// was.
 pub(crate) fn set_table_values(
     lines: &mut Vec<String>,
     table: &str,
@@ -497,7 +533,7 @@ fn literal_value(literal: &str) -> io::Result<toml::Value> {
         })
 }
 
-/// Set keys inside `table`, adding the table itself when the file has none.
+/// Adds the table when the file has none.
 pub(crate) fn set_in_table(lines: &mut Vec<String>, table: &str, values: &[(&str, &str)]) {
     let start = match lines
         .iter()
@@ -512,14 +548,13 @@ pub(crate) fn set_in_table(lines: &mut Vec<String>, table: &str, values: &[(&str
             lines.len() - 1
         }
     };
-    let end = next_table(lines, start);
     for (key, literal) in values {
+        let end = next_table(lines, start);
         upsert_line(lines, start + 1, end, key, literal);
     }
 }
 
-/// Where the table starting at `start` ends: the next `[section]` line, or the
-/// end of the file.
+/// Where the table starting at `start` ends: the next header, or the end of the file.
 pub(crate) fn next_table(lines: &[String], start: usize) -> usize {
     lines
         .iter()
@@ -529,10 +564,9 @@ pub(crate) fn next_table(lines: &[String], start: usize) -> usize {
         .unwrap_or(lines.len())
 }
 
-/// The `[table]` or `[[array]]` header on this line, without its trailing
-/// comment, the spaces around the name and one pair of quotes around it, so
-/// `[[ source ]]` and `[["source"]]` read as `[[source]]`. `None` when the
-/// line is not a header.
+/// The `[table]` or `[[array]]` header on this line, without its comment, the spaces
+/// around the name or the quotes around it: `[[ source ]]` and `[["source"]]` read as
+/// `[[source]]`. `None` when the line is no header.
 pub(crate) fn header(line: &str) -> Option<String> {
     let code = without_comment(line).trim_start_matches('\u{feff}').trim();
     let (open, close) = if code.starts_with("[[") && code.ends_with("]]") {
@@ -570,8 +604,8 @@ pub(crate) fn without_comment(line: &str) -> &str {
     line
 }
 
-/// Rewrite `key` where it already is, keeping its indentation and its trailing
-/// comment; append it after the last setting otherwise.
+/// Rewrites `key` where it is, keeping its indentation and trailing comment, or appends
+/// it after the last setting.
 pub(crate) fn upsert_line(
     lines: &mut Vec<String>,
     start: usize,
@@ -608,15 +642,14 @@ fn rewrite_assignment(line: &str, key: &str, literal: &str) -> String {
     }
 }
 
-/// One `[[source]]` block by line, paired with the folder TOML reads from the
-/// entry in the same place. Where the lines and the parse disagree (an inline
-/// array, a header-like line inside a string) the pairing is wrong, and
+/// One `[[source]]` block by line, paired with the folder TOML reads from the entry in
+/// the same place. Where the lines and the parse disagree the pairing is wrong, and
 /// [`edit_lines_to`] refuses the edit built on it.
 pub(crate) struct SourceBlock {
     pub(crate) folder: Option<PathBuf>,
     pub(crate) header: usize,
-    /// The block's own comments above the header through the line before the
-    /// next table's: what leaves with the block.
+    /// The block with its own comments above the header, up to what belongs to the next
+    /// table.
     pub(crate) whole: std::ops::Range<usize>,
 }
 
@@ -626,7 +659,6 @@ impl SourceBlock {
     }
 }
 
-/// The `[[source]]` blocks in file order.
 pub(crate) fn source_blocks(lines: &[String]) -> io::Result<Vec<SourceBlock>> {
     let folders = source_entries(&parsed(lines)?)
         .iter()
@@ -664,10 +696,10 @@ pub(crate) fn source_blocks(lines: &[String]) -> io::Result<Vec<SourceBlock>> {
         .collect())
 }
 
-/// Where the comments that belong to the table at `header` begin: the comment
-/// lines right above it, when a blank line parts them from what comes before.
-/// Comments that follow a setting with no blank line are that table's (a
-/// setting commented out), and those at the top of the file are the file's.
+/// Where the comments that belong to the table at `header` begin: the comment lines
+/// right above it, when a blank line parts them from what comes before. Without one
+/// they are the previous table's (a setting commented out), and those at the top of the
+/// file are the file's.
 fn owned_comments_start(lines: &[String], header: usize) -> usize {
     let mut start = header;
     while start > 0 && lines[start - 1].trim_start().starts_with('#') {
@@ -680,7 +712,6 @@ fn owned_comments_start(lines: &[String], header: usize) -> usize {
     }
 }
 
-/// Write a whole `[[source]]` block at the end of the file.
 pub(crate) fn append_source(lines: &mut Vec<String>, source: &SourceEntry) {
     if !lines.is_empty() && !lines.last().is_some_and(|line| line.trim().is_empty()) {
         lines.push(String::new());
@@ -716,7 +747,7 @@ pub(crate) fn append_source(lines: &mut Vec<String>, source: &SourceEntry) {
     }
 }
 
-/// `source` as the file holds it: each field it sets, and none it leaves to
+/// `source` as TOML reads it from the file: the fields it sets, and none it leaves to
 /// the defaults.
 fn source_value(source: &SourceEntry) -> toml::Value {
     let mut entry = toml::Table::new();

@@ -1,6 +1,4 @@
-//! End-to-end CLI contract for the `count` and `list` subcommands: drive the real
-//! binary against a throwaway index so the thin `cmd_*` wrappers (which only wire
-//! stdout to the query layer) are exercised, not just the query functions beneath.
+//! The command line end to end: the built binary against an index of its own.
 #![cfg(not(miri))]
 #![expect(
     clippy::unwrap_used,
@@ -15,17 +13,17 @@
 mod daemon;
 mod scratch;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-/// The built binary with an isolated HOME/XDG env, so it never touches the real
-/// index.
+/// The built binary with a home and XDG folders of its own.
 fn big_search(home: &Path, xdg_storage_home: &Path, args: &[&str]) -> Command {
     daemon::env_cmd(args, home, xdg_storage_home, &xdg_storage_home.join("run"))
 }
 
-/// Run [`big_search`]. Returns trimmed stdout; panics on a non-zero exit.
+/// Its trimmed standard output; the command must succeed.
 fn run(home: &Path, xdg_storage_home: &Path, args: &[&str]) -> String {
     let output = big_search(home, xdg_storage_home, args)
         .output()
@@ -47,14 +45,14 @@ fn count_and_list_subcommands_report_catalog() {
     fs::create_dir_all(&xdg_storage_home).unwrap();
     fs::write(home.join("a.txt"), "alpha one").unwrap();
     fs::write(home.join("sub/b.md"), "beta two").unwrap();
-    // Visible entries strictly under home: a.txt, sub/ (dir), sub/b.md → 3 cataloged.
+    // Below the home: `a.txt`, `sub` and `sub/b.md`.
     let home_str = home.to_str().unwrap();
     let sub_str = home.join("sub").to_str().unwrap().to_string();
 
     run(&home, &xdg_storage_home, &["reindex", home_str]);
 
     assert_eq!(run(&home, &xdg_storage_home, &["count"]), "3");
-    // count --under DIR: scoped tally (sub/ + sub/b.md).
+    // `sub` itself counts.
     assert_eq!(
         run(&home, &xdg_storage_home, &["count", "--under", &sub_str]),
         "2"
@@ -71,12 +69,10 @@ fn count_and_list_subcommands_report_catalog() {
     assert!(listed.iter().any(|p| p.ends_with("/a.txt")));
     assert!(listed.iter().any(|p| p.ends_with("/sub/b.md")));
 
-    // list --under DIR: scoped to the subtree.
     let scoped = run(&home, &xdg_storage_home, &["list", "--under", &sub_str]);
     assert_eq!(scoped.lines().count(), 2);
     assert!(scoped.lines().all(|p| p.starts_with(&sub_str)));
 
-    // -n N caps the output.
     assert_eq!(
         run(&home, &xdg_storage_home, &["list", "-n", "1"])
             .lines()
@@ -85,8 +81,7 @@ fn count_and_list_subcommands_report_catalog() {
     );
 }
 
-/// A reindex after an index directory was deleted must re-extract content even
-/// though the content state still records every file as done.
+/// The catalogue still records every file as read when an index is lost.
 #[test]
 fn reindex_rebuilds_either_missing_index() {
     for lost in ["index", "content-index"] {
@@ -111,7 +106,7 @@ fn reindex_rebuilds_either_missing_index() {
     }
 }
 
-/// The service reads config.toml once, when it starts; a change says so.
+/// The service reads its settings only when it starts.
 #[test]
 fn config_change_names_the_restart() {
     let base = scratch::scratch_dir("bs-cli-config");
@@ -131,9 +126,7 @@ fn config_change_names_the_restart() {
     }
 }
 
-/// Showing the settings writes no file, since a new config.toml restarts the
-/// service through big-search-config.path; `config path`, asked before an
-/// edit, seeds the documented template.
+/// A new `config.toml` would restart the service, through `big-search-config.path`.
 #[test]
 fn config_show_writes_no_file() {
     let base = scratch::scratch_dir("bs-cli-show");
@@ -151,8 +144,48 @@ fn config_show_writes_no_file() {
     assert!(Path::new(file).exists(), "config path seeds {file}");
 }
 
-/// The optional features are switched by command, each in its own table of
-/// the file, and a value that is not a yes or no is refused.
+#[test]
+fn config_show_matches_documented_file() {
+    let base = scratch::scratch_dir("bs-cli-keys");
+    let home = base.join("home");
+    let xdg_storage_home = base.join("data");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&xdg_storage_home).unwrap();
+    // Each `key = value` under its table, a commented-out one included.
+    let settings = |text: &str| -> BTreeSet<String> {
+        let mut table = String::new();
+        let mut found = BTreeSet::new();
+        for line in text.lines() {
+            let line = line.trim_start_matches("# ");
+            let line = line.split_once('#').map_or(line, |(code, _)| code).trim();
+            if line.starts_with('[') {
+                table = line.to_owned();
+            } else if let Some((key, _)) = line.split_once(" = ")
+                && key.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+                && table != "[[source]]"
+            {
+                found.insert(format!("{table} {line}"));
+            }
+        }
+        found
+    };
+    let shown = run(&home, &xdg_storage_home, &["config", "show"]);
+    let file = run(&home, &xdg_storage_home, &["config", "path"]);
+    let documented = settings(&fs::read_to_string(file.trim()).unwrap());
+    assert!(
+        documented.contains("[history] keep_days = 30"),
+        "{documented:?}"
+    );
+    assert_eq!(settings(&shown), documented);
+
+    fs::write(file.trim(), "[defaults]\ncontents = false\n").unwrap();
+    let shown = run(&home, &xdg_storage_home, &["config", "show"]);
+    assert!(
+        shown.contains(r#""contents" is not a setting of [defaults]"#),
+        "{shown}"
+    );
+}
+
 #[test]
 fn optional_features_switch_by_command() {
     let base = scratch::scratch_dir("bs-cli-optional");
@@ -169,7 +202,6 @@ fn optional_features_switch_by_command() {
     }
     let path = run(&home, &xdg_storage_home, &["config", "path"]);
     let text = fs::read_to_string(path.lines().last().unwrap().trim()).unwrap();
-    // The lines of one table: from its header to the next header.
     let table = |name: &str| -> String {
         text.lines()
             .skip_while(|line| line.trim() != name)
@@ -188,11 +220,10 @@ fn optional_features_switch_by_command() {
     )
     .status()
     .unwrap();
-    assert_eq!(refused.code(), Some(1));
+    assert_eq!(refused.code(), Some(2));
 }
 
-/// `config show` reports the posting detail the content index holds, which
-/// `auto` keeps, not what this shell's memory would choose for a new one.
+/// `auto` keeps the detail the index was built with.
 #[test]
 fn config_show_reads_stored_detail() {
     let base = scratch::scratch_dir("bs-cli-detail");
@@ -211,13 +242,13 @@ fn config_show_reads_stored_detail() {
     assert!(reindexed.success());
     let after = shown();
     assert!(
-        after.contains("requested=auto, effective=basic, from the content index"),
+        after.contains("content_index_mode = \"auto\"  # basic, from the content index"),
         "{after}"
     );
 }
 
-/// A file name is outside text: its control characters reach the terminal
-/// escaped, never as an escape sequence.
+/// Someone else may have named the file: escape sequences and text direction
+/// overrides must not reach the terminal.
 #[test]
 fn file_names_print_without_control_characters() {
     let base = scratch::scratch_dir("bs-cli-escape");
@@ -244,9 +275,19 @@ fn file_names_print_without_control_characters() {
             "{args:?}: {out:?}"
         );
     }
+    // A program gets the names as they are.
+    for args in [&["-0", "rel"][..], &["list", "--null"][..]] {
+        let out = run(&home, &xdg_storage_home, args);
+        assert!(out.ends_with('\0'), "{args:?}: {out:?}");
+        assert!(
+            out.split('\0')
+                .any(|path| path.ends_with("/rel\u{1b}]0;title\u{7}.txt")),
+            "{args:?}: {out:?}"
+        );
+    }
 }
 
-/// An error exits 1; a search with no hits is no error.
+/// A search with no hits is no error.
 #[test]
 fn exit_status_tells_error_from_empty() {
     let base = scratch::scratch_dir("bs-cli-exit");
@@ -267,11 +308,16 @@ fn exit_status_tells_error_from_empty() {
             .code()
     };
     assert_eq!(status(&["nothing-matches-this"]), Some(0));
-    assert_eq!(status(&["config", "set", "no-such-key", "1"]), Some(1));
+    assert_eq!(status(&["reindex", "/no/such/folder"]), Some(1));
+    assert_eq!(status(&["config", "set", "no-such-key", "1"]), Some(2));
+    let homeless = big_search(&home, &xdg_storage_home, &["list"])
+        .env("HOME", "relative")
+        .status()
+        .unwrap();
+    assert_eq!(homeless.code(), Some(1));
 }
 
-/// `reindex ROOT` stores absolute paths whatever the working directory, and a
-/// missing ROOT is refused before the index it would replace is touched.
+/// A missing root is refused before the index it would replace is touched.
 #[test]
 fn reindex_root_absolute_and_checked() {
     let base = scratch::scratch_dir("bs-cli-root");
@@ -302,12 +348,11 @@ fn reindex_root_absolute_and_checked() {
     let unreadable = in_home(&["reindex", "docs"]);
     fs::set_permissions(&docs, mode(0o700)).unwrap();
     assert_eq!(unreadable.status.code(), Some(1));
-    // Only docs/a.txt: the entries strictly under the root.
+    // The refusals left `docs/a.txt`, the only entry below the root.
     assert_eq!(run(&home, &xdg_storage_home, &["count"]), "1");
 }
 
-/// A reindex whose state database will not open is refused before it touches
-/// the name index, since the catalogue it built would be kept nowhere.
+/// The catalogue such a reindex builds would be kept nowhere.
 #[test]
 fn reindex_refuses_unopenable_state() {
     let base = scratch::scratch_dir("bs-cli-state");
@@ -332,8 +377,6 @@ fn reindex_refuses_unopenable_state() {
     }
 }
 
-/// `--under` names a folder the way the shell does, relative to where the
-/// command runs, `..` included.
 #[test]
 fn under_relative_to_working_directory() {
     let base = scratch::scratch_dir("bs-cli-under");
@@ -363,8 +406,7 @@ fn under_relative_to_working_directory() {
     }
 }
 
-/// The commands that need the service say so when it is not running, instead
-/// of a bare connection error that reads as the named file missing.
+/// A bare connection error would read as if the named file were missing.
 #[test]
 fn versions_without_service_named() {
     let base = scratch::scratch_dir("bs-cli-nodaemon");
@@ -382,8 +424,7 @@ fn versions_without_service_named() {
     }
 }
 
-/// An argument a command does not take is refused, never dropped: `rebuild
-/// Documents` would otherwise rebuild everything.
+/// `rebuild Documents` would otherwise rebuild everything.
 #[test]
 fn stray_arguments_refused() {
     let base = scratch::scratch_dir("bs-cli-stray");
@@ -397,20 +438,80 @@ fn stray_arguments_refused() {
         &["-n", "abc", "x"],
         &["list", "--under"],
         &["x", "-e"],
+        &["x", "--ext="],
+        &["versions"],
+        &["config", "show", "extra"],
     ] {
         let output = big_search(&home, &data, args).output().unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.code(), Some(1), "{args:?}");
-        assert!(
-            stderr.contains("takes no argument") || stderr.contains("needs a"),
-            "{args:?}: {stderr}"
-        );
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(output.stdout.is_empty(), "{args:?}");
     }
     assert!(run(&home, &data, &["daemon", "--help"]).contains("Usage"));
+    assert!(run(&home, &data, &["config", "set", "-h"]).contains("names-only"));
 }
 
-/// README: files on an unplugged removable disk stay searchable, whether its
-/// folder is left empty or goes away with it, and named directly or by a link.
+/// Searched for instead, a query would change its meaning the day the option exists.
+#[test]
+fn unknown_options_named() {
+    let base = scratch::scratch_dir("bs-cli-unknown");
+    let (home, data) = (base.join("home"), base.join("data"));
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&data).unwrap();
+    for (args, option) in [
+        (&["invoice", "--limits", "5"][..], "--limits"),
+        (&["content", "invoice", "-x"], "-x"),
+        (&["list", "--ext", "pdf"], "--ext"),
+        (&["count", "-n", "3"], "-n"),
+        (&["versions", "--all"], "--all"),
+        (&["reindex", "--force"], "--force"),
+        (&["config", "path", "--quiet"], "--quiet"),
+        (&["x", "--origin=yes"], "--origin"),
+        (&["--color", "sometimes", "x"], "--color"),
+    ] {
+        let output = big_search(&home, &data, args).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains(option), "{args:?}: {stderr}");
+    }
+}
+
+#[test]
+fn text_after_dashes_taken_literally() {
+    let base = scratch::scratch_dir("bs-cli-literal");
+    let (home, data) = (base.join("home"), base.join("data"));
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&data).unwrap();
+    for name in ["about --color.txt", "about --help.txt", "status.txt"] {
+        fs::write(home.join(name), "x").unwrap();
+    }
+    run(&home, &data, &["reindex"]);
+    for (args, name) in [
+        (&["--", "--color"][..], "about --color.txt"),
+        (&["--ext=txt", "--", "--help"], "about --help.txt"),
+        (&["--", "status"], "status.txt"),
+    ] {
+        let found = run(&home, &data, args);
+        assert!(found.ends_with(name), "{args:?}: {found}");
+        assert_eq!(found.lines().count(), 1, "{args:?}: {found}");
+    }
+    assert!(run(&home, &data, &["origin", "--", "--help"]).starts_with("--help"));
+}
+
+#[test]
+fn undecodable_argument_refused() {
+    use std::os::unix::ffi::OsStrExt;
+    let base = scratch::scratch_dir("bs-cli-bytes");
+    let (home, data) = (base.join("home"), base.join("data"));
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&data).unwrap();
+    let output = big_search(&home, &data, &[])
+        .arg(std::ffi::OsStr::from_bytes(b"caf\xe9"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+}
+
 #[test]
 fn reindex_keeps_unplugged_source() {
     for case in 0..8 {
@@ -454,9 +555,7 @@ fn reindex_keeps_unplugged_source() {
     }
 }
 
-/// With no rules written yet, a service that cannot read the user's own must
-/// not index what they, or the built-in ones, exclude. It answers and says so
-/// for a while before it exits for a new start.
+/// Indexing without the rules would take in what they leave out.
 #[cfg(debug_assertions)] // release builds ignore the shortened pause
 #[test]
 fn first_start_needs_ignore_rules() {
@@ -481,7 +580,7 @@ fn first_start_needs_ignore_rules() {
     }));
 }
 
-/// A session without a runtime directory (cron, `su`) searches the index.
+/// As in a session started by cron or `su`.
 #[test]
 fn search_without_runtime_directory() {
     let base = scratch::scratch_dir("bs-cli-no-runtime");

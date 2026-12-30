@@ -1,11 +1,10 @@
-//! Every field of every fixture document, against a recorded answer.
+//! Every field of every fixture document, against the answers recorded in
+//! `fixtures/expected.jsonl`. After a change of behavior is measured on the evaluation
+//! corpus, `BIG_DOCINFO_BLESS=1 cargo test -p big-docinfo` records them again.
 //!
-//! `fixtures/expected.jsonl` holds the recorded answers. A behavior change is
-//! measured on the evaluation corpus, and the answers are re-recorded with
-//! `BIG_DOCINFO_BLESS=1 cargo test -p big-docinfo`.
-//! The public documents of the corpus carry real names and stay out of this
-//! repository; point `BIG_DOCINFO_CORPUS` at the corpus `docs/` directory and
-//! `BIG_DOCINFO_EXPECTED` at a recorded file to check them (`cargo test -- --ignored`).
+//! The public documents of the corpus carry real names and stay out of this repository.
+//! To check them, point `BIG_DOCINFO_CORPUS` at the corpus `docs/` directory and
+//! `BIG_DOCINFO_EXPECTED` at a recorded file, and run `cargo test -- --ignored`.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -14,7 +13,7 @@ use big_docinfo::{Hints, analyze};
 use serde_json::Value;
 
 fn read_doc(path: &Path) -> String {
-    // The reference reads text files with universal newlines.
+    // Every line ending reads as `\n`, as in the recording.
     std::fs::read_to_string(path)
         .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
         .replace("\r\n", "\n")
@@ -44,7 +43,7 @@ fn bless(docs: &Path, expected: &Path) {
     std::fs::write(expected, out).expect("write expected");
 }
 
-/// Every field of every document that differs from the recording, one per line.
+/// The fields that differ from the recording: how many, and a line for each.
 fn mismatches(docs: &Path, expected: &Path) -> (usize, String) {
     if std::env::var_os("BIG_DOCINFO_BLESS").is_some() {
         bless(docs, expected);
@@ -67,7 +66,7 @@ fn mismatches(docs: &Path, expected: &Path) -> (usize, String) {
             ("entity", got.entity),
             ("title", got.title),
             ("highlights", got.highlights),
-            ("name", Some(got.suggested_name)),
+            ("name", got.suggested_name),
         ];
         for (field, value) in fields {
             let expected_value = want[field].as_str();

@@ -1,11 +1,9 @@
 #![no_main]
-//! Fuzz the XML character-data extractor (quick-xml path). Arbitrary input must
-//! never panic, hang unboundedly, or over-allocate.
+//! Fuzz the reader of XML text. It must not panic, hang or take unbounded memory.
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-    // The bytes as they come, valid UTF-8 or not: the invalid case is a real
-    // branch of the decoder and gating on `from_utf8` would never reach it.
+    // The bytes as they come: the decoder has a branch for invalid UTF-8.
     let mut out = String::new();
     big_search::extract::xml_text_lines(data, &mut out);
 });

@@ -1,37 +1,36 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 
-# ── Complexity thresholds ──────────────────────────────────────────
+# Complexity thresholds
 cognitive-complexity-threshold = 25
 too-many-arguments-threshold = 8
 type-complexity-threshold = 300
 excessive-nesting-threshold = 10
 
-# ── Naming / style thresholds ─────────────────────────────────────
+# Naming / style thresholds
 single-char-binding-names-threshold = 5
 enum-variant-name-threshold = 3
 struct-field-name-threshold = 3
 
-# ── Size thresholds ───────────────────────────────────────────────
+# Size thresholds
 trivial-copy-size-limit = 16
 large-error-threshold = 256
 
-# ── Dependency duplicates ─────────────────────────────────────────
+# Dependency duplicates
 allowed-duplicate-crates = []
 
-# Spawning a process is allowed only where the argv, the deadline and the
-# size of what is read back have been reviewed: today that is the PDF
-# extractor alone, which opts out with a scoped `allow` and says why.
 disallowed-methods = [
-    { path = "std::process::Command::new", reason = "spawn only behind a reviewed argv, deadline and output cap (see extract_pdf.rs)" },
+    { path = "std::process::Command::new", reason = "spawn through extract::external, which limits memory, time and the output read back" },
     { path = "std::io::stdin", reason = "stdin blocks; the daemon has no interactive input" },
-    { path = "zip::read::ZipArchive::new", reason = "open archives through extract::capped_zip, which refuses one declaring too many entries" },
-    { path = "quick_xml::events::BytesStart::attributes", reason = "read them through extract::attributes: the default search for repeated names is quadratic" },
+    { path = "zip::read::ZipArchive::new", reason = "open archives through extract::archive::capped_zip, which refuses one declaring too many entries" },
+    { path = "quick_xml::events::BytesStart::attributes", reason = "read them through extract::archive::attributes: the default search for repeated names is quadratic" },
     { path = "libc::statvfs", reason = "ask history::disk (identity, disk_capacity), which reads f_fsid and the free space" },
     { path = "std::string::String::from_utf8_lossy_owned", reason = "decode through extract::lossy_utf8, whose from_utf8 validates ASCII a word at a time" },
+    { path = "rusqlite::Connection::open", reason = "open through sqlite::open_store, so a store misses none of the settings and its format is checked" },
+    { path = "rusqlite::Connection::open_with_flags", reason = "open through sqlite::open_read_only" },
     { path = "std::os::unix::fs::MetadataExt::dev", reason = "a file kept across a restart is told by history::identity: btrfs draws st_dev anew at each mount" },
 ]
 
 disallowed-types = [
-    { path = "std::process::Command", reason = "spawn only behind a reviewed argv, deadline and output cap (see extract_pdf.rs)" },
+    { path = "std::process::Command", reason = "spawn through extract::external, which limits memory, time and the output read back" },
 ]

@@ -1,4 +1,5 @@
 {
   "big-search.service": 3.7,
-  "big-search-config.service": 1.8
+  "big-search-config.service": 1.6,
+  "big-search-folders.service": 1.7
 }

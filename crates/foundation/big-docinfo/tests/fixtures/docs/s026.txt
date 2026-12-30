@@ -2,7 +2,7 @@ PREFEITURA MUNICIPAL DE SERRA AZUL DO OESTE
 SECRETARIA MUNICIPAL DE EDUCAÇÃO
 ESCOLA MUNICIPAL DE ENSINO FUNDAMENTAL PROFESSORA ODETE GUIMARÃES
 Rua das Acácias, 77 - Vila Esperança - Serra Azul do Oeste/MG - CEP 38990-000
-E-mail: emef.odeteguimaraes@serraazul.edu.br (fictício)
+E-mail: emef.odeteguimaraes@serraazul.example (fictício)
 
 
 Ofício nº 027/2026 - EMEF Prof.ª Odete Guimarães

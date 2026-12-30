@@ -1,6 +1,6 @@
 COPEL-SUL DISTRIBUIDORA DE ENERGIA S.A.          CNPJ 48.215.330/0001-90
 Av. das Hortênsias, 3.400 - Ponta Grossa/PR - CEP 84010-200
-Atendimento 0800 700 4412 | www.copelsul-energia.com.br (fictício)
+Atendimento 0800 700 4412 | www.copelsul-energia.example (fictício)
 
                     NOTA FISCAL / CONTA DE ENERGIA ELÉTRICA
                     Nº 004.512.778    Série B    Emissão: 14/09/2026
