@@ -2,8 +2,8 @@
 //! reads file contents into the content index while the watcher is idle. The
 //! watcher loop in `watch.rs` owns the writers and runs the batches; choosing and
 //! reading the files is in `content`.
-use super::{close_index_writer, open_content_writer};
-use crate::catalogue::MAX_LISTED;
+use super::{close_index_writer, open_index_writer};
+use crate::catalogue::{CONTENT_NAMESPACE, MAX_LISTED, NAME_NAMESPACE, State};
 use crate::content;
 use crate::daemon_status::DaemonStatus;
 use crate::index::ContentFields;
@@ -42,6 +42,7 @@ pub(super) struct ContentBackfill {
     changed_unread: usize,
     /// Files the running pass has not reached.
     pass_ahead: usize,
+    /// Paths that left the name catalogue since the last prune, some of them back since.
     gone: BTreeSet<String>,
     /// Read files still inside the edit cooldown too, for a content search. Reset
     /// when a pass ends.
@@ -67,8 +68,8 @@ pub(super) struct ContentBackfill {
     pass_retry_at: Option<Instant>,
     /// Told how many files wait, so a search can say it may be incomplete.
     status: Arc<DaemonStatus>,
-    /// A deletion went unlisted (a whole folder, or too many files): the next pass
-    /// compares every content row with the catalogue.
+    /// Too many deletions to list: the next pass compares every content row with the
+    /// catalogue.
     deletion_seen: bool,
     /// Batches that failed in a row; each one doubles the wait before the next.
     pub(super) failures: u32,
@@ -126,11 +127,10 @@ impl ContentBackfill {
     /// Take in what the name catalogue changed. A path set and removed since stays
     /// in both lists: the pass and the prune each ask the catalogue about it.
     pub(super) fn note_changes(&mut self, changes: crate::catalogue::Changes) {
-        self.deletion_seen |= changes.tree_removed || changes.overflow;
+        self.deletion_seen |= changes.overflow && changes.tree_removed;
         if changes.overflow {
             self.full = true;
             self.changed.clear();
-            self.gone.clear();
             self.count_changed(changes.unlisted_texts);
         } else {
             for path in changes.set {
@@ -147,7 +147,6 @@ impl ContentBackfill {
     /// List `path` for the next pass, which reads it if its content row is stale.
     pub(super) fn touch(&mut self, path: &Path) {
         let key = path.to_string_lossy().into_owned();
-        self.gone.remove(&key);
         // Counted before any pass runs, for a search made in between.
         if self.changed.insert(key)
             && content::is_extraction_candidate(path).unwrap_or(false)
@@ -187,7 +186,7 @@ impl ContentBackfill {
     fn cap_listed(&mut self) {
         if self.changed.len() + self.gone.len() > MAX_LISTED {
             self.full = true;
-            self.deletion_seen = true;
+            self.deletion_seen |= !self.gone.is_empty();
             self.changed.clear();
             self.gone.clear();
         }
@@ -225,6 +224,18 @@ impl ContentBackfill {
 
     fn clear(&mut self) {
         self.is_pending = false;
+    }
+
+    /// A long pass commits less often in larger batches, but a new name waits for the one
+    /// under way: they grow only while that takes less than a second.
+    fn fit_batch(&mut self, work: Duration) {
+        let least = content::daemon_batch_limit();
+        let most = least * 4;
+        if self.pass_ahead <= most || work > Duration::from_secs(2) {
+            self.batch_limit = least;
+        } else if work < Duration::from_secs(1) {
+            self.batch_limit = (self.batch_limit * 2).min(most);
+        }
     }
 
     fn reset_pass(&mut self) -> Option<Pass> {
@@ -306,13 +317,13 @@ pub(super) fn run_content_backfill_batch(
     content_backfill: &mut ContentBackfill,
 ) -> Result<bool> {
     let started = Instant::now();
-    crate::throttle::begin_cpu_window();
+    crate::throttle::begin_batch_window();
     prune_orphans_after_deletion(content_index, writer, f, content_backfill)?;
 
     let batch = next_batch(content_backfill)?;
     content::record_skipped_candidates(
         content_index,
-        || open_content_writer(content_index, writer),
+        || open_index_writer(content_index, writer),
         &batch.non_candidates,
     )
     .context("record policy-skipped entries")?;
@@ -323,7 +334,7 @@ pub(super) fn run_content_backfill_batch(
     } else {
         let attempted = batch.files.len();
         let read =
-            content::index_content(open_content_writer(content_index, writer)?, f, batch.files)?;
+            content::index_content(open_index_writer(content_index, writer)?, f, batch.files)?;
         crate::throttle::release_idle_memory();
         content_backfill.pass_busy += read.busy.len();
         content_backfill.pass_settled_any |= read.busy.len() < attempted;
@@ -337,6 +348,7 @@ pub(super) fn run_content_backfill_batch(
     };
     content_backfill.publish_unread();
     let work = started.elapsed();
+    content_backfill.fit_batch(work);
     // Mid-pass the writer stays open: closing it would wait for every merge the
     // pass has started.
     let pace = batch.has_more.then(|| crate::throttle::backfill_pace(work));
@@ -416,16 +428,9 @@ fn prune_orphans_after_deletion(
         return Ok(());
     }
     if !content_backfill.gone.is_empty() {
-        let removed = content::prune_gone_paths(
-            open_content_writer(content_index, writer)?,
-            f,
-            &content_backfill.gone,
-        )?;
+        content_backfill.deletion_seen |=
+            !prune_listed(content_index, writer, f, content_backfill)?;
         content_backfill.gone.clear();
-        if removed > 0 {
-            // allow-noisy-log: one line per prune that removed documents
-            log::info!("content prune: dropped {removed} document(s) for deleted files");
-        }
     }
     // This costs a scan of every content row.
     if content_backfill.take_deletion_seen() {
@@ -451,6 +456,50 @@ fn prune_orphans_after_deletion(
         }
     }
     Ok(())
+}
+
+/// Drop the documents and rows of the listed deletions, folders with what they held, and
+/// return `false`, with nothing dropped, when they are too many to list.
+fn prune_listed(
+    content_index: &Index,
+    writer: &mut Option<IndexWriter>,
+    f: &ContentFields,
+    content_backfill: &ContentBackfill,
+) -> Result<bool> {
+    let gone = &content_backfill.gone;
+    let mut rows = State::open(&crate::paths::state_db_path(), CONTENT_NAMESPACE)?;
+    let mut orphans = BTreeSet::new();
+    for path in gone {
+        let found = rows.tree_missing_from(NAME_NAMESPACE, path, MAX_LISTED + 1)?;
+        orphans.extend(found.iter().map(|path| path.to_string_lossy().into_owned()));
+        if orphans.len() > MAX_LISTED {
+            return Ok(false);
+        }
+    }
+    // A stop or a failure between a document's commit and its row leaves no row to find.
+    let rowless = (content_backfill.full || content_backfill.failures > 0).then_some(gone);
+    if orphans.is_empty() && rowless.is_none() {
+        return Ok(true);
+    }
+    // A row may say that there was nothing to read: its removal needs no commit.
+    let searcher = crate::index::fixed_reader(content_index)?.searcher();
+    let mut documents = BTreeSet::new();
+    for path in orphans.iter().chain(rowless.into_iter().flatten()) {
+        if searcher.doc_freq(&crate::scan::path_term(f.path, Path::new(path)))? > 0 {
+            documents.insert(path.clone());
+        }
+    }
+    for path in orphans.difference(&documents) {
+        rows.remove(Path::new(path));
+    }
+    rows.persist()?;
+    if !documents.is_empty() {
+        let writer = open_index_writer(content_index, writer)?;
+        let removed = content::prune_gone_paths(writer, f, &documents)?;
+        // allow-noisy-log: one line per prune that removed documents
+        log::info!("content prune: dropped {removed} document(s) for deleted files");
+    }
+    Ok(true)
 }
 
 /// End a pass at the end of its list; `true` when the backfill is done.
@@ -500,12 +549,14 @@ const JOIN_SEGMENTS: usize = 5;
 
 /// Merge all segments once enough has changed ([`crate::index::worth_compacting`]), else
 /// join the small ones: each costs a cold query its own disk reads. Whoever closes the
-/// writer waits for the merge. tantivy refuses segments already in one, and the next
-/// finished pass asks again.
-pub(super) fn compact_when_worth_it(index: &Index, writer: &mut IndexWriter, label: &str) {
-    let Ok(metas) = index.searchable_segment_metas() else {
-        return;
-    };
+/// writer waits for the merge, so it stays open while one runs. tantivy refuses segments
+/// already in one, and the next finished pass asks again.
+pub(super) fn compact_when_worth_it(
+    index: &Index,
+    writer: &mut Option<IndexWriter>,
+    label: &str,
+) -> Result<()> {
+    let metas = index.searchable_segment_metas()?;
     let segments: Vec<(u32, u32)> = metas
         .iter()
         .map(|meta| (meta.max_doc(), meta.num_deleted_docs()))
@@ -528,9 +579,10 @@ pub(super) fn compact_when_worth_it(index: &Index, writer: &mut IndexWriter, lab
             .filter(|id| Some(*id) != largest)
             .collect()
     } else {
-        return;
+        return Ok(());
     };
-    drop(writer.merge(&ids));
+    drop(open_index_writer(index, writer)?.merge(&ids));
+    Ok(())
 }
 
 #[cfg(test)]

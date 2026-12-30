@@ -1,7 +1,7 @@
 //! A start's catch-up: the saved or walked folders watched again, and what
 //! changed while no watch covered them compared with the catalogue.
 
-use super::{StartDirs, Watches, active_index_writer, evict, reconcile_batch};
+use super::{NameIndex, StartDirs, Watches, close_index_writer, evict, reconcile_batch};
 use crate::catalogue::State;
 use crate::epoch::epoch_secs;
 use crate::index::Fields;
@@ -11,7 +11,6 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::SystemTime;
-use tantivy::IndexWriter;
 
 pub(super) struct CatchUp {
     /// Saved folders whose place another folder (`mv proj.new proj`), a file, a
@@ -189,29 +188,21 @@ fn listed_entries(dir: &Path, watches: &mut Watches) -> Option<HashSet<PathBuf>>
 /// folder among them is walked whole, a vanished one leaves with its tree. A file
 /// rewritten in place changes no folder and waits for `big-search rescan`.
 pub(super) fn catch_up_at_start(
-    writer: &mut Option<IndexWriter>,
+    names: &mut NameIndex,
     f: &Fields,
     watches: &mut Watches,
     state: &mut State,
     path_scope: &scan::Scope,
     catch_up: CatchUp,
 ) -> Result<()> {
-    let index_writer = active_index_writer(writer);
-    let mut outcome = read_replaced_anew(
-        index_writer,
-        f,
-        watches,
-        state,
-        path_scope,
-        catch_up.replaced,
-    )?;
+    let mut outcome = read_replaced_anew(names, f, watches, state, path_scope, catch_up.replaced)?;
     for dir in catch_up.changed {
         let Some(mut entries) = listed_entries(&dir, watches) else {
             continue;
         };
         entries.extend(state.children(&dir)?);
         outcome.absorb(reconcile_batch(
-            index_writer,
+            names,
             f,
             watches,
             state,
@@ -221,8 +212,12 @@ pub(super) fn catch_up_at_start(
         )?);
     }
     if outcome.index_changed {
-        index_writer.commit().context("commit startup catch-up")?;
+        names
+            .writer()?
+            .commit()
+            .context("commit startup catch-up")?;
     }
+    close_index_writer(&mut names.open)?;
     watches.persist()?;
     if outcome.any() {
         state.persist()?;
@@ -231,7 +226,7 @@ pub(super) fn catch_up_at_start(
 }
 
 fn read_replaced_anew(
-    index_writer: &mut IndexWriter,
+    names: &mut NameIndex,
     f: &Fields,
     watches: &mut Watches,
     state: &mut State,
@@ -242,7 +237,7 @@ fn read_replaced_anew(
     let mut offline_sources = crate::sources::OfflineSources::default();
     for dir in replaced {
         if evict(
-            index_writer,
+            names.writer()?,
             f,
             state,
             watches,
@@ -253,7 +248,7 @@ fn read_replaced_anew(
             outcome.removed();
         }
         outcome.absorb(reconcile_batch(
-            index_writer,
+            names,
             f,
             watches,
             state,

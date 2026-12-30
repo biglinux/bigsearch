@@ -76,7 +76,12 @@ fn scan_changes_ignore_page_size() {
     state.persist().unwrap();
     state.begin_scan().unwrap();
     for (path, mtime) in [("/a", 1), ("/b", 2), ("/c", 1), ("/e", 1), ("/f", 1)] {
-        state.mark_seen(Path::new(path), Some((mtime, 1))).unwrap();
+        let found = Found {
+            mtime,
+            size: 1,
+            is_file: true,
+        };
+        state.mark_seen(Path::new(path), Some(found)).unwrap();
     }
     state.mark_seen(Path::new("/g"), None).unwrap();
 
@@ -84,6 +89,7 @@ fn scan_changes_ignore_page_size() {
         path: PathBuf::from(path),
         mtime,
         size: 1,
+        is_file: true,
         recorded,
     };
     let expected = vec![

@@ -169,6 +169,55 @@ fn parted_rename_told_by_pair() {
     }
 }
 
+/// A log or a download in progress is written many times a second.
+#[test]
+fn writes_wait_for_the_close() {
+    let (wake, woken) = std::sync::mpsc::channel();
+    let heard = Heard::new(vec![PathBuf::from("/d")], wake);
+    let event = |kind| notify::Event::new(kind).add_path(PathBuf::from("/d/app.log"));
+    let written = EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Any));
+    let closed = EventKind::Access(notify::event::AccessKind::Close(
+        notify::event::AccessMode::Write,
+    ));
+    for _ in 0..3 {
+        heard.hear(Ok(event(written)));
+    }
+    let wait = heard.open_files_wait().unwrap();
+    assert!(wait > DEBOUNCE * 4, "due in {wait:?}");
+    assert_eq!(woken.try_iter().count(), 1);
+
+    heard.hear(Ok(event(closed)));
+    heard.hear(Ok(event(written)));
+    assert_eq!(heard.open_files_wait(), None);
+    assert_eq!(woken.try_iter().count(), 1);
+    assert_eq!(heard.take().unwrap().paths.len(), 1);
+
+    heard.hear(Ok(event(written)));
+    assert!(heard.open_files_wait().is_some());
+}
+
+#[test]
+fn open_file_leaves_the_loop_asleep() {
+    let _lock = env_lock();
+    let base = scratch_dir("bs-watch-open-file");
+    let _xdg = xdg_dirs_in(&base);
+    let roots = [base.join("docs")];
+    let (mut watch_loop, tx, _history_rx) = stopping_loop(&base, &roots);
+    let written = EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Any));
+    let event = notify::Event::new(written).add_path(roots[0].join("app.log"));
+    watch_loop.heard.hear(Ok(event));
+    let stop = std::thread::spawn(move || {
+        std::thread::sleep(DEBOUNCE);
+        tx.send(WatchMessage::Stop(0)).unwrap();
+    });
+    assert!(matches!(
+        watch_loop.next_message().unwrap(),
+        WatchMessage::Stop(0)
+    ));
+    stop.join().unwrap();
+    assert!(watch_loop.heard.take().is_some());
+}
+
 fn history_told(batch: &WatchBatch) -> Vec<String> {
     batch
         .history_events
@@ -420,6 +469,25 @@ fn pause_stops_indexing() {
     }
 }
 
+/// An open writer holds threads and memory while nothing changes.
+#[test]
+fn applied_batch_closes_the_writer() {
+    let _lock = env_lock();
+    let base = scratch_dir("bs-watch-writer");
+    let _xdg = xdg_dirs_in(&base);
+    let roots = [base.join("docs")];
+    std::fs::create_dir_all(&roots[0]).unwrap();
+    let (mut watch_loop, _tx, _history_rx) = stopping_loop(&base, &roots);
+    for (name, documents) in [("a.txt", 1), ("b.txt", 2)] {
+        let path = roots[0].join(name);
+        std::fs::write(&path, "text").unwrap();
+        apply_created(&mut watch_loop, &path);
+        assert!(watch_loop.names.open.is_none());
+        let reader = watch_loop.names.index.reader().unwrap();
+        assert_eq!(reader.searcher().num_docs(), documents);
+    }
+}
+
 /// The rebuild was already answered `ok` when the pause overtook it.
 #[test]
 fn overtaken_rebuild_runs_on_resume() {
@@ -431,7 +499,7 @@ fn overtaken_rebuild_runs_on_resume() {
     let (mut watch_loop, _tx, _history_rx) = stopping_loop(&base, &roots);
     watch_loop.history_pass_done = true;
     // A document the catalogue does not know, which only a rebuild clears.
-    let writer = watch_loop.writer.as_mut().unwrap();
+    let writer = watch_loop.names.writer().unwrap();
     writer
         .add_document(tantivy::doc!(watch_loop.f.path => "/elsewhere/a.txt"))
         .unwrap();
@@ -441,7 +509,13 @@ fn overtaken_rebuild_runs_on_resume() {
         watch_loop
             .handle(WatchMessage::ControlCommand(command))
             .unwrap();
-        watch_loop.index.reader().unwrap().searcher().num_docs()
+        watch_loop
+            .names
+            .index
+            .reader()
+            .unwrap()
+            .searcher()
+            .num_docs()
     };
     assert_eq!(documents_after(true, WatchControlCommand::Rebuild), 1);
     assert_eq!(documents_after(false, WatchControlCommand::Resume), 0);
@@ -666,7 +740,6 @@ fn stopping_loop<'a>(
         heard: inotify.heard,
         path_scope: scan::Scope::compile(),
         content_writer: None,
-        writer: Some(crate::index::background_writer(&index).unwrap()),
         content_fields: content_fields(&content_index).unwrap(),
         f: fields(&index).unwrap(),
         rx,
@@ -674,7 +747,7 @@ fn stopping_loop<'a>(
         state: State::open(&state_db, crate::catalogue::NAME_NAMESPACE).unwrap(),
         roots,
         content_index,
-        index,
+        names: NameIndex { index, open: None },
     };
     (watch_loop, tx, history_rx)
 }

@@ -153,6 +153,25 @@ fn catalogue_pass_counts_files_ahead() {
 }
 
 #[test]
+fn only_quick_batches_grow() {
+    let _lock = env_lock();
+    let base = crate::test_env::scratch_dir("bs-backfill-fit");
+    let _env = backfill_env(&base, "250", "0");
+    let mut backfill = ContentBackfill::new(Arc::default());
+    let mut limit_after = |ahead, millis| {
+        backfill.pass_ahead = ahead;
+        backfill.fit_batch(Duration::from_millis(millis));
+        backfill.batch_limit
+    };
+    assert_eq!(limit_after(5000, 200), 500);
+    assert_eq!(limit_after(5000, 1500), 500);
+    assert_eq!(limit_after(5000, 200), 1000);
+    assert_eq!(limit_after(5000, 200), 1000);
+    assert_eq!(limit_after(5000, 2500), 250, "a slow batch");
+    assert_eq!(limit_after(1000, 200), 250, "a short pass");
+}
+
+#[test]
 fn early_deferral_keeps_pass_pending() {
     let _lock = env_lock();
     let base = crate::test_env::scratch_dir("bs-backfill-deferred");
@@ -375,6 +394,133 @@ fn listed_deletion_drops_the_document() {
     assert_eq!(content_hits(&index, "again"), 1);
 }
 
+/// `deletion_seen` asks for the comparison of every content row with the catalogue.
+#[test]
+fn deleted_folder_drops_only_its_documents() {
+    let _lock = env_lock();
+    let base = crate::test_env::scratch_dir("bs-backfill-gone-folder");
+    let _env = backfill_env(&base, "250", "0");
+    let folder = base.join("notes");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::create_dir(base.join("notes-kept")).unwrap();
+    let held = [folder.join("a.md"), folder.join("b.md")];
+    let sibling = base.join("notes-kept/c.md");
+    for path in held.iter().chain([&sibling]) {
+        std::fs::write(path, b"shared body").unwrap();
+    }
+    catalogue_files(&[held.as_slice(), std::slice::from_ref(&sibling)].concat());
+    let index = crate::index::open_content_or_create(&crate::paths::content_index_dir()).unwrap();
+    let f = crate::index::content_fields(&index).unwrap();
+    let mut backfill = ContentBackfill::new(Arc::default());
+    let mut writer = None;
+    run_until_done(&index, &mut writer, &f, &mut backfill);
+    assert_eq!(content_hits(&index, "shared"), 3);
+
+    // A new folder takes the name before the pass: its path is listed as set.
+    for replaced in [true, false] {
+        let mut state = name_state();
+        state.remove_tree(&folder);
+        if replaced {
+            state.set(&folder, 1, 0);
+            state.set(&held[1], 1, 1);
+        }
+        state.persist().unwrap();
+        backfill.note_changes(state.take_changes());
+        assert!(!backfill.deletion_seen && !backfill.full);
+        run_until_done(&index, &mut writer, &f, &mut backfill);
+        assert_eq!(content_hits(&index, "shared"), if replaced { 2 } else { 1 });
+    }
+}
+
+/// One file leaves before it is read, the other held no text.
+#[test]
+fn deletion_without_text_commits_nothing() {
+    let _lock = env_lock();
+    let base = crate::test_env::scratch_dir("bs-backfill-gone-unread");
+    let _env = backfill_env(&base, "250", "0");
+    let (brief, tool) = (base.join("brief.md"), base.join("tool.o"));
+    std::fs::write(&tool, b"object").unwrap();
+    catalogue_files(std::slice::from_ref(&tool));
+    let index = crate::index::open_content_or_create(&crate::paths::content_index_dir()).unwrap();
+    let f = crate::index::content_fields(&index).unwrap();
+    let mut backfill = ContentBackfill::new(Arc::default());
+    run_until_done(&index, &mut None, &f, &mut backfill);
+    let has_row = || {
+        let rows = catalogue::State::open(&crate::paths::state_db_path(), CONTENT_NAMESPACE);
+        rows.unwrap().contains(&tool).unwrap()
+    };
+    assert!(has_row());
+    let before = index.load_metas().unwrap().opstamp;
+
+    let mut state = name_state();
+    state.set(&brief, 1, 1);
+    state.persist().unwrap();
+    state.remove(&brief);
+    state.remove(&tool);
+    state.persist().unwrap();
+    backfill.note_changes(state.take_changes());
+    run_until_done(&index, &mut None, &f, &mut backfill);
+
+    assert!(!has_row());
+    assert_eq!(index.load_metas().unwrap().opstamp, before);
+}
+
+/// A batch that failed after its commit left the document and no row.
+#[test]
+fn document_without_a_row_is_dropped() {
+    let _lock = env_lock();
+    let base = crate::test_env::scratch_dir("bs-backfill-gone-rowless");
+    let _env = backfill_env(&base, "250", "0");
+    let gone = base.join("gone.md");
+    std::fs::write(&gone, b"vanished body").unwrap();
+    catalogue_files(std::slice::from_ref(&gone));
+    let index = crate::index::open_content_or_create(&crate::paths::content_index_dir()).unwrap();
+    let f = crate::index::content_fields(&index).unwrap();
+    let mut backfill = ContentBackfill::new(Arc::default());
+    let mut writer = None;
+    run_until_done(&index, &mut writer, &f, &mut backfill);
+    let mut rows =
+        catalogue::State::open(&crate::paths::state_db_path(), CONTENT_NAMESPACE).unwrap();
+    rows.remove(&gone);
+    rows.persist().unwrap();
+    backfill.retry_after_failure();
+
+    let mut state = name_state();
+    state.remove(&gone);
+    state.persist().unwrap();
+    backfill.note_changes(state.take_changes());
+    run_until_done(&index, &mut writer, &f, &mut backfill);
+
+    assert_eq!(content_hits(&index, "vanished"), 0);
+}
+
+/// Too many new files to list say nothing about deletions, which stay listed.
+#[test]
+fn overflow_scans_after_deletions() {
+    let _lock = env_lock();
+    let base = crate::test_env::scratch_dir("bs-backfill-overflow");
+    let _env = backfill_env(&base, "250", "0");
+    let mut state = name_state();
+    state.set(&base.join("old.md"), 1, 1);
+    state.persist().unwrap();
+    state.take_changes();
+    for deletes in [false, true] {
+        let mut backfill = ContentBackfill::new(Arc::default());
+        backfill.deletion_seen = false;
+        backfill.full = false;
+        for n in 0..=MAX_LISTED {
+            state.set(&base.join(format!("{n}.txt")), 1, 1);
+        }
+        if deletes {
+            state.remove(&base.join("old.md"));
+        }
+        state.persist().unwrap();
+        backfill.note_changes(state.take_changes());
+        assert!(backfill.full);
+        assert_eq!(backfill.deletion_seen, deletes);
+    }
+}
+
 #[test]
 fn failed_batch_is_read_again() {
     let _lock = env_lock();
@@ -428,9 +574,10 @@ fn segment_sizes(index: &Index) -> Vec<u32> {
     sizes
 }
 
-fn compact(index: &Index, mut writer: IndexWriter) {
-    compact_when_worth_it(index, &mut writer, "test");
-    writer.wait_merging_threads().unwrap();
+fn compact(index: &Index, writer: IndexWriter) {
+    let mut writer = Some(writer);
+    compact_when_worth_it(index, &mut writer, "test").unwrap();
+    close_index_writer(&mut writer).unwrap();
 }
 
 #[test]

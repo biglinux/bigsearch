@@ -19,7 +19,7 @@ mod rows;
 pub(crate) use changes::{Changes, MAX_LISTED};
 pub use listing::CatalogueReader;
 pub(crate) use listing::ListOrder;
-use rows::{merge_scan_rows, write_pending};
+use rows::{ScanRow, merge_scan_rows, write_pending};
 
 /// The files the content pass has read, with the mtime and size they had.
 pub(crate) const CONTENT_NAMESPACE: &str = "content";
@@ -52,10 +52,20 @@ pub(crate) enum ScanChange {
         path: PathBuf,
         mtime: i64,
         size: u64,
+        is_file: bool,
         recorded: Option<(i64, u64)>,
     },
     /// In the catalogue, not seen by the pass.
     Gone(PathBuf),
+}
+
+/// What a pass over the sources compares and keeps of an entry on disk.
+#[derive(Clone, Copy)]
+pub(crate) struct Found {
+    pub mtime: i64,
+    pub size: u64,
+    /// A regular file, neither a folder nor a link.
+    pub is_file: bool,
 }
 
 /// A row that differs in another namespace, or is absent there.
@@ -255,25 +265,26 @@ impl State {
                 CREATE TEMP TABLE current_scan_seen (
                     path TEXT PRIMARY KEY,
                     mtime INTEGER,
-                    size INTEGER
+                    size INTEGER,
+                    is_file INTEGER NOT NULL DEFAULT 0
                 ) WITHOUT ROWID;
                 ",
             )
             .context("initialize scan seen table")
     }
 
-    /// Marks `path` as seen by the current pass, with the `(mtime, size)` found on disk
-    /// when the pass compares them (see [`Self::scan_changes_after`]).
-    pub(crate) fn mark_seen(&mut self, path: &Path, found: Option<(i64, u64)>) -> Result<()> {
-        let (mtime, size) = found.map_or((None, None), |(mtime, size)| {
-            (Some(mtime), Some(u64_to_db_size(size)))
-        });
+    /// Marks `path` as seen by the current pass, with what was found on disk when the
+    /// pass compares it (see [`Self::scan_changes_after`]).
+    pub(crate) fn mark_seen(&mut self, path: &Path, found: Option<Found>) -> Result<()> {
+        let mtime = found.map(|found| found.mtime);
+        let size = found.map(|found| u64_to_db_size(found.size));
+        let is_file = found.is_some_and(|found| found.is_file);
         self.conn
             .prepare_cached(
-                "INSERT OR REPLACE INTO temp.current_scan_seen(path, mtime, size)
-                 VALUES (?1, ?2, ?3)",
+                "INSERT OR REPLACE INTO temp.current_scan_seen(path, mtime, size, is_file)
+                 VALUES (?1, ?2, ?3, ?4)",
             )
-            .and_then(|mut stmt| stmt.execute(params![key(path), mtime, size]))
+            .and_then(|mut stmt| stmt.execute(params![key(path), mtime, size, is_file]))
             .map(|_| ())
             .context("mark path seen")
     }
@@ -287,11 +298,16 @@ impl State {
         after: &str,
         limit: usize,
     ) -> Result<(Vec<ScanChange>, Option<String>)> {
-        let page = |sql: &str,
-                    namespace: Option<&str>|
-         -> Result<Vec<(String, Option<i64>, Option<i64>)>> {
+        let page = |sql: &str, namespace: Option<&str>| -> Result<Vec<ScanRow>> {
             let mut stmt = self.conn.prepare_cached(sql).context("prepare scan page")?;
-            let row = |row: &rusqlite::Row<'_>| Ok((row.get(0)?, row.get(1)?, row.get(2)?));
+            let row = |row: &rusqlite::Row<'_>| {
+                Ok(ScanRow {
+                    path: row.get(0)?,
+                    mtime: row.get(1)?,
+                    size: row.get(2)?,
+                    is_file: row.get(3)?,
+                })
+            };
             let rows = match namespace {
                 Some(namespace) => stmt.query_map(params![namespace, after, limit as i64], row),
                 None => stmt.query_map(params![after, limit as i64], row),
@@ -300,7 +316,7 @@ impl State {
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         };
         let seen = page(
-            "SELECT path, mtime, size FROM temp.current_scan_seen
+            "SELECT path, mtime, size, is_file FROM temp.current_scan_seen
               WHERE path > ?1 ORDER BY path LIMIT ?2",
             None,
         )?;
@@ -308,16 +324,16 @@ impl State {
             Vec::new()
         } else {
             page(
-                "SELECT path, mtime, size FROM file_state
+                "SELECT path, mtime, size, 0 FROM file_state
                   WHERE namespace = ?1 AND path > ?2 ORDER BY path LIMIT ?3",
                 Some(&self.namespace),
             )?
         };
         // Past the last row of a full page the other side may still hold smaller paths,
         // so the merge stops there.
-        let full_end = |rows: &[(String, Option<i64>, Option<i64>)]| {
+        let full_end = |rows: &[ScanRow]| {
             (rows.len() == limit)
-                .then(|| rows.last().map(|row| row.0.clone()))
+                .then(|| rows.last().map(|row| row.path.clone()))
                 .flatten()
         };
         let end = match (full_end(&seen), full_end(&known)) {
@@ -408,6 +424,40 @@ impl State {
                 limit as i64
             ],
             "orphan namespace paths",
+        )
+    }
+
+    /// The rows of `path` and of everything below it that `other_namespace` lacks, at
+    /// most `limit`. It reads those rows alone, where [`Self::paths_missing_from`] reads
+    /// the whole namespace.
+    pub(crate) fn tree_missing_from(
+        &self,
+        other_namespace: &str,
+        path: &str,
+        limit: usize,
+    ) -> Result<Vec<PathBuf>> {
+        let (low, high) = subtree_range(path);
+        // Two selects: SQLite seeks neither side of `path = ? OR (path >= ? AND ...)`.
+        self.path_page(
+            "
+            SELECT mine.path
+            FROM (SELECT path FROM file_state WHERE namespace = ?1 AND path = ?3
+                  UNION ALL
+                  SELECT path FROM file_state
+                   WHERE namespace = ?1 AND path >= ?4 AND path < ?5) AS mine
+            WHERE NOT EXISTS (
+                SELECT 1 FROM file_state WHERE namespace = ?2 AND path = mine.path)
+            LIMIT ?6
+            ",
+            params![
+                self.namespace,
+                other_namespace,
+                path,
+                low,
+                high,
+                limit as i64
+            ],
+            "orphan tree paths",
         )
     }
 

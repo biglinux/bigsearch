@@ -85,11 +85,9 @@ impl MetaWatch {
     fn start(root: &Path) -> Option<Self> {
         let callbacks = Arc::new(WatchCallbackList::default());
         let fired = callbacks.clone();
-        // Only the kinds that can publish a commit: notify's default adds IN_OPEN, and
-        // every reload opens files in this folder.
-        let config = Config::default().with_event_kinds(
-            EventKindMask::CREATE | EventKindMask::MODIFY_DATA | EventKindMask::MODIFY_NAME,
-        );
+        // Only a rename publishes a commit. The writes of its segment files would wake
+        // this thread tens of times before it, and IN_OPEN at every reload.
+        let config = Config::default().with_event_kinds(EventKindMask::MODIFY_NAME);
         let mut watcher = RecommendedWatcher::new(
             move |event: notify::Result<notify::Event>| {
                 // A commit may be among the events the watch lost.
@@ -114,15 +112,11 @@ impl MetaWatch {
 }
 
 /// Whether `event` is the rename of a new `meta.json` into place, which publishes a
-/// commit. A read must not count, or each reload would cause another. Of a rename only
-/// the arrival counts: inotify reports it again as the `Both` pair.
+/// commit. Only the arrival counts: inotify reports the rename again as the `Both` pair.
 fn is_meta_commit(event: &notify::Event) -> bool {
     matches!(
         event.kind,
-        EventKind::Create(_)
-            | EventKind::Modify(
-                ModifyKind::Name(RenameMode::To) | ModifyKind::Data(_) | ModifyKind::Any
-            )
+        EventKind::Modify(ModifyKind::Name(RenameMode::To))
     ) && event
         .paths
         .iter()

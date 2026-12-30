@@ -137,23 +137,16 @@ pub fn run(
     // covers its saves.
     let walked = matches!(scope.dirs, StartDirs::Walked(..));
     let catch_up = watch_initial_dirs(&mut watches, scope.roots, scope.dirs, scope.started);
-    // The writer lives as long as the daemon and its batches are small, so it gets
-    // tantivy's minimum arena: it is the largest part of the resident memory.
-    let mut writer = None;
-    let caught_up = crate::index::background_writer(&index)
-        .context("index writer")
-        .and_then(|opened| {
-            writer = Some(opened);
-            catch_up_at_start(
-                &mut writer,
-                &f,
-                &mut watches,
-                &mut state,
-                &path_scope,
-                catch_up,
-            )?;
-            watches.record_run(scope.started)
-        });
+    let mut names = NameIndex { index, open: None };
+    let caught_up = catch_up_at_start(
+        &mut names,
+        &f,
+        &mut watches,
+        &mut state,
+        &path_scope,
+        catch_up,
+    )
+    .and_then(|()| watches.record_run(scope.started));
     // The first content pass compares the whole catalogue: only the versions
     // worker needs the catch-up's list.
     let changes = state.take_changes();
@@ -177,7 +170,7 @@ pub fn run(
         heard: inotify.heard,
         path_scope,
         content_writer: None,
-        writer,
+        names,
         content_fields,
         f,
         rx,
@@ -185,7 +178,6 @@ pub fn run(
         state,
         roots: scope.roots,
         content_index,
-        index,
     };
     let status = match caught_up {
         Ok(()) => {
@@ -304,7 +296,7 @@ struct WatchLoop<'a> {
     heard: Arc<Heard>,
     path_scope: scan::Scope,
     content_writer: Option<IndexWriter>,
-    writer: Option<IndexWriter>,
+    names: NameIndex,
     content_fields: ContentFields,
     f: Fields,
     rx: Receiver<WatchMessage>,
@@ -312,7 +304,6 @@ struct WatchLoop<'a> {
     state: State,
     roots: &'a [PathBuf],
     content_index: Index,
-    index: Index,
 }
 
 impl WatchLoop<'_> {
@@ -342,7 +333,7 @@ impl WatchLoop<'_> {
     /// next start parks the rows of documents replaced while nothing listened.
     fn outlast_failure(mut self) -> i32 {
         self.forget_failed_run();
-        self.writer = None;
+        self.names.open = None;
         self.content_writer = None;
         self.status.set_activity(Activity::Failed);
         let deadline = Instant::now() + failure_wait();
@@ -412,6 +403,10 @@ impl WatchLoop<'_> {
     fn next_message(&mut self) -> Result<WatchMessage> {
         loop {
             self.settle_origins();
+            let open_files_wait = self.heard.open_files_wait();
+            if open_files_wait == Some(Duration::ZERO) {
+                return Ok(WatchMessage::Heard);
+            }
             // The versions pass also runs with no indexing left, or none before a
             // cooldown ends: a document must not wait for that to get its first version.
             let history_page = !self.history_pass_done && !self.status.is_paused();
@@ -429,12 +424,16 @@ impl WatchLoop<'_> {
             let settle_wait = self
                 .origin_departures
                 .wait()
+                .into_iter()
+                .chain(open_files_wait)
+                .min()
                 .filter(|wait| idle_wait.is_none_or(|idle_wait| *wait < idle_wait));
             let received = match settle_wait.or(idle_wait) {
                 Some(wait) => self.rx.recv_timeout(wait),
                 None => self.rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
             match received {
+                Ok(WatchMessage::Heard) if self.heard.open_files_wait().is_some() => {}
                 Ok(message) => return Ok(message),
                 Err(RecvTimeoutError::Disconnected) => {
                     anyhow::bail!("every sender of the watcher's messages is gone")
@@ -471,10 +470,13 @@ impl WatchLoop<'_> {
             // Nothing left to read: time to merge segments, unless on battery.
             Ok(true) if !crate::throttle::on_battery() => {
                 self.content_backfill.failures = 0;
-                compact_when_worth_it(&self.index, active_index_writer(&mut self.writer), "name");
-                match open_content_writer(&self.content_index, &mut self.content_writer) {
-                    Ok(content) => compact_when_worth_it(&self.content_index, content, "content"),
-                    Err(e) => log::warn!("content index not compacted: {e:#}"),
+                for (index, writer, label) in [
+                    (&self.names.index, &mut self.names.open, "name"),
+                    (&self.content_index, &mut self.content_writer, "content"),
+                ] {
+                    if let Err(e) = compact_when_worth_it(index, writer, label) {
+                        log::warn!("{label} index not compacted: {e:#}");
+                    }
                 }
             }
             Ok(_) => self.content_backfill.failures = 0,
@@ -590,7 +592,7 @@ impl WatchLoop<'_> {
         // row would have the content pass skip it.
         content::mark_content_stale([&path]).context("mark content stale")?;
         let outcome = reconcile_forced(
-            active_index_writer(&mut self.writer),
+            &mut self.names,
             &self.f,
             &mut self.watches,
             &mut self.state,
@@ -625,10 +627,10 @@ impl WatchLoop<'_> {
         // Before anything is cleared: a start that trusted the run would not walk.
         self.watches.walk_begins()?;
         let offline = scan::retained_offline_roots();
-        let name_writer = active_index_writer(&mut self.writer);
+        let name_writer = self.names.writer()?;
         crate::index::delete_except(name_writer, self.f.path, None, &offline)
             .context("rebuild clear index")?;
-        let content_writer = open_content_writer(&self.content_index, &mut self.content_writer)?;
+        let content_writer = open_index_writer(&self.content_index, &mut self.content_writer)?;
         crate::index::delete_except(content_writer, self.content_fields.path, None, &offline)
             .context("rebuild clear content index")?;
         // Before the commit: a stop between the two leaves documents to read again,
@@ -726,7 +728,7 @@ impl WatchLoop<'_> {
         folders: &std::collections::BTreeSet<PathBuf>,
     ) -> Result<scan::ReconcileOutcome> {
         let mut outcome = reconcile_batch(
-            active_index_writer(&mut self.writer),
+            &mut self.names,
             &self.f,
             &mut self.watches,
             &mut self.state,
@@ -736,7 +738,7 @@ impl WatchLoop<'_> {
         )?;
         for folder in folders {
             outcome.absorb(reconcile_forced(
-                active_index_writer(&mut self.writer),
+                &mut self.names,
                 &self.f,
                 &mut self.watches,
                 &mut self.state,
@@ -823,11 +825,12 @@ impl WatchLoop<'_> {
                 }
             }
         }
+        let name_writer = self.names.writer()?;
         let walked = self
             .watches
             .relist(roots.iter().map(PathBuf::as_path), |watches| {
                 scan::reconcile_inline(
-                    active_index_writer(&mut self.writer),
+                    name_writer,
                     &self.f,
                     &mut self.state,
                     &roots,
@@ -853,12 +856,12 @@ impl WatchLoop<'_> {
         walk_started: Option<SystemTime>,
     ) -> Result<()> {
         if outcome.index_changed {
-            active_index_writer(&mut self.writer)
+            self.names
+                .writer()?
                 .commit()
                 .context("commit incremental")?;
-            recycle_background_writer(&self.index, &mut self.writer)
-                .context("recycle index writer")?;
         }
+        close_index_writer(&mut self.names.open)?;
         self.watches.persist()?;
         if outcome.any() {
             self.state.persist()?;
@@ -877,16 +880,17 @@ impl WatchLoop<'_> {
     }
 }
 
-fn active_index_writer(writer: &mut Option<IndexWriter>) -> &mut IndexWriter {
-    writer.as_mut().expect("watcher index writer is available")
+/// The name index and its writer, open from the first change to its commit: one at rest
+/// holds three threads and a queue of 2.4 MB.
+struct NameIndex {
+    index: Index,
+    open: Option<IndexWriter>,
 }
 
-fn recycle_background_writer(index: &Index, writer: &mut Option<IndexWriter>) -> Result<()> {
-    let wait_result = close_index_writer(writer);
-    let next_writer =
-        crate::index::background_writer(index).context("open recycled index writer")?;
-    *writer = Some(next_writer);
-    wait_result
+impl NameIndex {
+    fn writer(&mut self) -> Result<&mut IndexWriter> {
+        open_index_writer(&self.index, &mut self.open)
+    }
 }
 
 fn close_index_writer(writer: &mut Option<IndexWriter>) -> Result<()> {
@@ -897,14 +901,14 @@ fn close_index_writer(writer: &mut Option<IndexWriter>) -> Result<()> {
         .context("wait previous index writer")
 }
 
-fn open_content_writer<'a>(
+fn open_index_writer<'a>(
     index: &Index,
     writer: &'a mut Option<IndexWriter>,
 ) -> Result<&'a mut IndexWriter> {
-    if writer.is_none() {
-        *writer = Some(crate::index::background_writer(index).context("content index writer")?);
+    match writer {
+        Some(open) => Ok(open),
+        None => Ok(writer.insert(crate::index::background_writer(index).context("index writer")?)),
     }
-    Ok(active_index_writer(writer))
 }
 
 /// Offer the versions worker one page of the catalogue, and return whether the pass

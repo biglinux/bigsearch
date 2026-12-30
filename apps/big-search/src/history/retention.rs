@@ -17,12 +17,20 @@ const DAY: i64 = 24 * HOUR;
 /// The versions that count toward the budget: all but the newest of each document, which
 /// shares the live file's blocks. That of a deleted document may be its only copy left, so
 /// it is not counted either; a copy without a record (`super::orphans`) is.
-const COUNTED: &str = "(v.id <> (SELECT id FROM versions
-                                  WHERE file_id = v.file_id
-                                  ORDER BY saved_at DESC, id DESC LIMIT 1)
-                        OR EXISTS (SELECT 1 FROM files
-                                    WHERE id = v.file_id
-                                      AND current_path IS NULL AND parked_from IS NULL))";
+///
+/// Only a document with a second version, or a copy without a record, can count: the
+/// indexes find those, and the rows of nearly every document stay unread.
+const COUNTED: &str = "(v.file_id IN (SELECT file_id FROM versions
+                                       GROUP BY file_id HAVING COUNT(*) > 1
+                                      UNION ALL
+                                      SELECT id FROM files
+                                       WHERE current_path IS NULL AND parked_from IS NULL)
+                        AND (v.id <> (SELECT id FROM versions
+                                       WHERE file_id = v.file_id
+                                       ORDER BY saved_at DESC, id DESC LIMIT 1)
+                             OR EXISTS (SELECT 1 FROM files
+                                         WHERE id = v.file_id
+                                           AND current_path IS NULL AND parked_from IS NULL)))";
 
 impl History {
     /// Thin one document's versions by time, then by count: one per clock hour for the
