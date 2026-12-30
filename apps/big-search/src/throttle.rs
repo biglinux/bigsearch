@@ -1,16 +1,9 @@
-//! Keeps indexing out of the way of queries and of other programs: the indexer's
-//! threads take a lower class and a cgroup of their own, and `pace` says how long they
-//! rest. Query threads keep the service's priority.
+//! Background-priority hints and bounded backoff for indexing contention.
+//! Applied per-thread (Linux scheduling policy, nice and ioprio are per-task):
+//! call from the indexing thread, leaving the query thread at normal priority.
 
-mod pace;
-
-pub use pace::Load;
-pub(crate) use pace::on_battery;
-pub(crate) use pace::{backfill_pace, begin_batch_window, yield_for_pressure};
-use std::io::Write as _;
-
-/// `struct sched_attr` as of Linux 5.3 (`SCHED_ATTR_SIZE_VER1`): libc's lacks the
-/// utilization clamps.
+/// `struct sched_attr` as of Linux 5.3 (`SCHED_ATTR_SIZE_VER1`): libc's lacks
+/// the utilization clamps.
 #[repr(C)]
 struct SchedAttr {
     size: u32,
@@ -25,25 +18,32 @@ struct SchedAttr {
     sched_util_max: u32,
 }
 
-/// The highest utilization the indexer may show the frequency driver, out of 1024:
-/// under `schedutil`, half of a CPU's capacity keeps a core below its base clock,
-/// without turbo.
+/// Highest utilization the indexer may ask the CPU frequency for, out of 1024:
+/// half the CPU's own capacity, which under `schedutil` keeps a core just below
+/// its base clock: no turbo for background work.
 pub(crate) const INDEXER_UTIL_MAX: u32 = 512;
 
-/// Lowers the calling thread, and the programs it starts, to background priority. Each
-/// step stands alone: a kernel that refuses one still takes the others.
+/// Lower the calling thread, and the programs it starts, to background
+/// priority. Best-effort: each step stands alone, so a kernel that refuses one
+/// still gets the others.
 ///
-/// - The indexer's cgroup, when [`prepare_idle_cgroup`] made one: it runs on CPU time
-///   the query threads leave.
-/// - `SCHED_IDLE`: a normal task of the same cgroup that wakes preempts the thread at
-///   once. A policy counts only inside its cgroup.
-/// - The utilization clamp (`INDEXER_UTIL_MAX`), on the thread and on its cgroup:
-///   only `schedutil` honors it, and drivers that pick frequencies in hardware do not.
-/// - nice 19, for kernels that refuse `SCHED_IDLE`, and idle I/O priority, which the
-///   BFQ disk scheduler honors.
+/// - The indexer's cgroup ([`prepare_idle_cgroup`]), when the daemon has one:
+///   it runs only on CPU time the query threads leave. Against other programs
+///   the unit as a whole, indexing included, competes at its own CPU weight.
+/// - `SCHED_IDLE`: a normal task of the same cgroup that wakes preempts the
+///   thread at once. A thread's policy only counts inside its cgroup, so
+///   without the indexer's cgroup it still puts the indexer behind the query
+///   threads, and a program sharing a core with the indexer loses a large
+///   share of it either way.
+/// - The utilization clamp (`INDEXER_UTIL_MAX`), on the thread and on the
+///   indexer's cgroup, holds the clock down where the frequency driver follows
+///   the scheduler (`schedutil`); drivers that pick frequencies in hardware
+///   (`intel_pstate`/`amd-pstate` active) ignore it.
+/// - nice 19 for kernels that refuse `SCHED_IDLE`, and idle I/O priority, which
+///   the BFQ disk scheduler honors.
 pub fn lower_priority() {
-    // On a loaded machine a test service at idle priority gets no CPU and misses every
-    // wait its test sets.
+    // A test daemon at idle priority gets no CPU on a loaded machine and
+    // misses every wait its test sets.
     if crate::settings::test_seam("BIG_SEARCH_KEEP_PRIORITY").is_some() {
         return;
     }
@@ -59,8 +59,8 @@ pub fn lower_priority() {
         sched_util_min: 0,
         sched_util_max: INDEXER_UTIL_MAX,
     };
-    // Every thread meets the same kernel and sandbox: only the first one lowered
-    // reports what they refuse.
+    // Every thread meets the same kernel and sandbox: only the first one
+    // lowered reports what they refuse.
     let report = !PRIORITY_REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed);
     // SAFETY: setpriority on the calling thread (who = 0).
     if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) } != 0 && report {
@@ -130,9 +130,14 @@ fn lower_policy_unclamped(refused: &std::io::Error, report: bool) {
     }
 }
 
-/// Runs `start` on a short-lived lowered thread, so the threads it spawns take the
-/// indexer's class and the caller keeps its own: an unprivileged thread cannot raise
-/// its nice value back.
+/// Run `start` on a short-lived thread lowered by [`lower_priority`] and
+/// return what it returns, so the threads `start` spawns take the indexer's
+/// class while the caller keeps its own: an unprivileged thread cannot raise
+/// its nice value back once lowered.
+///
+/// # Errors
+///
+/// Returns an error when the thread cannot be spawned.
 pub fn spawn_lowered<T: Send>(start: impl FnOnce() -> T + Send) -> std::io::Result<T> {
     std::thread::scope(|scope| {
         let starter = std::thread::Builder::new().spawn_scoped(scope, || {
@@ -154,13 +159,23 @@ struct IdleCgroup {
 
 static IDLE_CGROUP: std::sync::OnceLock<IdleCgroup> = std::sync::OnceLock::new();
 
-/// Makes the indexer a cgroup of its own, `main/index`, that runs on CPU time the query
-/// threads in `main` leave: by `cpu.idle` (Linux 5.15), or the lowest weight on older
-/// kernels. Returns how, for the log; `None` leaves every thread where it is.
+/// Make the indexer a cgroup of its own that runs only on CPU time the query
+/// threads leave. `cpu.idle` ranks a group only against its siblings: against
+/// other programs the unit, indexing included, competes at its own CPU weight.
+/// Returns how, for the log; `None` leaves every thread where it is.
 ///
-/// Only under systemd delegation (`Delegate=cpu`, `DelegateSubgroup=main`), which makes
-/// a group for the service alone: started any other way, its cgroup belongs to another
-/// program.
+/// Only under systemd delegation: the unit's `Delegate=cpu` and
+/// `DelegateSubgroup=main` put the daemon in `<unit>.service/main`, a group
+/// systemd creates for nothing else, and hand it that subtree; with
+/// `ProtectControlGroups=private` the unit's group is the root of the daemon's
+/// own cgroup namespace and the path reads `/main`. Started any other way
+/// (from a terminal, a session scope) the daemon's cgroup belongs to someone
+/// else and is left alone.
+///
+/// The layout is cgroup v2's threaded mode, which lets the threads of one
+/// process sit in different groups: `main` keeps the process and the query
+/// thread at normal weight; `main/index`, threaded, gets `cpu.idle` (Linux
+/// 5.15), or the lowest weight on older kernels.
 pub fn prepare_idle_cgroup() -> Option<&'static str> {
     let own = delegated_cgroup()?;
     let unit = own.parent()?;
@@ -211,9 +226,10 @@ pub fn prepare_idle_cgroup() -> Option<&'static str> {
     Some(how)
 }
 
-/// Gives the indexer's cgroup the clamp that the service's sandbox refuses its threads.
-/// Returns whether it holds; a kernel without cgroup utilization clamping has no such
-/// file.
+/// Give the indexer's cgroup `index` the clamp of every indexer thread, which
+/// the service's sandbox refuses a thread of its own (`lower_priority`).
+/// Whether it holds; absent on a kernel built without cgroup utilization
+/// clamping.
 fn clamp_cgroup(index: &std::path::Path) -> bool {
     let percent = f64::from(INDEXER_UTIL_MAX) * 100.0 / 1024.0;
     let written = std::fs::OpenOptions::new()
@@ -230,20 +246,21 @@ fn clamp_cgroup(index: &std::path::Path) -> bool {
 
 /// This process's cgroup, when systemd delegated it as `<unit>.service/main`.
 fn delegated_cgroup() -> Option<std::path::PathBuf> {
-    own_cgroup_dir().filter(|own| is_delegated(own))
+    let own = own_cgroup_dir()?;
+    let unit = own.parent()?;
+    let delegated = own.file_name()? == "main"
+        && (unit == std::path::Path::new(CGROUP_ROOT)
+            || unit
+                .file_name()?
+                .to_str()
+                .is_some_and(|name| name.ends_with(".service")));
+    delegated.then_some(own)
 }
 
-/// `<unit>.service/main`, or `main` at the root of a cgroup namespace.
-fn is_delegated(own: &std::path::Path) -> bool {
-    own.file_name().is_some_and(|name| name == "main")
-        && own.parent().is_some_and(|unit| {
-            unit == std::path::Path::new(CGROUP_ROOT)
-                || unit.extension().is_some_and(|kind| kind == "service")
-        })
-}
-
-/// Returns freed heap pages to the kernel after a burst of indexing: glibc retains
-/// them, and a resident service would hold its peak for good.
+/// Return freed heap pages to the kernel. glibc retains them by default, so a
+/// resident daemon would keep the indexing-burst peak as RSS forever. Called on
+/// the transition to idle after an indexing burst; the idle footprint then
+/// reflects the idle working set. Best-effort, glibc-only.
 pub fn release_idle_memory() {
     #[cfg(target_env = "gnu")]
     // SAFETY: malloc_trim only releases free arena pages; thread-safe.
@@ -252,8 +269,294 @@ pub fn release_idle_memory() {
     }
 }
 
+use std::io::{Read, Write};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+// Read on demand, at most once per second across extraction workers. No new
+// monitor thread, timer, or privileged PSI trigger. Never called by queries.
+static PRESSURE: Mutex<Option<(Instant, Duration)>> = Mutex::new(None);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Pressure {
+    some: f64,
+    full: f64,
+}
+
+fn parse_pressure(text: &str) -> Option<Pressure> {
+    let mut some = None;
+    let mut full = None;
+    for line in text.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let kind = fields.next()?;
+        if !matches!(kind, "some" | "full") {
+            continue;
+        }
+        let value = fields
+            .find_map(|field| field.strip_prefix("avg10="))?
+            .parse::<f64>()
+            .ok()?;
+        if !value.is_finite() || !(0.0..=100.0).contains(&value) {
+            return None;
+        }
+        let slot = if kind == "some" { &mut some } else { &mut full };
+        if slot.replace(value).is_some() {
+            return None;
+        }
+    }
+    Some(Pressure {
+        some: some?,
+        full: full?,
+    })
+}
+
+fn read_pressure(path: impl AsRef<std::path::Path>) -> Option<Pressure> {
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(4097)
+        .read_to_string(&mut text)
+        .ok()?;
+    if text.len() > 4096 {
+        return None;
+    }
+    parse_pressure(&text)
+}
+
+fn pressure_delay(memory: Option<Pressure>, io: Option<Pressure>) -> Duration {
+    // Policy thresholds, not measured optima. Unknown PSI adds no delay.
+    if memory.is_some_and(|p| p.full >= 2.0 || p.some >= 20.0) {
+        Duration::from_millis(250)
+    } else if io.is_some_and(|p| p.full >= 10.0 || p.some >= 50.0) {
+        Duration::from_millis(100)
+    } else {
+        Duration::ZERO
+    }
+}
+
+/// How contended the machine is, as far as background extraction should care.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Load {
+    Calm,
+    Moderate,
+    Busy,
+    Heavy,
+}
+
+/// What the machine looked like over the last backfill cycle.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Signals {
+    /// I/O stall of this service's own tasks (cgroup PSI, `some avg10`).
+    own_io: f64,
+    /// I/O stall of everything else: system `some` minus this service's own.
+    others_io: f64,
+    memory: Option<Pressure>,
+    /// CPU the rest of the machine used, in logical CPUs, since the previous batch.
+    others_cores: f64,
+    /// Physical cores this process may run on, and whether some carry two
+    /// hardware threads (SMT); see [`topology`].
+    cores: f64,
+    smt: bool,
+    /// Extraction workers that will run at once.
+    workers: f64,
+    on_battery: bool,
+}
+
+/// How much this service would be in the way where the unit's CPU weight cannot
+/// see it: an SMT sibling, memory, disk and battery (DESIGN.md section 7).
+fn classify_load(signals: Signals) -> Load {
+    let Signals {
+        own_io,
+        others_io,
+        memory,
+        others_cores,
+        cores,
+        smt,
+        workers,
+        on_battery,
+    } = signals;
+    let free_cores = cores - others_cores;
+    if memory.is_some_and(|p| p.full >= 2.0 || p.some >= 20.0)
+        || own_io >= 50.0
+        || (smt && free_cores <= 0.0)
+    {
+        Load::Heavy
+    } else if on_battery || own_io >= 20.0 || others_io >= 10.0 || (smt && free_cores < workers) {
+        Load::Busy
+    } else if own_io >= 5.0 || others_io >= 3.0 {
+        Load::Moderate
+    } else {
+        Load::Calm
+    }
+}
+
+/// Physical cores and whether any carries two hardware threads, over the CPUs
+/// this process may run on; read once. Hardware threads of one core list each
+/// other in `thread_siblings_list`. A CPU whose topology cannot be read counts
+/// as a core of its own.
+fn topology() -> (f64, bool) {
+    static TOPOLOGY: std::sync::OnceLock<(f64, bool)> = std::sync::OnceLock::new();
+    *TOPOLOGY.get_or_init(|| {
+        // SAFETY: a zeroed cpu_set_t is a valid empty set; sched_getaffinity
+        // writes at most size_of::<cpu_set_t>() bytes into it.
+        let mut allowed: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        // SAFETY: pid 0 is this thread; `allowed` is valid for the size passed.
+        let read = unsafe {
+            libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut allowed)
+        } == 0;
+        let mut cores = std::collections::HashSet::new();
+        let mut logical = 0usize;
+        for cpu in 0..libc::CPU_SETSIZE as usize {
+            // SAFETY: cpu < CPU_SETSIZE, the bit count of a cpu_set_t.
+            if !(read && unsafe { libc::CPU_ISSET(cpu, &allowed) }) {
+                continue;
+            }
+            logical += 1;
+            let siblings = std::fs::read_to_string(format!(
+                "/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
+            ))
+            .map_or_else(|_| cpu.to_string(), |list| list.trim().to_owned());
+            cores.insert(siblings);
+        }
+        if logical == 0 {
+            let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+            return (cpus as f64, false);
+        }
+        log::info!(
+            "pacing for {} cores, {logical} hardware threads",
+            cores.len()
+        );
+        (cores.len() as f64, logical > cores.len())
+    })
+}
+
+/// Rest after a batch that took `work`: a duty cycle of 80 % on a calm
+/// machine, 50 %, 20 %, and a fixed long rest under real pressure.
+fn pause_after(work: Duration, load: Load) -> Duration {
+    match load {
+        Load::Calm => (work / 4).max(Duration::from_millis(50)),
+        Load::Moderate => work.max(Duration::from_secs(1)),
+        Load::Busy => (work * 4).max(Duration::from_secs(5)),
+        Load::Heavy => Duration::from_secs(30),
+    }
+}
+
+/// How long the content backfill should rest after a batch that took `work`,
+/// and the load that decided it.
+///
+/// The duty cycle is kept on the CPU time the service used in the batch, not
+/// on the batch's wall time: at idle priority on a busy machine most of that
+/// time is spent waiting for a CPU, which harms nobody, and resting four times
+/// as long as that waiting would turn a half-minute batch into a two-minute
+/// pause.
+pub fn backfill_pace(work: Duration) -> (Load, Duration) {
+    let cgroup = own_cgroup_dir();
+    let own = |name: &str| {
+        cgroup
+            .as_ref()
+            .and_then(|dir| read_pressure(dir.join(name)))
+            .map_or(0.0, |p| p.some)
+    };
+    let own_io = own("io.pressure");
+    let system_io = read_pressure("/proc/pressure/io").map_or(0.0, |p| p.some);
+    let (cores, smt) = topology();
+    let (others_cores, own_cpu) = window_usage(cgroup.as_deref());
+    let load = classify_load(Signals {
+        own_io,
+        others_io: (system_io - own_io).max(0.0),
+        memory: read_pressure("/proc/pressure/memory"),
+        others_cores,
+        cores,
+        smt,
+        workers: crate::content::default_workers() as f64,
+        on_battery: on_battery(),
+    });
+    let used = own_cpu.map_or(work, |cpu| cpu.min(work));
+    (load, pause_after(used, load))
+}
+
+/// The last `(when, whole-machine busy CPU seconds, this cgroup's CPU seconds)`,
+/// so each backfill cycle measures what the others used during it.
+static CPU_SAMPLE: Mutex<Option<(Instant, f64, f64)>> = Mutex::new(None);
+
+/// Start the window [`backfill_pace`] judges: what the others use while a batch
+/// runs. Measured from the previous batch, the first batch after a quiet spell
+/// would average minutes of idle machine and run flat out under load.
+pub fn begin_cpu_window() {
+    let own = own_cgroup_dir();
+    if let (Some(busy), Some(own)) = (
+        machine_busy_seconds(),
+        own.as_deref().and_then(cgroup_cpu_seconds),
+    ) {
+        *CPU_SAMPLE
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some((Instant::now(), busy, own));
+    }
+}
+
+/// Over the window since the previous call: the cores the rest of the machine
+/// kept busy, and the CPU time this service used. Zero cores and no time on
+/// the first call, and whenever a counter cannot be read.
+fn window_usage(cgroup: Option<&std::path::Path>) -> (f64, Option<Duration>) {
+    let (Some(busy), Some(own)) = (machine_busy_seconds(), cgroup.and_then(cgroup_cpu_seconds))
+    else {
+        return (0.0, None);
+    };
+    let now = Instant::now();
+    let mut sample = CPU_SAMPLE
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let previous = sample.replace((now, busy, own));
+    let Some((then, busy_then, own_then)) = previous else {
+        return (0.0, None);
+    };
+    let wall = now.duration_since(then).as_secs_f64();
+    let own_used = (own - own_then).max(0.0);
+    if wall <= 0.0 {
+        return (0.0, None);
+    }
+    (
+        (((busy - busy_then) - own_used) / wall).max(0.0),
+        Some(Duration::from_secs_f64(own_used)),
+    )
+}
+
+/// Busy CPU time of the whole machine, in seconds: the first line of
+/// `/proc/stat`, everything except idle and iowait (guest time is already
+/// inside user and nice).
+fn machine_busy_seconds() -> Option<f64> {
+    let text = std::fs::read_to_string("/proc/stat").ok()?;
+    let fields: Vec<u64> = text
+        .lines()
+        .next()?
+        .strip_prefix("cpu ")?
+        .split_ascii_whitespace()
+        .map(|field| field.parse().ok())
+        .collect::<Option<_>>()?;
+    let [user, nice, system, _idle, _iowait, irq, softirq, steal, ..] = fields[..] else {
+        return None;
+    };
+    // SAFETY: sysconf has no preconditions.
+    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    (ticks > 0).then(|| (user + nice + system + irq + softirq + steal) as f64 / ticks as f64)
+}
+
+/// CPU time used by everything in `cgroup`, in seconds (`usage_usec`).
+fn cgroup_cpu_seconds(cgroup: &std::path::Path) -> Option<f64> {
+    let text = std::fs::read_to_string(cgroup.join("cpu.stat")).ok()?;
+    let usec: u64 = text
+        .lines()
+        .find_map(|line| line.strip_prefix("usage_usec "))?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(usec as f64 / 1e6)
+}
+
+/// Where systemd mounts the cgroup v2 hierarchy.
 pub const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 
+/// This process's cgroup v2 directory, from the `0::` line of `/proc/self/cgroup`.
 pub(crate) fn own_cgroup_dir() -> Option<std::path::PathBuf> {
     let text = std::fs::read_to_string("/proc/self/cgroup").ok()?;
     let relative = text.lines().find_map(|line| line.strip_prefix("0::"))?;
@@ -262,9 +565,11 @@ pub(crate) fn own_cgroup_dir() -> Option<std::path::PathBuf> {
         .then(|| std::path::Path::new(CGROUP_ROOT).join(relative))
 }
 
-/// Asks the kernel to drop the clean pages it holds of `path`. After a pass over a
-/// whole database, reclaim under the service's memory limit would scan those pages
-/// again and again without freeing one.
+/// Ask the kernel to drop the clean pages it holds of `path`. A pass that reads
+/// a whole database leaves it resident, and reclaim under the service's memory
+/// limit then scans millions of those pages a second without freeing one,
+/// which this call frees at once. A file that cannot be opened, or advice the
+/// kernel refuses, leaves the cache as it was.
 pub(crate) fn release_page_cache(path: &std::path::Path) {
     use std::os::fd::AsRawFd;
     let Ok(file) = std::fs::File::open(path) else {
@@ -277,25 +582,185 @@ pub(crate) fn release_page_cache(path: &std::path::Path) {
     }
 }
 
+/// Whether the machine has a mains supply and none of them is plugged in.
+/// A desktop with no mains entry at all is never "on battery".
+pub(crate) fn on_battery() -> bool {
+    let Ok(supplies) = std::fs::read_dir("/sys/class/power_supply") else {
+        return false;
+    };
+    let mut has_mains = false;
+    for supply in supplies.flatten() {
+        let path = supply.path();
+        let read = |name| std::fs::read_to_string(path.join(name)).unwrap_or_default();
+        if read("type").trim() != "Mains" {
+            continue;
+        }
+        has_mains = true;
+        if read("online").trim() == "1" {
+            return false;
+        }
+    }
+    has_mains
+}
+
+/// Yield briefly before expensive background extraction when PSI reports
+/// contention. The finite wait preserves forward progress and never changes
+/// the user's preferences or the priority of the query/UI thread.
+pub fn yield_for_pressure() {
+    let delay = {
+        let mut sample = PRESSURE.lock().unwrap_or_else(|poison| poison.into_inner());
+        if sample
+            .as_ref()
+            .is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(1))
+        {
+            *sample = Some((
+                Instant::now(),
+                pressure_delay(
+                    read_pressure("/proc/pressure/memory"),
+                    read_pressure("/proc/pressure/io"),
+                ),
+            ));
+        }
+        sample.as_ref().map_or(Duration::ZERO, |(_, delay)| *delay)
+    };
+    // No lock is held while waiting. This code runs only in extraction workers.
+    if !delay.is_zero() {
+        std::thread::sleep(delay);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A cgroup that systemd did not hand over is another program's.
     #[test]
-    fn only_delegated_cgroup_taken() {
-        let below = |path: &str| std::path::Path::new(CGROUP_ROOT).join(path);
-        for own in ["app.slice/big-search.service/main", "main"] {
-            assert!(is_delegated(&below(own)), "{own}");
-        }
-        for own in [
+    fn reads_ten_second_pressure_averages() {
+        let p = parse_pressure("some avg10=21.5 avg60=0 total=999\nfull avg10=2.5 total=123\n")
+            .unwrap();
+        assert_eq!(
+            p,
+            Pressure {
+                some: 21.5,
+                full: 2.5
+            }
+        );
+        assert_eq!(pressure_delay(Some(p), None), Duration::from_millis(250));
+    }
+
+    #[test]
+    fn load_class_follows_signals() {
+        let calm = Pressure {
+            some: 1.0,
+            full: 0.0,
+        };
+        let contended = Pressure {
+            some: 30.0,
+            full: 5.0,
+        };
+        // Four SMT cores, two workers: nothing else running.
+        let idle = Signals {
+            memory: Some(calm),
+            cores: 4.0,
+            smt: true,
+            workers: 2.0,
+            ..Signals::default()
+        };
+        let with = |others_cores: f64, signals: Signals| Signals {
+            others_cores,
+            ..signals
+        };
+        assert_eq!(classify_load(idle), Load::Calm);
+        assert_eq!(classify_load(Signals::default()), Load::Calm);
+        assert_eq!(
+            classify_load(Signals {
+                on_battery: true,
+                ..idle
+            }),
+            Load::Busy
+        );
+        assert_eq!(
+            classify_load(Signals {
+                memory: Some(contended),
+                ..idle
+            }),
+            Load::Heavy
+        );
+        assert_eq!(
+            classify_load(Signals {
+                others_io: 12.0,
+                ..idle
+            }),
+            Load::Busy
+        );
+        // One busy program leaves three free cores for two workers.
+        assert_eq!(classify_load(with(1.0, idle)), Load::Calm);
+        // Two and a half leave one and a half: a worker would share a core.
+        assert_eq!(classify_load(with(2.5, idle)), Load::Busy);
+        // Every core busy: each worker would share one.
+        assert_eq!(classify_load(with(4.0, idle)), Load::Heavy);
+        // Without SMT a busy machine is no reason to wait: a worker takes no
+        // more of a program's CPU than the unit's weight gives it.
+        let no_smt = Signals { smt: false, ..idle };
+        assert_eq!(classify_load(with(4.0, no_smt)), Load::Calm);
+        // One SMT core and one worker: background noise already shares it.
+        let one_core = Signals {
+            cores: 1.0,
+            workers: 1.0,
+            ..idle
+        };
+        assert_eq!(classify_load(with(0.3, one_core)), Load::Busy);
+    }
+
+    #[test]
+    fn backfill_rest_scales_with_load() {
+        let work = Duration::from_secs(2);
+        assert_eq!(pause_after(work, Load::Calm), Duration::from_millis(500));
+        assert_eq!(pause_after(work, Load::Moderate), work);
+        assert_eq!(pause_after(work, Load::Busy), Duration::from_secs(8));
+        assert_eq!(pause_after(work, Load::Heavy), Duration::from_secs(30));
+        // A tiny batch still leaves room for the kernel to notice others.
+        assert_eq!(
+            pause_after(Duration::ZERO, Load::Calm),
+            Duration::from_millis(50)
+        );
+    }
+
+    #[test]
+    fn rejects_incomplete_duplicate_or_nonfinite_pressure() {
+        for text in [
             "",
-            "app.slice/big-search.service",
-            "app.slice/app-terminal.scope",
-            "app.slice/main",
-            "app.slice/big-search.service/other",
+            "some avg10=0",
+            "some avg10=NaN\nfull avg10=1",
+            "some avg10=-1\nfull avg10=1",
+            "some avg10=101\nfull avg10=1",
+            "some avg10=1\nsome avg10=2\nfull avg10=0",
         ] {
-            assert!(!is_delegated(&below(own)), "{own}");
+            assert!(parse_pressure(text).is_none(), "{text}");
         }
+    }
+
+    #[test]
+    fn unknown_pressure_keeps_progress_moving() {
+        assert_eq!(pressure_delay(None, None), Duration::ZERO);
+        assert_eq!(
+            pressure_delay(
+                None,
+                Some(Pressure {
+                    some: 50.0,
+                    full: 1.0
+                })
+            ),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            pressure_delay(
+                Some(Pressure {
+                    some: 100.0,
+                    full: 100.0
+                }),
+                None
+            ),
+            Duration::from_millis(250)
+        );
     }
 }

@@ -1,9 +1,8 @@
 //! A start's catch-up: the saved or walked folders watched again, and what
 //! changed while no watch covered them compared with the catalogue.
 
-use super::{NameIndex, StartDirs, Watches, close_index_writer, evict, reconcile_batch};
+use super::{StartDirs, Watches, active_index_writer, epoch_secs, evict, reconcile_batch};
 use crate::catalogue::State;
-use crate::epoch::epoch_secs;
 use crate::index::Fields;
 use crate::scan;
 use anyhow::{Context, Result};
@@ -11,20 +10,24 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::SystemTime;
+use tantivy::IndexWriter;
 
+/// What a start's catch-up compares again.
 pub(super) struct CatchUp {
-    /// Saved folders whose place another folder (`mv proj.new proj`), a file, a
-    /// link or nothing took while the service was stopped.
+    /// Saved folders another folder took the place of while the daemon was
+    /// stopped (`mv proj.new proj`), or a file, a symlink or nothing did. Their
+    /// catalogue rows describe the old one.
     replaced: Vec<PathBuf>,
     /// Folders whose entries changed since a watch last covered them.
     changed: Vec<PathBuf>,
-    /// Every folder watched at the start; each one that changed has its own pass.
+    /// Every folder watched at start; each one that changed has its own pass.
     watched: HashSet<PathBuf>,
 }
 
-/// Watch the folders a start begins with, and return what the catch-up compares:
-/// folders changed since the walk began, or since the last run started for the
-/// saved list.
+/// Watch the folders a start begins with and say what the catch-up compares:
+/// a folder changed since the walk began, or since the last run started for
+/// the saved list. The walk's folders are every visible folder under `roots`
+/// when it found none.
 pub(super) fn watch_initial_dirs(
     watches: &mut Watches,
     roots: &[PathBuf],
@@ -64,7 +67,7 @@ pub(super) fn watch_initial_dirs(
         ),
     };
     log::info!("watching {watched} visible directories");
-    let unwatched = watches.status.unwatched_dirs.load(Ordering::Relaxed);
+    let unwatched = watches.failed.load(Ordering::Relaxed);
     if unwatched > 0 {
         log::warn!(
             "{unwatched} directories could not be watched; raise fs.inotify.max_user_watches"
@@ -73,10 +76,12 @@ pub(super) fn watch_initial_dirs(
     catch_up
 }
 
-/// Watch the saved folders that are still the ones saved; returns how many. A folder
-/// stays only as a directory under a kept folder or as a root, since inotify follows a
-/// link and the walk never does. Those below an unreadable folder stay listed,
-/// unchecked, for the start that can read them.
+/// Watch the saved folders that are still the folders saved, and count the
+/// watches placed. A saved folder stays only while it is a directory, under a
+/// kept folder or as a root: inotify follows a symlink, at the folder or above
+/// it, and the walker never does. The list is in path order, a parent before
+/// its folders, which leave with it; the folders of one that cannot be read
+/// now stay listed, unchecked, for the start that can read them.
 fn watch_saved(
     watches: &mut Watches,
     roots: &[PathBuf],
@@ -97,12 +102,13 @@ fn watch_saved(
             watches.dirs.remove(&dir);
             continue;
         }
-        // A root is never a catalogue entry, so it is never evicted: a new folder in
-        // its place counts as changed, and its own pass drops the old entries.
+        // A root is never a catalogue entry, so it is never evicted: one made
+        // anew is a changed folder, its old entries leave by its pass, and its
+        // folders all have new inodes.
         let same_folder = match still_listed(&dir, saved_inode, roots.contains(&dir)) {
             Ok(same) => same,
-            // Not readable now (EACCES, EIO on a disk going away): its entries stay,
-            // and this run is not recorded, so the next start walks.
+            // Not readable now (EACCES, EIO on a disk going away): its entries
+            // stay, and this run is not recorded, so the next start walks.
             Err(e) => {
                 log::warn!("cannot read {}: {e}", dir.display());
                 watches.missed = true;
@@ -123,8 +129,8 @@ fn watch_saved(
 }
 
 impl CatchUp {
-    /// `dir` is watched, and changed when its entries may have moved since `since`.
-    /// The time is read after the watch is placed, so a later change is an event.
+    /// `dir` is watched, and changed when its entries may have moved since
+    /// `since`; read after the watch, so a change after it is an event.
     fn note_watched(&mut self, dir: PathBuf, since: i64) {
         if std::fs::symlink_metadata(&dir).is_ok_and(|m| changed_since(&m, since)) {
             self.changed.push(dir.clone());
@@ -133,33 +139,43 @@ impl CatchUp {
     }
 }
 
-/// Whether `dir` is still the folder listed with `saved_inode`, or, for a root, any
-/// folder. An error when it cannot be read now.
+/// Whether `dir` is still the folder listed with `saved_inode`: a directory,
+/// the same one unless it is a root. An error when it cannot be read now.
 fn still_listed(dir: &Path, saved_inode: u64, is_root: bool) -> std::io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
     match std::fs::symlink_metadata(dir) {
         Ok(metadata) => Ok(metadata.is_dir() && (is_root || metadata.ino() == saved_inode)),
-        Err(e) if crate::paths::is_absent(e.kind()) => Ok(false),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(false)
+        }
         Err(e) => Err(e),
     }
 }
 
-/// Whether a folder's entries may have changed since `since`, in seconds since
-/// 1970. The change time counts too: `cp -a`, `rsync -a` and `tar` set the
-/// modification time back, and nothing sets back the change time.
+/// Whether a folder's entries may have changed since `since` (seconds since
+/// 1970). The change time counts too: `cp -a`, `rsync -a`, `tar` and a restore
+/// set the modification time back, and nothing sets the change time back.
 fn changed_since(metadata: &std::fs::Metadata, since: i64) -> bool {
     use std::os::unix::fs::MetadataExt;
     metadata.mtime().max(metadata.ctime()) >= since
 }
 
-/// The entries of `dir` on disk; `None` when it is gone or this user cannot read
-/// it. Any other failure marks the run as having missed a folder.
+/// The entries of `dir` on disk; `None` when it is gone or this user cannot
+/// read it. Any other failure marks the run as having missed a folder, whose
+/// changes would go unseen once the run is recorded.
 fn listed_entries(dir: &Path, watches: &mut Watches) -> Option<HashSet<PathBuf>> {
     let listing = match std::fs::read_dir(dir) {
         Ok(listing) => listing,
         Err(e)
-            if crate::paths::is_absent(e.kind())
-                || e.kind() == std::io::ErrorKind::PermissionDenied =>
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ) =>
         {
             return None;
         }
@@ -184,40 +200,47 @@ fn listed_entries(dir: &Path, watches: &mut Watches) -> Option<HashSet<PathBuf>>
     Some(entries)
 }
 
-/// Compare each changed folder with the catalogue, its direct entries only: a new
-/// folder among them is walked whole, a vanished one leaves with its tree. A file
-/// rewritten in place changes no folder and waits for `big-search rescan`.
+/// What changed in a folder while it had no watch: its entries on disk and in
+/// the catalogue are compared again, one folder at a time. Only its direct
+/// entries; a new folder among them is walked whole, a vanished one leaves
+/// with its tree. A replaced folder leaves with its tree, and what took its
+/// place is indexed: a folder walked whole. A file rewritten in place changes
+/// no folder and waits for `big-search rescan`.
 pub(super) fn catch_up_at_start(
-    names: &mut NameIndex,
+    writer: &mut Option<IndexWriter>,
     f: &Fields,
     watches: &mut Watches,
     state: &mut State,
     path_scope: &scan::Scope,
     catch_up: CatchUp,
 ) -> Result<()> {
-    let mut outcome = read_replaced_anew(names, f, watches, state, path_scope, catch_up.replaced)?;
+    let index_writer = active_index_writer(writer);
+    let mut outcome = read_replaced_anew(
+        index_writer,
+        f,
+        watches,
+        state,
+        path_scope,
+        catch_up.replaced,
+    )?;
     for dir in catch_up.changed {
         let Some(mut entries) = listed_entries(&dir, watches) else {
             continue;
         };
         entries.extend(state.children(&dir)?);
         outcome.absorb(reconcile_batch(
-            names,
+            index_writer,
             f,
             watches,
             state,
             path_scope,
-            &entries,
+            entries,
             Some(&catch_up.watched),
         )?);
     }
     if outcome.index_changed {
-        names
-            .writer()?
-            .commit()
-            .context("commit startup catch-up")?;
+        index_writer.commit().context("commit startup catch-up")?;
     }
-    close_index_writer(&mut names.open)?;
     watches.persist()?;
     if outcome.any() {
         state.persist()?;
@@ -225,8 +248,9 @@ pub(super) fn catch_up_at_start(
     Ok(())
 }
 
+/// Each replaced folder leaves with its tree, then is read as new.
 fn read_replaced_anew(
-    names: &mut NameIndex,
+    index_writer: &mut IndexWriter,
     f: &Fields,
     watches: &mut Watches,
     state: &mut State,
@@ -234,26 +258,26 @@ fn read_replaced_anew(
     replaced: Vec<PathBuf>,
 ) -> Result<scan::ReconcileOutcome> {
     let mut outcome = scan::ReconcileOutcome::default();
-    let mut offline_sources = crate::sources::OfflineSources::default();
+    let mut offline_sources = None;
     for dir in replaced {
         if evict(
-            names.writer()?,
+            index_writer,
             f,
             state,
             watches,
             &dir,
             false,
             &mut offline_sources,
-        )? {
+        ) {
             outcome.removed();
         }
         outcome.absorb(reconcile_batch(
-            names,
+            index_writer,
             f,
             watches,
             state,
             path_scope,
-            &HashSet::from([dir]),
+            HashSet::from([dir]),
             None,
         )?);
     }

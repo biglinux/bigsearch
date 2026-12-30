@@ -1,36 +1,50 @@
 //! Where a finished download lands, and the site it came from.
 //!
-//! A browser that follows the freedesktop convention leaves the source address in
-//! the `user.xdg.origin.url` attribute, read here for a regular file directly in
-//! the downloads folder. Only the host of an address is kept, from
-//! `browser_downloads` too, which goes through [`domain_from_url`].
+//! Browsers following the freedesktop convention write the source address into
+//! the `user.xdg.origin.url` extended attribute. [`super::OriginWriter`] reads
+//! it for a regular file sitting directly in the downloads folder, and
+//! `browser_downloads` passes the addresses from a browser's own list through
+//! [`domain_from_url`]. Only the host of an address is ever kept.
 use std::path::{Path, PathBuf};
 
-/// Whether `path` is a file directly in `downloads`, under a name no browser gives to
-/// a download still running.
-pub(super) fn is_completed_download(path: &Path, downloads: &Path) -> bool {
-    path.parent() == Some(downloads)
-        && path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| {
-                ![".crdownload", ".part", ".download"]
-                    .iter()
-                    .any(|running| name.ends_with(running))
-            })
-        && std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
+pub(super) fn should_probe_xdg_origin(path: &Path) -> bool {
+    should_probe_xdg_origin_in_downloads(path, &downloads_dir())
 }
 
-pub(super) fn downloads_dir() -> PathBuf {
+fn should_probe_xdg_origin_in_downloads(path: &Path, downloads: &Path) -> bool {
+    if !is_regular_file(path) {
+        return false;
+    }
+    looks_like_completed_download(path, downloads)
+}
+
+fn looks_like_completed_download(path: &Path, downloads: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            !name.ends_with(".crdownload")
+                && !name.ends_with(".part")
+                && !name.ends_with(".download")
+                && path.parent().is_some_and(|parent| parent == downloads)
+        })
+}
+
+fn is_regular_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|metadata| metadata.file_type().is_file())
+        .unwrap_or(false)
+}
+
+fn downloads_dir() -> PathBuf {
     downloads_dir_from(
         std::env::var_os("XDG_DOWNLOAD_DIR").map(PathBuf::from),
-        &crate::paths::config_home(),
-        &crate::paths::home_dir(),
+        &big_search_config::config_home(),
+        &big_search_config::home_dir(),
     )
 }
 
-/// The session's download folder, else the one in `user-dirs.dirs`, else
-/// `Downloads` in `home`.
+/// The session's download folder when it names one, then the one
+/// `user-dirs.dirs` under `config_home` names, then `Downloads` in `home`.
 fn downloads_dir_from(session: Option<PathBuf>, config_home: &Path, home: &Path) -> PathBuf {
     if let Some(path) = session {
         return expand_home(path, home);
@@ -72,13 +86,17 @@ fn expand_home(path: PathBuf, home: &Path) -> PathBuf {
 }
 
 pub(super) fn read_xdg_origin_domain(path: &Path) -> Option<String> {
-    let url = crate::meta::read_xattr(path, "user.xdg.origin.url").ok()??;
+    let url = crate::meta::read_xattr(path, "user.xdg.origin.url")?;
     domain_from_url(std::str::from_utf8(&url).ok()?.trim())
 }
 
-/// The host an address names, and nothing else from it: the path or query may carry a
-/// signed token. The address comes from a browser's list or a file's attribute, so
-/// anything but a plain host name or an IP literal is refused before it is stored.
+/// The host an address names, and nothing else from it.
+///
+/// The path and the query never reach the store: most recorded download
+/// addresses carry a signed token, and a database of file origins must not
+/// double as a database of credentials. The address comes from a browser's
+/// list or a file's xattr, so anything but a plain host name or IP literal is
+/// refused rather than stored and later printed.
 pub(crate) fn domain_from_url(url: &str) -> Option<String> {
     let url = url.trim_prefix("blob:");
     let after_scheme = url.split_once("://")?.1;
@@ -107,6 +125,7 @@ pub(crate) fn domain_from_url(url: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// The address a browser leaves on the file, read back as its site.
     #[test]
     fn origin_attribute_read_as_site() {
         let dir = crate::test_env::scratch_dir("big-search-origin-xattr");
@@ -122,6 +141,8 @@ mod tests {
         }
     }
 
+    /// Only the site survives: no credential, path or query, and nothing that
+    /// is not a host name or IP literal.
     #[test]
     fn address_keeps_only_the_site() {
         let cases = [
@@ -188,9 +209,12 @@ mod tests {
         std::fs::write(&partial, b"partial").unwrap();
         std::fs::write(&nested_file, b"nested").unwrap();
 
-        assert!(is_completed_download(&direct, &downloads));
-        assert!(!is_completed_download(&partial, &downloads));
-        assert!(!is_completed_download(&nested_file, &downloads));
-        assert!(!is_completed_download(&nested, &downloads));
+        assert!(should_probe_xdg_origin_in_downloads(&direct, &downloads));
+        assert!(!should_probe_xdg_origin_in_downloads(&partial, &downloads));
+        assert!(!should_probe_xdg_origin_in_downloads(
+            &nested_file,
+            &downloads
+        ));
+        assert!(!should_probe_xdg_origin_in_downloads(&nested, &downloads));
     }
 }

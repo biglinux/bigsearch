@@ -1,26 +1,37 @@
-//! Which files earn a version: documents by extension and size, in a source and
-//! outside the scanner's exclusions; and which work tree holds one.
+//! Which files earn a version: documents by extension and size, inside a
+//! catalogued folder and outside the scanner's exclusions; and whether git
+//! already looks after one.
 
 use std::path::Path;
 use std::sync::OnceLock;
 
-/// Largest document a version is kept for. The clone is free at any size, but
-/// each superseded version of a disk image would cost its full size.
+/// Largest document a version is kept for.
+///
+/// Not about the clone, which is free at any size: about what happens after. A
+/// 100 GB disk image would pin its old blocks the moment it is written to, and
+/// ten versions of it are ten times the disk.
 const MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
 
-/// The documents a version is kept for: an allow list, so a huge file with an
-/// unknown extension stays out. Source code is left to git, and `json` and
-/// `yaml` are mostly state that programs rewrite.
+/// The documents a version is kept for.
+///
+/// An allow list, not a block list: that is what keeps a 100 GB file somebody
+/// invented an extension for out of the store. Source code is left out: people
+/// who write code have git, and `json`/`yaml` files are usually state that
+/// changes on its own.
 const DOCUMENT_EXTENSIONS: [&str; 13] = [
     "odt", "docx", "ods", "xlsx", "odp", "pptx", "txt", "md", "csv", "rtf", "svg", "kra", "xcf",
 ];
 
-/// Parts of a name that mark a password or a key. Hidden files are already out
-/// through the scanner's rules.
+/// Names that never get a version, whatever their extension.
+///
+/// Hidden files are already out through the scanner's rules; these are the ones
+/// a person keeps in plain sight and would not want copied.
 const NEVER_KEPT: [&str; 5] = ["senha", "password", ".kdbx", ".key", ".pem"];
 
-/// The metadata of a document that earns a version, else why it does not. The
-/// name is checked first, without reading the disk.
+/// Whether this document earns a version: its metadata if so, else why not.
+///
+/// Cheapest test first. Extensions are an allow list because a block list is
+/// how somebody discovers the problem with a 100 GB file.
 pub(super) fn eligible_metadata(path: &Path) -> Result<std::fs::Metadata, &'static str> {
     eligible_name(path)?;
     let metadata = std::fs::symlink_metadata(path).map_err(|_| "it cannot be read")?;
@@ -33,9 +44,9 @@ pub(super) fn eligible_metadata(path: &Path) -> Result<std::fs::Metadata, &'stat
     if metadata.len() == 0 {
         return Err("it is empty");
     }
-    // A folder on the way may have been replaced by a link since the watcher
-    // named the path: the file there is another document, whose version would
-    // join this path's history.
+    // The watcher's paths pass no link, but a folder on the way may have been
+    // replaced by one since: the file there is another document, whose
+    // version would join this path's history and take on its identity.
     let folder = path.parent().ok_or("it has no folder")?;
     let real = std::fs::canonicalize(folder).map_err(|_| "its folder cannot be resolved")?;
     if real != folder {
@@ -44,16 +55,19 @@ pub(super) fn eligible_metadata(path: &Path) -> Result<std::fs::Metadata, &'stat
     Ok(metadata)
 }
 
-/// Whether the name alone lets `path` earn versions. It reads no disk, so
-/// callers drop most of what the watcher reports before it reaches the
-/// versions worker's queue.
+/// Whether a path is even the kind of file that earns versions.
+///
+/// The name alone, no disk: callers use it to drop most of what the watcher
+/// reports before it costs a channel send and a place in the worker's queue.
 #[must_use]
-pub(crate) fn may_be_a_document(path: &Path) -> bool {
+pub fn may_be_a_document(path: &Path) -> bool {
     name_refusal(path).is_none()
 }
 
+/// Why the name alone keeps `path` out of the versions.
 fn name_refusal(path: &Path) -> Option<&'static str> {
-    // The extension first: it rejects almost every path without allocating.
+    // The extension first, without building a string: it rejects almost every
+    // path, and the name check allocates.
     let document = path
         .extension()
         .and_then(|extension| extension.to_str())
@@ -75,21 +89,21 @@ fn name_refusal(path: &Path) -> Option<&'static str> {
         .then_some("its name marks a password or a key")
 }
 
-/// The part of eligibility that reads nothing of the document, so it also
-/// answers for a path that has disappeared.
+/// The half of eligibility that is about the name alone, with nothing read from
+/// disk, so it can also answer about a path that has disappeared.
 pub(super) fn eligible_name(path: &Path) -> Result<(), &'static str> {
     if let Some(refusal) = name_refusal(path) {
         return Err(refusal);
     }
-    // Rows are keyed by UTF-8 text: a lossy key never exists on disk, so its
-    // versions would expire.
+    // Rows are keyed by UTF-8 text: a lossy key for a path in a non-UTF-8
+    // folder never exists on disk, so its versions would expire under it.
     if path.to_str().is_none() {
         return Err("its folder's name is not UTF-8");
     }
     if scope().excluded(path, false) {
         return Err("an exclusion rule covers it");
     }
-    if crate::sources::configured().owner(path).is_none() {
+    if crate::settings::sources().owner(path).is_none() {
         return Err("it is not in a searched folder");
     }
     Ok(())
@@ -101,9 +115,9 @@ fn scope() -> &'static crate::scan::Scope {
 }
 
 /// The nearest work-tree root above `path` ([`crate::scan::work_tree_root`]),
-/// no higher than the source that holds `path`.
+/// looked for no higher than the source that owns `path`.
 pub(super) fn work_tree(path: &Path) -> Option<&Path> {
-    let top = crate::sources::configured()
+    let top = crate::settings::sources()
         .owner(path)
         .map(|source| source.path.as_path());
     for dir in path.ancestors().skip(1) {
@@ -130,10 +144,11 @@ mod tests {
         std::fs::write(repo.join(".gitignore"), "build/\n*.txt\n!keep.txt\n").unwrap();
         std::fs::write(repo.join("docs/.gitignore"), "!notes.txt\n").unwrap();
         std::fs::write(repo.join(".git/info/exclude"), "private.md\n").unwrap();
-        // A linked worktree or a submodule has a `.git` file.
+        // A linked worktree or submodule marks itself with a `.git` file.
         std::fs::create_dir_all(repo.join("sub")).unwrap();
         std::fs::write(repo.join("sub/.git"), "gitdir: ../.git/modules/sub\n").unwrap();
 
+        // A Jujutsu repository with no `.git` is one too.
         std::fs::create_dir_all(root.join("jj/.jj")).unwrap();
 
         assert_eq!(
@@ -155,10 +170,12 @@ mod tests {
         assert!(ignored("docs/drafts/log.txt"));
         assert!(ignored("private.md"));
         assert!(!ignored("keep.txt"));
+        // The nearest `.gitignore` overrides the one above it.
         assert!(!ignored("docs/notes.txt"));
         assert!(!ignored("docs/drafts/a.md"));
     }
 
+    /// Only documents, and never the files somebody keeps their passwords in.
     #[test]
     fn only_documents_earn_a_version() {
         let of = |name: &str| may_be_a_document(&Path::new("/home/p/Documentos").join(name));
@@ -172,6 +189,7 @@ mod tests {
         assert!(!of("Password.md"));
         assert!(!of("cofre.kdbx"));
         assert!(!of("id_rsa.pem"));
+        // Source code is left to git.
         assert!(!of("main.rs"));
     }
 }

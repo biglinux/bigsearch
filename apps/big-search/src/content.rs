@@ -1,15 +1,11 @@
-//! The content pass: a small pool of throttled workers reads the documents the
-//! catalogue holds and the content index does not, and a single writer applies the
-//! results.
-//!
-//! It selects the files, batches them and records which are done. What a document says
-//! belongs to `extract` and `meta`; when a pass runs, to `watch`.
-use crate::catalogue::StaleEntry;
+//! Background content pass: extract text from eligible files with a small throttled
+//! worker pool, then enrich the (already name-indexed) docs with a `body` field.
+//! Workers run extraction concurrently; a single writer applies the results.
 use crate::index::{ContentFields, content_fields};
-use crate::regular_file::{self, OnLease, Unopened};
 use crate::{catalogue, extract, throttle};
 use anyhow::{Context, Result};
 use std::collections::BTreeSet;
+use std::io::ErrorKind::{NotADirectory, NotFound};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -18,17 +14,20 @@ use std::time::Duration;
 use tantivy::indexer::UserOperation;
 use tantivy::{Index, IndexWriter, TantivyDocument};
 
-pub(crate) struct PendingContentBatch {
+pub struct PendingContentBatch {
     pub files: Vec<PathBuf>,
     pub has_more: bool,
-    /// Files that changed less than the cooldown ago. They are retried after
-    /// `retry_in`, or at once when a content search warms the backfill.
+    /// Files skipped this pass because they changed less than the cooldown ago
+    /// (actively being edited). They are retried after `retry_in`, or at once
+    /// when a content search warms the backfill.
     pub deferred: Vec<PathBuf>,
     /// Time until the earliest deferred file leaves its cooldown.
     pub retry_in: Option<Duration>,
-    /// Catalogue entries with nothing to extract, for [`record_skipped_candidates`]:
-    /// without a row, every pass would list them again.
-    pub non_candidates: Vec<StaleEntry>,
+    /// Catalogue entries `(path, mtime, size)` the extraction policy never
+    /// touches (wrong type, or media with metadata off). The caller records
+    /// them via [`record_skipped_candidates`] so the pending join stops
+    /// re-reporting them on every pass.
+    pub non_candidates: Vec<(PathBuf, i64, u64)>,
 }
 
 impl PendingContentBatch {
@@ -43,70 +42,73 @@ impl PendingContentBatch {
     }
 }
 
-/// Most entries a batch passes over without reading them, for the memory of a pass over
-/// a catalogue of files that hold no text or were just written.
-const PASSED_OVER_BATCH: usize = 4096;
+/// Upper bound of policy-skipped entries collected per batch, so one pass over
+/// a media-heavy catalogue cannot hold the whole set in memory at once.
+const NON_CANDIDATE_TOMBSTONE_BATCH: usize = 4096;
 
-/// Gives entries with nothing to extract a content row, which takes them out of the
-/// pending join. After a change of the indexing policy, only `big-search rebuild`
-/// clears these rows. The document of an entry that held text before, as a file that a
-/// link or a folder has replaced, is deleted first, with the writer `open_writer` gives.
-pub(crate) fn record_skipped_candidates<'w>(
-    index: &Index,
-    open_writer: impl FnOnce() -> Result<&'w mut IndexWriter>,
-    entries: &[StaleEntry],
-) -> Result<()> {
+/// Mark policy-skipped catalogue entries as handled in the content state
+/// ("tombstones"), removing them from the pending join. Changing the indexing
+/// policy later (e.g. enabling metadata) requires `big-search rebuild`, which
+/// clears this state.
+///
+/// # Errors
+///
+/// Returns an error when the content state cannot be written.
+pub fn record_skipped_candidates(entries: &[(PathBuf, i64, u64)]) -> Result<()> {
     if entries.is_empty() {
         return Ok(());
     }
-    if entries.iter().any(|entry| entry.done.is_some()) {
-        let path_field = content_fields(index)?.path;
-        let searcher = crate::index::fixed_reader(index)?.searcher();
-        let mut replaced = Vec::new();
-        for entry in entries.iter().filter(|entry| entry.done.is_some()) {
-            let term = crate::scan::path_term(path_field, &entry.path);
-            if searcher.doc_freq(&term)? > 0 {
-                replaced.push(term);
-            }
-        }
-        if !replaced.is_empty() {
-            let writer = open_writer()?;
-            for term in replaced {
-                writer.delete_term(term);
-            }
-            writer.commit().context("commit replaced content prune")?;
-        }
-    }
-    let mut content_state = catalogue::State::open(
-        &crate::paths::state_db_path(),
+    let mut content_state = catalogue::State::load(
+        &crate::config::state_db_path(),
         crate::catalogue::CONTENT_NAMESPACE,
-    )?;
-    for entry in entries {
-        content_state.set(&entry.path, entry.mtime, entry.size);
+    );
+    for (path, mtime, size) in entries {
+        content_state.set(path, *mtime, *size);
     }
     content_state.persist()
 }
 
-/// The last catalogue path a pass has considered; `None` before it starts and after it
-/// ends.
-pub(crate) type CatalogCursor = Option<String>;
+/// Keyset cursor into the pending-content pass over the name catalogue: the last
+/// catalogue path already considered, `None` before a pass starts or after one ends.
+pub type CatalogCursor = Option<String>;
 
-/// Deletes the documents whose path the name catalogue does not have, and returns how
-/// many went: those [`clear_content_state`] left without the row
-/// [`prune_orphaned_content`] finds a document by. It walks every live document, so it
-/// is a repair at the start.
+/// Delete documents whose path the name catalogue does not have, walking the
+/// index rather than the content state. Returns how many went.
+///
+/// [`prune_orphaned_content`] cannot find these: it is driven by content state
+/// rows, and [`clear_content_state`] (called among others by the daemon's own
+/// startup when the name index is empty) drops the rows outside the folders it
+/// keeps while leaving the documents in place. From then on nothing references
+/// them, no bookkeeping can see them, and they answer content searches with
+/// files that are gone.
+///
+/// Walks every live document, so this is a startup repair, not a per-pass step.
+///
+/// # Errors
+///
+/// Returns an error when the content index or its state cannot be read, or the deletions
+/// cannot be committed.
 pub fn prune_unreferenced_content_docs(index: &Index) -> Result<usize> {
-    let index_dir = crate::paths::content_index_dir();
+    let index_dir = crate::config::content_index_dir();
     if crate::index::is_unreferenced_pruned(&index_dir) {
-        return Ok(0); // no content row was cleared since the last sweep
+        return Ok(0); // swept, and nothing has cleared content state since
     }
-    let catalog = catalogue::State::open(
-        &crate::paths::state_db_path(),
+    let catalog = catalogue::State::load(
+        &crate::config::state_db_path(),
         crate::catalogue::NAME_NAMESPACE,
-    )?;
+    );
+    // Fail safe, not deadly. `State::load` degrades to an empty in-memory state
+    // when the database will not open (disk full, permissions), and an empty
+    // catalogue references nothing, which would make this delete every content
+    // document there is. Refusing costs a stale document; the alternative costs a
+    // full re-extraction of the corpus for a transient error.
+    if catalog.is_empty() {
+        log::warn!("skipping unreferenced-content prune: the catalogue reads as empty");
+        return Ok(0);
+    }
     let mut doomed: Vec<PathBuf> = Vec::new();
     crate::index::for_each_indexed_path(index, |path| {
-        if !catalog.contains(path)? {
+        if !catalog.contains(path) {
             doomed.push(path.to_path_buf());
         }
         Ok(())
@@ -116,36 +118,54 @@ pub fn prune_unreferenced_content_docs(index: &Index) -> Result<usize> {
         return Ok(0);
     }
     let f = content_fields(index)?;
-    let mut writer = crate::index::background_writer(index)?;
+    let mut writer = crate::index::content_writer(index)?;
     for path in &doomed {
         writer.delete_term(crate::scan::path_term(f.path, path));
     }
     writer
         .commit()
         .context("commit unreferenced content prune")?;
-    // Only after the commit: a crash before it leaves the documents in place, and the
-    // next start must still look for them.
+    // Only after the commit: a crash before it leaves the documents in place,
+    // and the next start must still find them.
     crate::index::mark_unreferenced_pruned(&index_dir)?;
     Ok(doomed.len())
 }
 
-/// Rows read at a time, so the orphan set is never held whole.
+/// Rows read (and state rows flushed) per inner batch, so the prune never holds
+/// the whole orphan set in memory.
 const ORPHAN_PRUNE_BATCH: usize = 2048;
-/// Limit of the prune inside a content pass, so the loss of a large tree does not block
-/// the watcher. The prune at a start has none.
-pub(crate) const ORPHAN_PRUNE_STEADY_LIMIT: usize = 8192;
+/// Cap for a steady-state prune inside a backfill pass. A daemon that just lost
+/// a large tree keeps working through it one pass at a time instead of blocking
+/// the watcher; the startup prune runs uncapped.
+pub const ORPHAN_PRUNE_STEADY_LIMIT: usize = 8192;
 
-/// Drops the content documents and rows of paths missing from the catalogue, at most
-/// `limit`; returns how many went and whether more remain. A document goes before its
-/// row: a crash in between leaves a row that the next run deletes again, and the
-/// reverse order a document that answers searches until a rebuild.
+/// Drop content documents and rows for paths missing from the catalogue,
+/// stopping after `limit` of them. Returns how many went and whether more remain.
+///
+/// Deleting a file removes its name document and catalogue row (three places do
+/// it: the watcher's reconcile and the two scan sweeps), but leaves the content
+/// side, which would answer searches with paths that have disappeared. Doing it
+/// here rather than at each deletion site keeps the content index's writer out
+/// of the scan code: this is the one place that already holds both.
+///
+/// The document always goes before its row: a crash in between leaves a row
+/// whose document is already gone, and the next run deletes it again for free.
+/// The reverse order would strand the document: no row left to find it by, and
+/// it would answer searches until a full rebuild. Commits are batched because a
+/// commit is the expensive part, and a keyset cursor (not the deletions
+/// themselves) advances the scan, so nothing has to be flushed to make progress.
+///
+/// # Errors
+///
+/// Returns an error when the content state cannot be read or written, or the deletions
+/// cannot be committed.
 pub fn prune_orphaned_content(index: &Index, limit: usize) -> Result<(usize, bool)> {
     const FLUSH_EVERY: usize = 16 * ORPHAN_PRUNE_BATCH;
 
-    let mut content_state = catalogue::State::open(
-        &crate::paths::state_db_path(),
+    let mut content_state = catalogue::State::load(
+        &crate::config::state_db_path(),
         crate::catalogue::CONTENT_NAMESPACE,
-    )?;
+    );
     let f = content_fields(index)?;
     let mut writer: Option<IndexWriter> = None;
     let mut cursor: Option<String> = None;
@@ -164,7 +184,7 @@ pub fn prune_orphaned_content(index: &Index, limit: usize) -> Result<(usize, boo
         cursor = orphans.last().map(|p| p.to_string_lossy().into_owned());
         let active = match writer.as_mut() {
             Some(active) => active,
-            None => writer.insert(crate::index::background_writer(index)?),
+            None => writer.insert(crate::index::content_writer(index)?),
         };
         for path in &orphans {
             active.delete_term(crate::scan::path_term(f.path, path));
@@ -178,7 +198,7 @@ pub fn prune_orphaned_content(index: &Index, limit: usize) -> Result<(usize, boo
             since_flush = 0;
         }
         if batch < want {
-            break; // the last orphan is in this batch
+            break; // the source ran dry inside this batch
         }
         more = removed >= limit;
     }
@@ -193,7 +213,9 @@ pub fn prune_orphaned_content(index: &Index, limit: usize) -> Result<(usize, boo
 const CATALOG_PATH_BATCH: usize = 2048;
 const DEFAULT_CATALOG_CONTENT_BATCH: usize = 1000;
 
-/// Two workers, or one on a machine with little memory or at most two logical CPUs.
+/// Default worker count: 2 on desktop-class machines (the DESIGN.md §6 pool
+/// width), 1 on low-memory hardware or two logical CPUs or fewer, so extraction
+/// never dominates the machine.
 pub(crate) fn default_workers() -> usize {
     let cores = std::thread::available_parallelism()
         .map(std::num::NonZero::get)
@@ -206,6 +228,7 @@ pub(crate) fn default_workers() -> usize {
     )
 }
 
+/// One worker on a small machine, two otherwise; a request wins, up to 4.
 fn pool_width(cores: usize, low_memory: bool, requested: Option<&str>) -> usize {
     let default = if low_memory || cores <= 2 { 1 } else { 2 };
     requested
@@ -223,42 +246,53 @@ fn content_channel_capacity() -> usize {
     }
 }
 
-/// Reads every pending document for `reindex`, streaming the catalogue in batches.
-/// Nothing merges until the pass ends in one segment
-/// ([`crate::index::merge_into_one_segment`]).
+/// Index all pending content/metadata by streaming the name catalogue from
+/// SQLite in bounded batches, for `reindex`. This avoids constructing
+/// `Vec<PathBuf>` for the full catalogue. Nothing merges until the pass ends in
+/// one segment ([`crate::index::merge_into_one_segment`]).
+///
+/// # Errors
+///
+/// Returns an error when the catalogue or the content state cannot be read, or the content
+/// index cannot be written.
 pub fn index_pending_catalog(index: &Index) -> Result<u64> {
     if !crate::settings::content_index_enabled() {
         return Ok(0);
     }
     let f = content_fields(index)?;
-    let mut writer = crate::index::background_writer(index).context("content writer")?;
+    let mut writer = crate::index::content_writer(index).context("content writer")?;
     writer.set_merge_policy(Box::new(tantivy::indexer::NoMergePolicy));
     let pass = index_catalog_batches(&mut writer, &f);
-    // A failed pass has committed its first batches: merging them saves the
-    // service's queries one segment per batch.
+    // A pass that fails halfway has committed its batches: merged, they cost
+    // the daemon's queries one segment instead of one per batch.
     let merged = crate::index::merge_into_one_segment(writer).context("merge the content index");
     let indexed = pass?;
     merged?;
     Ok(indexed)
 }
 
+/// The batches of [`index_pending_catalog`], each committed through `writer`.
 fn index_catalog_batches(writer: &mut IndexWriter, f: &ContentFields) -> Result<u64> {
     let mut indexed_total = 0u64;
     let mut cursor: CatalogCursor = None;
     loop {
-        // An explicit reindex bypasses the edit cooldown.
+        // An explicit reindex bypasses the edit cooldown: the user asked for it now.
         let (batch, next_cursor) =
             pending_catalog_batch_after(cursor, catalog_content_batch_limit(), Duration::ZERO)?;
         cursor = next_cursor;
-        let index = writer.index().clone();
-        record_skipped_candidates(&index, || Ok(&mut *writer), &batch.non_candidates)?;
+        record_skipped_candidates(&batch.non_candidates)?;
         if batch.files.is_empty() {
             if batch.has_more {
-                continue; // the batch held only entries with nothing to extract
+                continue; // batch held only tombstones; keep walking the pass
             }
             break;
         }
-        let read = index_content(writer, f, batch.files)?;
+        let read = index_content_limited_with_writer(
+            writer,
+            f,
+            batch.files,
+            Some(catalog_content_batch_limit()),
+        )?;
         indexed_total = indexed_total.saturating_add(read.indexed);
         if !batch.has_more {
             break;
@@ -267,25 +301,64 @@ fn index_catalog_batches(writer: &mut IndexWriter, f: &ContentFields) -> Result<
     Ok(indexed_total)
 }
 
+/// Extracts and indexes the content of `files`, at most `limit` of them when
+/// given, and returns how many were indexed.
+///
+/// # Errors
+///
+/// Returns an error when the content index or its state cannot be written.
+pub fn index_content_limited(
+    index: &Index,
+    files: Vec<PathBuf>,
+    limit: Option<usize>,
+) -> Result<u64> {
+    if !crate::settings::content_index_enabled() {
+        return Ok(0);
+    }
+    let f = content_fields(index)?;
+    let mut writer = crate::index::content_writer(index).context("content writer")?;
+    let read = index_content_limited_with_writer(&mut writer, &f, files, limit)?;
+    writer
+        .wait_merging_threads()
+        .context("wait content merges")?;
+    Ok(read.indexed)
+}
+
+/// What one extraction batch did.
 pub(crate) struct BatchRead {
     pub(crate) indexed: u64,
-    /// Files another process held, or read while descriptors or memory were short. They
-    /// get no content row, so a later pass reads them.
+    /// Files another process held busy: they get no content row, so they stay
+    /// pending until a later pass reads them.
     pub(crate) busy: Vec<PathBuf>,
 }
 
-pub(crate) fn index_content(
+pub(crate) fn index_content_limited_with_writer(
     writer: &mut IndexWriter,
     f: &ContentFields,
     files: Vec<PathBuf>,
+    limit: Option<usize>,
 ) -> Result<BatchRead> {
-    let mut content_state = catalogue::State::open(
-        &crate::paths::state_db_path(),
+    let nothing_read = BatchRead {
+        indexed: 0,
+        busy: Vec::new(),
+    };
+    if !crate::settings::content_index_enabled() {
+        return Ok(nothing_read);
+    }
+    let mut content_state = catalogue::State::load(
+        &crate::config::state_db_path(),
         crate::catalogue::CONTENT_NAMESPACE,
-    )?;
+    );
+    let files =
+        pending_batch_with_byte_limit(files, &content_state, limit.unwrap_or(usize::MAX), u64::MAX)
+            .files;
+    if files.is_empty() {
+        return Ok(nothing_read);
+    }
+
     let queue = Arc::new(Mutex::new(files.into_iter()));
-    // Bounded: workers block when the writer falls behind, so extracted bodies never
-    // pile up in memory.
+    // Bounded channel: workers block when the writer falls behind, so extracted
+    // bodies never pile up unboundedly in memory (backpressure).
     let (tx, rx) = mpsc::sync_channel::<ContentResult>(content_channel_capacity());
     let mut workers = Vec::new();
     for _ in 0..default_workers() {
@@ -295,23 +368,22 @@ pub(crate) fn index_content(
             run_extraction_worker(&queue, &tx)
         }));
     }
-    drop(tx); // the channel closes once every worker ends
+    drop(tx); // close channel once all workers finish
 
     let indexed = write_content_results(writer, f, rx, &mut content_state)?;
     let mut busy = Vec::new();
     for w in workers {
-        // A worker that panicked outside `extract_body` loses its list with the file it
-        // was reading.
+        // A worker that panicked outside the extractors' catch_unwind takes
+        // its list with it, as it already took the file it was reading.
         busy.extend(w.join().unwrap_or_default());
     }
     content_state.persist()?;
     Ok(BatchRead { indexed, busy })
 }
 
-/// Drains the queue, sending one result per file it could read, and returns the files
-/// it found busy. A file whose disk fails or goes away is in neither: it keeps its text
-/// and gets no row, so it waits for a pass over the whole catalogue instead of waking a
-/// failing disk.
+/// One extraction worker: drains the shared queue at background priority and
+/// sends one result per file it could stat and another process does not hold
+/// busy; returns the files it found busy.
 fn run_extraction_worker(
     queue: &Mutex<std::vec::IntoIter<PathBuf>>,
     tx: &mpsc::SyncSender<ContentResult>,
@@ -329,51 +401,48 @@ fn run_extraction_worker(
             continue;
         };
         let (mtime, size) = catalogue::meta_pair(&metadata);
-        let mut forbidden = false;
-        // Only a regular file is read: a link would duplicate its target's body. While
-        // the descriptor is open no other process can take a write lease, so no reader
-        // below finds the file busy.
-        let read = match regular_file::open_with(&path, libc::O_NOFOLLOW, OnLease::Fail) {
-            Ok(_lease_bar) => regular_file::unless_faulted(|| extract_body(&path)),
-            Err(Unopened::NotAFile) => Ok(None),
-            Err(Unopened::Forbidden) => {
-                forbidden = true;
-                Ok(None)
-            }
-            Err(unread @ (Unopened::Unreadable | Unopened::Busy)) => Err(unread),
-        };
-        let body = match read {
-            Ok(body) => body,
-            Err(Unopened::Busy) => {
+        let mut unreadable = false;
+        // Only a regular file is read: a link would duplicate its target's body.
+        // The descriptor is held through the extraction: while it is open no
+        // other process can take a write lease, so no reader below skips the file.
+        let body = match extract::open_regular_with(&path, libc::O_NOFOLLOW, extract::OnLease::Fail)
+        {
+            Ok(_lease_bar) => extract_body(&path),
+            // No result: the file stays pending and a later pass reads it.
+            Err(extract::Unopened::Busy) => {
                 busy.push(path);
                 continue;
             }
-            Err(Unopened::Unreadable | Unopened::Forbidden | Unopened::NotAFile) => continue,
+            Err(extract::Unopened::NotAFile) => None,
+            Err(extract::Unopened::Unreadable) => {
+                unreadable = true;
+                None
+            }
         };
-        let sent = tx.send(ContentResult {
+        let _ = tx.send(ContentResult {
             path,
             mtime,
             size,
             body,
-            forbidden,
+            unreadable,
         });
-        if sent.is_err() {
-            break; // the writer failed and takes no more
-        }
     }
     busy
 }
 
-/// The file's text and media metadata, as the policy of its source asks.
+/// The indexed body of one file: its text and/or media metadata, as the
+/// policy for its path asks.
 fn extract_body(path: &Path) -> Option<String> {
-    let (do_content, do_metadata) = crate::sources::policy_for(path);
-    // A parser that panics on an untrusted file costs that file its body, not the
-    // worker and its queue. The file still gets its row, so it waits until it changes.
+    let (do_content, do_metadata) = crate::settings::policy_for(path);
+    // The parsers read untrusted bytes. A panic in one costs this
+    // file its body, not the worker and the rest of its queue; the
+    // state row is still written, so the file waits until it changes.
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        // The metadata is appended to the text: joining the two would copy a body of
-        // tens of megabytes.
+        // The extracted text is the accumulator, never a part to be
+        // joined: joining copies the whole body a second time, and a
+        // body here can be tens of megabytes.
         let mut body = do_content.then(|| extract::content(path)).flatten();
-        if do_metadata && let Some(meta) = crate::meta::metadata_text(path) {
+        if do_metadata && let Some(meta) = crate::meta::metadata_text(path, do_content) {
             match &mut body {
                 Some(text) => {
                     text.push('\n');
@@ -390,38 +459,40 @@ fn extract_body(path: &Path) -> Option<String> {
     })
 }
 
-/// Returns how many bodies were indexed.
+/// Apply worker results on the single writer and record each file in the
+/// content state; returns how many bodies were indexed.
 fn write_content_results(
     writer: &mut IndexWriter,
     f: &ContentFields,
     rx: mpsc::Receiver<ContentResult>,
     content_state: &mut catalogue::State,
 ) -> Result<u64> {
-    // The caller persists the rows after this commit: a row persisted first would mark
-    // as done a file that a crash leaves unindexed.
+    // State is persisted only after the commit that holds its documents: a row
+    // persisted first would mark a file done that a crash leaves unindexed.
     let mut indexed = 0u64;
     let mut uncommitted = false;
-    // The index as this call found it, opened for the first file without text.
-    let mut found: Option<tantivy::Searcher> = None;
+    let mut since_checkpoint = 0u64;
     for result in rx {
         if let Some(body) = result.body {
             upsert_with_body(writer, f, &result.path, &body)?;
             indexed += 1;
             uncommitted = true;
-        } else if !result.forbidden {
-            // The text it had must not answer for it. A commit is spared when it had
-            // none.
-            let term = crate::scan::path_term(f.path, &result.path);
-            if !uncommitted {
-                let searcher = match &found {
-                    Some(searcher) => searcher,
-                    None => found.insert(crate::index::fixed_reader(writer.index())?.searcher()),
-                };
-                uncommitted = searcher.doc_freq(&term)? > 0;
-            }
-            writer.delete_term(term);
+        } else if !result.unreadable {
+            // What it held before must not answer for it. Without a row there
+            // was most likely no document, and the delete waits for a commit.
+            writer.delete_term(crate::scan::path_term(f.path, &result.path));
+            uncommitted |= content_state.contains(&result.path);
         }
         content_state.set(&result.path, result.mtime, result.size);
+        since_checkpoint += 1;
+        if since_checkpoint >= 2000 {
+            if uncommitted {
+                writer.commit().context("commit content batch")?;
+                uncommitted = false;
+            }
+            content_state.persist()?;
+            since_checkpoint = 0;
+        }
     }
     if uncommitted {
         writer.commit().context("commit content")?;
@@ -429,10 +500,27 @@ fn write_content_results(
     Ok(indexed)
 }
 
-/// One batch of pending documents after `cursor`, and the cursor of the next call,
-/// `None` once the catalogue ends. One indexed join of the two namespaces selects them,
-/// with no `stat` and no query per file. Files whose recorded mtime is younger than
-/// `min_change_age` are deferred; `Duration::ZERO` bypasses that cooldown.
+/// One pending backfill batch selected from the complete name catalogue without
+/// loading the catalogue into RAM (a fresh pass; see `pending_catalog_batch_after`).
+/// `min_change_age` defers files changed more recently than that (cooldown).
+///
+/// # Errors
+///
+/// Returns an error when the catalogue or the content state cannot be read.
+pub fn pending_catalog_batch(
+    limit: usize,
+    min_change_age: Duration,
+) -> Result<PendingContentBatch> {
+    Ok(pending_catalog_batch_after(None, limit, min_change_age)?.0)
+}
+
+/// One pending backfill batch, resuming a pass at `cursor`. Pending work is
+/// selected with a single indexed SQL join between the name and content state
+/// namespaces (no `stat` and no per-file query), so a full pass over the
+/// catalogue costs O(catalogue) once, not per batch. Returns the batch plus the
+/// cursor for the next call (`None` when this pass reached the catalogue end).
+/// Files whose catalogued mtime is younger than `min_change_age` are deferred,
+/// not extracted; pass `Duration::ZERO` to bypass the cooldown.
 pub(crate) fn pending_catalog_batch_after(
     cursor: CatalogCursor,
     limit: usize,
@@ -441,10 +529,10 @@ pub(crate) fn pending_catalog_batch_after(
     if !crate::settings::content_index_enabled() {
         return Ok((PendingContentBatch::empty(), None));
     }
-    let catalog_state = catalogue::State::open(
-        &crate::paths::state_db_path(),
+    let catalog_state = catalogue::State::load(
+        &crate::config::state_db_path(),
         crate::catalogue::NAME_NAMESPACE,
-    )?;
+    );
     pending_catalog_batch_with_byte_limit(
         &catalog_state,
         cursor,
@@ -454,8 +542,9 @@ pub(crate) fn pending_catalog_batch_after(
     )
 }
 
-/// [`pending_catalog_batch_after`] over `paths` alone, so its cost follows the list and
-/// not the catalogue. `cursor` is the last listed path handled.
+/// [`pending_catalog_batch_after`] over `paths` alone: the listed files whose
+/// catalogue row differs from the content row, so the cost follows the list and
+/// not the catalogue. `cursor` is the last listed path already handled.
 pub(crate) fn pending_listed_batch(
     paths: &BTreeSet<String>,
     cursor: CatalogCursor,
@@ -465,7 +554,9 @@ pub(crate) fn pending_listed_batch(
     if !crate::settings::content_index_enabled() || limit == 0 {
         return Ok((PendingContentBatch::empty(), None));
     }
-    let db_path = crate::paths::state_db_path();
+    let db_path = crate::config::state_db_path();
+    // Opened, not loaded: an empty stand-in for a database that will not open
+    // would skip every listed file and end the pass as complete.
     let catalog_state = catalogue::State::open(&db_path, crate::catalogue::NAME_NAMESPACE)?;
     let content_state = catalogue::State::open(&db_path, crate::catalogue::CONTENT_NAMESPACE)?;
     let mut selection =
@@ -476,25 +567,53 @@ pub(crate) fn pending_listed_batch(
         .map_or(Bound::Unbounded, Bound::Excluded);
     for path_key in paths.range::<String, _>((start, Bound::Unbounded)) {
         let path = Path::new(path_key);
-        let Some((mtime, size)) = catalog_state.recorded(path)? else {
+        let Some((mtime, size)) = catalog_state.recorded(path) else {
             continue;
         };
-        let done = content_state.recorded(path)?;
-        if done == Some((mtime, size)) {
+        if content_state.unchanged(path, mtime, size) {
             continue;
         }
-        let path = path.to_path_buf();
-        if !selection.take(StaleEntry {
-            path,
-            mtime,
-            size,
-            done,
-        }) {
+        if !selection.take(path.to_path_buf(), mtime, size) {
             return Ok(selection.finish());
         }
     }
     selection.after = None;
     Ok(selection.finish())
+}
+
+/// Drop the content documents and rows of listed paths the name catalogue no
+/// longer has. A path that came back stays: the catalogue decides.
+///
+/// # Errors
+///
+/// Returns an error when the content index or its state cannot be written.
+pub(crate) fn prune_gone_paths(
+    writer: &mut IndexWriter,
+    fields: &ContentFields,
+    paths: &BTreeSet<String>,
+) -> Result<usize> {
+    let db_path = crate::config::state_db_path();
+    // Opened, not loaded: an empty stand-in would hold none of the paths and
+    // drop the documents of files that are still there.
+    let catalog_state = catalogue::State::open(&db_path, crate::catalogue::NAME_NAMESPACE)?;
+    let mut content_state = catalogue::State::open(&db_path, crate::catalogue::CONTENT_NAMESPACE)?;
+    let mut removed = 0;
+    for path_key in paths {
+        let path = Path::new(path_key);
+        if catalog_state.contains(path) {
+            continue;
+        }
+        writer.delete_term(crate::scan::path_term(fields.path, path));
+        content_state.remove(path);
+        removed += 1;
+    }
+    if removed > 0 {
+        // Documents first: a row persisted before its document's deletion
+        // commits would leave the document with nothing to find it by.
+        writer.commit().context("commit gone content prune")?;
+        content_state.persist()?;
+    }
+    Ok(removed)
 }
 
 fn catalog_content_batch_limit() -> usize {
@@ -504,43 +623,57 @@ fn catalog_content_batch_limit() -> usize {
         .unwrap_or(DEFAULT_CATALOG_CONTENT_BATCH)
 }
 
-/// The `(mtime, size)` that marks a content row stale: no file has it, so the next pass
-/// reads the file again.
+/// The `(mtime, size)` a content row is given so the next pass reads its file
+/// again: no file has it, so the row matches no catalogue entry.
 const STALE_CONTENT: (i64, u64) = (i64::MIN, 0);
 
-/// Makes the content pass read `paths` again although their size and mtime are the same,
-/// as after a write of `user.xdg.tags`. The rows of those it had read stay, marked stale:
-/// [`prune_orphaned_content`] finds the document by the row if the path leaves the
-/// catalogue first.
-pub(crate) fn mark_content_stale<'a>(paths: impl IntoIterator<Item = &'a PathBuf>) -> Result<()> {
-    let mut content_state = catalogue::State::open(
-        &crate::paths::state_db_path(),
+/// Make the content pass read one path again although neither its size nor its
+/// modification time changed.
+///
+/// This is the whole shape of a tag write. A tag lives in the `user.xdg.tags`
+/// extended attribute, and writing an extended attribute leaves size and
+/// modification time exactly as they were, so `pending_batch_with_byte_limit` calls the file
+/// unchanged and skips it. Forgetting the catalogue row alone does not help:
+/// the content index keeps its own record, and the tag token lives there.
+/// Without this, the forced reindex commits a name-index document with nothing
+/// new in it, the content pass declines the work, and the tag is never findable.
+///
+/// The row stays, only marked stale: it is what [`prune_orphaned_content`]
+/// finds the document by when the path leaves the catalogue before the pass
+/// reads it again.
+pub(crate) fn mark_content_stale(path: &Path) -> Result<()> {
+    let mut content_state = catalogue::State::load(
+        &crate::config::state_db_path(),
         crate::catalogue::CONTENT_NAMESPACE,
-    )?;
-    let (mtime, size) = STALE_CONTENT;
-    for path in paths {
-        if content_state.contains(path)? {
-            content_state.set(path, mtime, size);
-        }
+    );
+    if !content_state.contains(path) {
+        return Ok(());
     }
+    let (mtime, size) = STALE_CONTENT;
+    content_state.set(path, mtime, size);
     content_state.persist()
 }
 
-/// Raise it when the readers of [`REREAD_EXTENSIONS`] find text they missed before: the
-/// next start reads those documents again, once, and the files no reader took before.
-const READERS_VERSION: i64 = 2;
+/// Raised when the readers find text in documents of [`REREAD_EXTENSIONS`] that
+/// they missed before, so that a start reads those again, once.
+const READERS_VERSION: i64 = 1;
 const READERS_VERSION_KEY: &str = "content_readers_version";
-const REREAD_EXTENSIONS: [&str; 17] = [
-    "csv", "doc", "docx", "eml", "epub", "htm", "html", "odp", "ods", "odt", "pptx", "rtf", "srt",
-    "tex", "txt", "xhtml", "xlsx",
+const REREAD_EXTENSIONS: [&str; 13] = [
+    "doc", "docx", "eml", "epub", "htm", "html", "odp", "ods", "odt", "pptx", "rtf", "xhtml",
+    "xlsx",
 ];
 
-/// Marks stale the documents read under an older `READERS_VERSION`. Each keeps
-/// answering searches with the text it has until it is read again.
+/// Marks the documents an older version's readers may have read badly, for the
+/// content pass to read again. Each keeps answering searches with the text it
+/// has until then.
+///
+/// # Errors
+///
+/// Returns an error when the content state cannot be read or written.
 pub fn mark_older_readings_stale() -> Result<()> {
     const PAGE: usize = 2048;
     let mut content_state = catalogue::State::open(
-        &crate::paths::state_db_path(),
+        &crate::config::state_db_path(),
         crate::catalogue::CONTENT_NAMESPACE,
     )?;
     if content_state.meta(READERS_VERSION_KEY)? == Some(READERS_VERSION) {
@@ -551,9 +684,7 @@ pub fn mark_older_readings_stale() -> Result<()> {
     loop {
         let page = content_state.entries_after(after.as_deref(), PAGE)?;
         for (path, _, _) in &page {
-            if !extract::is_content_path(path)
-                || extract::ext_of(path).is_none_or(|ext| REREAD_EXTENSIONS.contains(&ext.as_str()))
-            {
+            if extract::ext_of(path).is_some_and(|ext| REREAD_EXTENSIONS.contains(&ext.as_str())) {
                 content_state.set(path, stale_mtime, stale_size);
             }
         }
@@ -568,28 +699,32 @@ pub fn mark_older_readings_stale() -> Result<()> {
     content_state.set_meta(READERS_VERSION_KEY, Some(READERS_VERSION))
 }
 
-/// Forgets every content row except those of the folders `kept` and below, so every
-/// other file is read again.
+/// Forgets every content state row but those of the folders `kept` and below,
+/// so every other file is extracted again.
+///
+/// # Errors
+///
+/// Returns an error when the content state cannot be cleared.
 pub fn clear_content_state(kept: &[PathBuf]) -> Result<()> {
-    // Dropping rows leaves their documents with nothing to find them by, so the sweep
-    // of unreferenced documents has to run again.
-    crate::index::clear_unreferenced_pruned(&crate::paths::content_index_dir());
-    let mut content_state = catalogue::State::open(
-        &crate::paths::state_db_path(),
+    // These rows are the only thing referencing the content documents, so
+    // dropping them is exactly what strands documents. Re-arm the sweep.
+    crate::index::clear_unreferenced_pruned(&crate::config::content_index_dir());
+    let mut content_state = catalogue::State::load(
+        &crate::config::state_db_path(),
         crate::catalogue::CONTENT_NAMESPACE,
-    )?;
+    );
     content_state.clear_except(kept);
     content_state.persist()
 }
 
-pub(crate) fn daemon_batch_limit() -> usize {
+pub fn daemon_batch_limit() -> usize {
     crate::settings::test_seam("BIG_SEARCH_DAEMON_CONTENT_BATCH")
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|limit| *limit > 0)
         .unwrap_or(250)
 }
 
-pub(crate) fn daemon_batch_byte_limit() -> u64 {
+pub fn daemon_batch_byte_limit() -> u64 {
     crate::settings::test_seam("BIG_SEARCH_DAEMON_CONTENT_BATCH_MB")
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|megabytes| *megabytes > 0)
@@ -603,7 +738,7 @@ pub(crate) fn daemon_batch_byte_limit() -> u64 {
         .saturating_mul(1 << 20)
 }
 
-pub(crate) fn daemon_idle_delay() -> Duration {
+pub fn daemon_idle_delay() -> Duration {
     crate::settings::test_seam("BIG_SEARCH_DAEMON_CONTENT_IDLE_MS")
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|milliseconds| *milliseconds > 0)
@@ -630,11 +765,11 @@ fn pending_catalog_batch_with_byte_limit(
             CATALOG_PATH_BATCH,
         )?;
         if pending.is_empty() {
-            selection.after = None; // the next call starts a new pass
+            selection.after = None; // pass complete: the next call starts a fresh pass
             break;
         }
-        for entry in pending {
-            if !selection.take(entry) {
+        for (path, mtime, size) in pending {
+            if !selection.take(path, mtime, size) {
                 break 'pass;
             }
         }
@@ -642,36 +777,8 @@ fn pending_catalog_batch_with_byte_limit(
     Ok(selection.finish())
 }
 
-/// How many files after `cursor` a pass over the whole catalogue still has to read.
-/// Judged by their names, so one that is gone counts too, and a tagged one does not:
-/// the disk is not asked about every file of a home.
-pub(crate) fn count_unread_after(mut cursor: CatalogCursor) -> Result<usize> {
-    let catalogue =
-        catalogue::State::open(&crate::paths::state_db_path(), catalogue::NAME_NAMESPACE)?;
-    let folders =
-        catalogue::State::open(&crate::paths::state_db_path(), catalogue::WATCH_NAMESPACE)?;
-    let mut unread = 0;
-    loop {
-        let page = catalogue.entries_stale_against(
-            catalogue::CONTENT_NAMESPACE,
-            cursor.as_deref(),
-            CATALOG_PATH_BATCH,
-        )?;
-        let Some(last) = page.last() else {
-            return Ok(unread);
-        };
-        cursor = Some(last.path.to_string_lossy().into_owned());
-        for entry in &page {
-            // Most folders have a name a document could have.
-            if is_named_candidate(&entry.path) && !folders.contains(&entry.path)? {
-                unread += 1;
-            }
-        }
-    }
-}
-
-/// A batch being filled from stale entries in path order; `after` is the last entry
-/// handled.
+/// One catalogue batch being filled while the pass walks stale entries in
+/// path order; `after` is the cursor of the last entry handled.
 struct CatalogSelection {
     limit: usize,
     byte_limit: u64,
@@ -683,8 +790,8 @@ struct CatalogSelection {
     has_more: bool,
     deferred: Vec<PathBuf>,
     soonest_retry_secs: Option<i64>,
-    non_candidates: Vec<StaleEntry>,
-    /// Unplugged sources, looked up at the first path that is missing.
+    non_candidates: Vec<(PathBuf, i64, u64)>,
+    /// Unplugged sources, read at the first path that is not there.
     offline: std::cell::OnceCell<Vec<PathBuf>>,
 }
 
@@ -697,10 +804,14 @@ impl CatalogSelection {
     }
 
     fn new(limit: usize, byte_limit: u64, after: CatalogCursor, min_change_age: Duration) -> Self {
+        let now_epoch_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs() as i64)
+            .unwrap_or(0);
         Self {
             limit,
             byte_limit,
-            now_epoch_secs: crate::epoch::now_secs(),
+            now_epoch_secs,
             cooldown_secs: min_change_age.as_secs() as i64,
             after,
             files: Vec::new(),
@@ -713,40 +824,50 @@ impl CatalogSelection {
         }
     }
 
-    /// Handles one stale entry. Returns false when the batch is full, with the cursor
-    /// where the next one must continue.
-    fn take(&mut self, entry: StaleEntry) -> bool {
-        let path_key = entry.path.to_string_lossy().into_owned();
-        // A marked file is read whatever it is: a tag that left, or an older reader,
-        // may have had it indexed, and its document has to go.
-        let marked = entry.done == Some(STALE_CONTENT);
-        // A vanished file gets its row here, or every later pass would list it again. A
-        // folder's mtime moves with its entries, and opening a FIFO would block the
-        // worker, so neither goes to extraction.
-        let to_read = match std::fs::symlink_metadata(&entry.path) {
-            Ok(md) if !md.is_file() => Ok(false),
-            Ok(_) if marked => Ok(true),
-            Ok(_) => is_extraction_candidate(&entry.path),
-            Err(e) if crate::paths::is_absent(e.kind()) && !self.is_offline(&entry.path) => {
-                Ok(false)
+    /// Handle one stale entry. Returns `false` when the batch is full; the
+    /// cursor then stays where the next batch must continue.
+    fn take(&mut self, path: PathBuf, mtime: i64, size: u64) -> bool {
+        let path_key = path.to_string_lossy().into_owned();
+        // Three ways a catalogue entry is settled without extracting it: the
+        // policy never wants it, it is already gone, or it is not a regular
+        // file. All get a tombstone.
+        //
+        // The vanished case has to be caught here, not in the worker: there
+        // `catalogue::meta` fails and the path is skipped with no result, so no
+        // content row is ever written and every later pass re-lists it. That
+        // is the pass which kept reporting "processed 4 files, indexed 0
+        // bodies" every few minutes forever, each one a full catalogue walk.
+        // Only this side still holds the catalogue's mtime/size, which is
+        // what the pending join compares against.
+        //
+        // The scan catalogues every file type, and `meta::is_meta_candidate`
+        // answers `sniff_type` (on by default) for anything without an
+        // extension. A directory's mtime changes whenever an entry inside it
+        // does, so `$HOME` itself would sit inside the edit cooldown; a FIFO
+        // blocks the worker that opens it, and with it the whole pass.
+        let settled = match std::fs::symlink_metadata(&path) {
+            Ok(md) => !md.is_file(),
+            Err(e) if matches!(e.kind(), NotFound | NotADirectory) && !self.is_offline(&path) => {
+                true // gone before the pass reached it
             }
-            Err(e) => Err(e),
+            // Out of reach, not gone: a row would say it was read.
+            Err(_) => {
+                self.after = Some(path_key);
+                return true;
+            }
         };
-        // Out of reach is not gone: a row would record the file as read.
-        let Ok(to_read) = to_read else {
+        if !is_extraction_candidate(&path) || settled {
             self.after = Some(path_key);
+            self.non_candidates.push((path, mtime, size));
+            if self.non_candidates.len() >= NON_CANDIDATE_TOMBSTONE_BATCH {
+                self.has_more = true; // bound memory; the next batch continues here
+                return false;
+            }
             return true;
-        };
-        if !to_read {
-            self.after = Some(path_key);
-            self.non_candidates.push(entry);
-            return self.has_room_to_pass_over();
         }
-        let StaleEntry {
-            path, mtime, size, ..
-        } = entry;
-        // A file changed less than the cooldown ago is still being edited. One with a
-        // future mtime (a wrong clock) is read rather than deferred forever.
+        // Cooldown: a file changed less than the quiet period ago is being
+        // edited: defer its (re-)extraction. A future mtime (bad clock)
+        // is treated as eligible rather than deferred forever.
         let change_age_secs = self.now_epoch_secs.saturating_sub(mtime);
         if self.cooldown_secs > 0 && (0..self.cooldown_secs).contains(&change_age_secs) {
             let remaining = self.cooldown_secs - change_age_secs;
@@ -756,13 +877,15 @@ impl CatalogSelection {
             );
             self.deferred.push(path);
             self.after = Some(path_key);
-            return self.has_room_to_pass_over();
+            return true;
         }
         let estimated = estimated_read_bytes(&path, size);
         if self.files.len() >= self.limit
             || (!self.files.is_empty()
                 && self.estimated_bytes.saturating_add(estimated) > self.byte_limit)
         {
+            // Batch full: keep the cursor *before* this row so the next
+            // batch picks it up.
             self.has_more = true;
             return false;
         }
@@ -770,13 +893,6 @@ impl CatalogSelection {
         self.files.push(path);
         self.after = Some(path_key);
         true
-    }
-
-    /// Whether the batch can pass over one more entry; the next one continues where a
-    /// full one ends.
-    fn has_room_to_pass_over(&mut self) -> bool {
-        self.has_more = self.non_candidates.len() + self.deferred.len() >= PASSED_OVER_BATCH;
-        !self.has_more
     }
 
     fn finish(self) -> (PendingContentBatch, CatalogCursor) {
@@ -795,34 +911,74 @@ impl CatalogSelection {
     }
 }
 
-/// What a file adds to a batch. A picture counted by its size would fill one alone, and
-/// each batch ends in a commit, which opens every segment again.
-fn estimated_read_bytes(path: &Path, size: u64) -> u64 {
-    const MEDIA_HEADER: u64 = 64 << 10;
-    if extract::ext_of(path).is_none_or(|ext| extract::is_text_like_ext(&ext)) {
-        size.min(extract::max_extract_bytes() as u64)
-    } else if crate::meta::is_media_path(path) {
-        size.min(MEDIA_HEADER)
-    } else if extract::is_content_path(path) {
-        size
-    } else {
-        // Only its tags.
-        0
+fn pending_batch_with_byte_limit(
+    files: Vec<PathBuf>,
+    content_state: &catalogue::State,
+    limit: usize,
+    byte_limit: u64,
+) -> PendingContentBatch {
+    if limit == 0 {
+        return PendingContentBatch::empty();
+    }
+
+    let mut candidates = Vec::new();
+    for path in files {
+        if !is_extraction_candidate(&path) {
+            continue;
+        }
+        let Some((mtime, size)) = catalogue::meta(&path) else {
+            continue;
+        };
+        if content_state.unchanged(&path, mtime, size) {
+            continue;
+        }
+        candidates.push((estimated_read_bytes(&path, size), path));
+    }
+    candidates.sort_by(|(left_bytes, left_path), (right_bytes, right_path)| {
+        left_bytes
+            .cmp(right_bytes)
+            .then_with(|| left_path.cmp(right_path))
+    });
+
+    let mut pending = Vec::new();
+    let mut has_more = false;
+    let mut estimated_bytes = 0u64;
+    for (estimated, path) in candidates {
+        if pending.len() >= limit {
+            has_more = true;
+            break;
+        }
+        if !pending.is_empty() && estimated_bytes.saturating_add(estimated) > byte_limit {
+            has_more = true;
+            break;
+        }
+        estimated_bytes = estimated_bytes.saturating_add(estimated);
+        pending.push(path);
+    }
+    PendingContentBatch {
+        files: pending,
+        has_more,
+        deferred: Vec::new(),
+        retry_in: None,
+        non_candidates: Vec::new(),
     }
 }
 
-/// Whether there is something to read in `path`: its name says so, or it is tagged.
-/// An error when only its attributes could tell and they cannot be read.
-pub(crate) fn is_extraction_candidate(path: &Path) -> std::io::Result<bool> {
-    Ok(is_named_candidate(path)
-        || (crate::sources::policy_for(path).1 && crate::meta::is_tagged(path)?))
+fn estimated_read_bytes(path: &Path, size: u64) -> u64 {
+    let Some(ext) = extract::ext_of(path) else {
+        return size;
+    };
+    if extract::is_text_like_ext(&ext) {
+        size.min(extract::max_extract_bytes() as u64)
+    } else {
+        size
+    }
 }
 
-/// [`is_extraction_candidate`] by the name alone, without asking the disk.
-pub(crate) fn is_named_candidate(path: &Path) -> bool {
-    let (do_content, do_metadata) = crate::sources::policy_for(path);
+pub(crate) fn is_extraction_candidate(path: &Path) -> bool {
+    let (do_content, do_metadata) = crate::settings::policy_for(path);
     (do_content && extract::is_content_path(path))
-        || (do_metadata && crate::meta::is_media_path(path))
+        || (do_metadata && crate::meta::is_meta_candidate(path))
 }
 
 struct ContentResult {
@@ -830,10 +986,12 @@ struct ContentResult {
     mtime: i64,
     size: u64,
     body: Option<String>,
-    /// The person may not read the file, so the text read before stays.
-    forbidden: bool,
+    /// It could not be opened, which says nothing of its text: what was read
+    /// before stays.
+    unreadable: bool,
 }
 
+/// Replace a content doc with one carrying path + body.
 fn upsert_with_body(
     writer: &IndexWriter,
     f: &ContentFields,
