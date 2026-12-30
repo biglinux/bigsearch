@@ -130,7 +130,9 @@ becomes a source of its own if `symlink_policy` admits its target.
 **Watching.** Every visible folder has an inotify watch, at about 1 KB of
 kernel memory each. A new folder is watched first and read after, so nothing
 created in between is lost. Changes are judged by what exists: a present path is
-updated, a missing one leaves with everything below it. A batch past 16,384
+updated, a missing one leaves with everything below it. Writes to a file that is
+still open wait up to 10 seconds for its close or for any other event, so a log or
+a download does not have its row written at every batch. A batch past 16,384
 paths collapses into their folders, and past 256 folders, or when the kernel's
 queue overflows, every source is walked again.
 A source inside a hidden folder has no watch above it, so one moved away and back
@@ -164,7 +166,9 @@ every few seconds.
 temporary table, read side by side with the catalogue 2048 rows at a time. An
 empty index gets no deletes, which would each take over 1 KB until the commit.
 The content pass takes batches bounded by count and by the bytes they read, a
-picture's or a video's being its header: each batch ends in a commit.
+picture's or a video's being its header: each batch ends in a commit. A long pass
+takes up to 1000 files a batch while one lasts less than a second, and 250
+otherwise, because the name of a new file waits for the batch under way.
 
 ## Reading untrusted files
 
@@ -239,7 +243,13 @@ No priority helps two threads that share one core, where a program lost 42 to
 works 80 % of the time on a calm machine and 50 % or 20 % as the disk, the
 memory or shared cores get busy, 20 % on battery, and rests 30 s when no core is
 free or memory is short. Work is counted in CPU time, since waiting for a busy
-CPU harms nobody.
+CPU harms nobody. Disk pressure counts only while the disks move 64 KiB a second
+that the indexer did not read, because on a hard disk its own reads raise it. The
+limit is an amount and not a share, because a program that waits for small reads
+beside large ones moves few bytes.
+
+The idle I/O class counts only on a disk that the kernel schedules with BFQ, and
+the clock's ceiling only under the `schedutil` governor.
 
 Idle, it sleeps until a file, a mount, a client or a signal wakes it.
 
@@ -349,7 +359,7 @@ Repeat the measurement before reversing one of these.
 
 | Chosen | Instead of | Because |
 |---|---|---|
-| inotify on each folder | fanotify | it needs root and reports every write of the system |
+| inotify on each folder | fanotify | without root it marks folders one by one, for the same kernel memory; with root it reports every write of the system |
 | Tantivy | SQLite FTS5 | 7 to 65 times slower on common words, and a larger index |
 | name grams in the index | a table of names in memory | 104 MB more memory and the same query time |
 | unsynced indexes | Tantivy's syncs | in 10 quiet minutes, 4.07 GB of writes became 17.9 GB on the disk |
