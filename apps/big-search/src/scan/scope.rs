@@ -81,7 +81,7 @@ const USER_IGNORE_TEMPLATE: &str = "\
 # github/
 #
 # Related settings live in config.toml, not here:
-#   big-search config set metadata true        # extract media/image metadata
+#   big-search config set metadata false       # leave out artists, picture sizes and file tags
 #   big-search config set follow-symlinks true # index top-level symlinked dirs
 ";
 

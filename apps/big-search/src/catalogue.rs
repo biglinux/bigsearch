@@ -58,6 +58,16 @@ pub(crate) enum ScanChange {
     Gone(PathBuf),
 }
 
+/// A row that differs in another namespace, or is absent there.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct StaleEntry {
+    pub path: PathBuf,
+    pub mtime: i64,
+    pub size: u64,
+    /// The `(mtime, size)` of the other namespace.
+    pub done: Option<(i64, u64)>,
+}
+
 #[derive(Clone, Copy)]
 enum PendingChange {
     Set(i64, u64),
@@ -415,7 +425,7 @@ impl State {
         other_namespace: &str,
         after: Option<&str>,
         limit: usize,
-    ) -> Result<Vec<(PathBuf, i64, u64)>> {
+    ) -> Result<Vec<StaleEntry>> {
         if limit == 0 || self.clear_before_persist {
             return Ok(Vec::new());
         }
@@ -424,7 +434,7 @@ impl State {
             .conn
             .prepare_cached(
                 "
-                SELECT catalog.path, catalog.mtime, catalog.size
+                SELECT catalog.path, catalog.mtime, catalog.size, done.mtime, done.size
                 FROM file_state AS catalog
                 LEFT JOIN file_state AS done
                   ON done.namespace = ?2 AND done.path = catalog.path
@@ -442,19 +452,17 @@ impl State {
             .query_map(
                 params![self.namespace, other_namespace, after, limit as i64],
                 |row| {
-                    Ok((
-                        PathBuf::from(row.get::<_, String>(0)?),
-                        row.get::<_, i64>(1)?,
-                        db_size_to_u64(row.get::<_, i64>(2)?),
-                    ))
+                    let done: (Option<i64>, Option<i64>) = (row.get(3)?, row.get(4)?);
+                    Ok(StaleEntry {
+                        path: PathBuf::from(row.get::<_, String>(0)?),
+                        mtime: row.get(1)?,
+                        size: db_size_to_u64(row.get(2)?),
+                        done: done.0.zip(done.1.map(db_size_to_u64)),
+                    })
                 },
             )
             .context("query stale namespace entries")?;
-        let mut entries = Vec::new();
-        for row in rows {
-            entries.push(row?);
-        }
-        Ok(entries)
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// The next `limit` rows after `after` in path order, pending changes included. A

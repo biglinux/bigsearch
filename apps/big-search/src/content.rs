@@ -4,6 +4,7 @@
 //!
 //! It selects the files, batches them and records which are done. What a document says
 //! belongs to `extract` and `meta`; when a pass runs, to `watch`.
+use crate::catalogue::StaleEntry;
 use crate::index::{ContentFields, content_fields};
 use crate::regular_file::{self, OnLease, Unopened};
 use crate::{catalogue, extract, throttle};
@@ -464,12 +465,17 @@ pub(crate) fn pending_listed_batch(
         let Some((mtime, size)) = catalog_state.recorded(path)? else {
             continue;
         };
-        let read = content_state.recorded(path)?;
-        if read == Some((mtime, size)) {
+        let done = content_state.recorded(path)?;
+        if done == Some((mtime, size)) {
             continue;
         }
-        let asked = read == Some(STALE_CONTENT);
-        if !selection.take(path.to_path_buf(), mtime, size, asked) {
+        let path = path.to_path_buf();
+        if !selection.take(StaleEntry {
+            path,
+            mtime,
+            size,
+            done,
+        }) {
             return Ok(selection.finish());
         }
     }
@@ -646,8 +652,8 @@ fn pending_catalog_batch_with_byte_limit(
             selection.after = None; // the next call starts a new pass
             break;
         }
-        for (path, mtime, size) in pending {
-            if !selection.take(path, mtime, size, false) {
+        for entry in pending {
+            if !selection.take(entry) {
                 break 'pass;
             }
         }
@@ -656,10 +662,13 @@ fn pending_catalog_batch_with_byte_limit(
 }
 
 /// How many files after `cursor` a pass over the whole catalogue still has to read.
-/// Judged by their names, so one that is gone counts too.
+/// Judged by their names, so one that is gone counts too, and a tagged one does not:
+/// the disk is not asked about every file of a home.
 pub(crate) fn count_unread_after(mut cursor: CatalogCursor) -> Result<usize> {
     let catalogue =
         catalogue::State::open(&crate::paths::state_db_path(), catalogue::NAME_NAMESPACE)?;
+    let folders =
+        catalogue::State::open(&crate::paths::state_db_path(), catalogue::WATCH_NAMESPACE)?;
     let mut unread = 0;
     loop {
         let page = catalogue.entries_stale_against(
@@ -667,17 +676,16 @@ pub(crate) fn count_unread_after(mut cursor: CatalogCursor) -> Result<usize> {
             cursor.as_deref(),
             CATALOG_PATH_BATCH,
         )?;
-        let Some((last, _, _)) = page.last() else {
+        let Some(last) = page.last() else {
             return Ok(unread);
         };
-        cursor = Some(last.to_string_lossy().into_owned());
-        unread += page
-            .iter()
-            .filter(|(path, _, _)| {
-                // Most folders have a name a document could have.
-                is_extraction_candidate(path) && (path.extension().is_some() || !path.is_dir())
-            })
-            .count();
+        cursor = Some(last.path.to_string_lossy().into_owned());
+        for entry in &page {
+            // Most folders have a name a document could have.
+            if is_named_candidate(&entry.path) && !folders.contains(&entry.path)? {
+                unread += 1;
+            }
+        }
     }
 }
 
@@ -725,9 +733,14 @@ impl CatalogSelection {
     }
 
     /// Handles one stale entry. Returns false when the batch is full, with the cursor
-    /// where the next one must continue. An `asked` file is read whatever it is: the tag
-    /// that had it indexed may be what left.
-    fn take(&mut self, path: PathBuf, mtime: i64, size: u64, asked: bool) -> bool {
+    /// where the next one must continue.
+    fn take(&mut self, entry: StaleEntry) -> bool {
+        let StaleEntry {
+            path,
+            mtime,
+            size,
+            done,
+        } = entry;
         let path_key = path.to_string_lossy().into_owned();
         // A vanished file gets its row here, or every later pass would list it again. A
         // folder's mtime moves with its entries, and opening a FIFO would block the
@@ -743,7 +756,10 @@ impl CatalogSelection {
                 return true;
             }
         };
-        if settled || !(asked || is_extraction_candidate(&path)) {
+        // A marked file is read whatever it is: a tag that left, or an older reader,
+        // may have had it indexed, and its document has to go.
+        let marked = done == Some(STALE_CONTENT);
+        if settled || !(marked || is_extraction_candidate(&path)) {
             self.after = Some(path_key);
             self.non_candidates.push((path, mtime, size));
             if self.non_candidates.len() >= NON_CANDIDATE_TOMBSTONE_BATCH {
@@ -799,22 +815,28 @@ impl CatalogSelection {
 /// each batch ends in a commit, which opens every segment again.
 fn estimated_read_bytes(path: &Path, size: u64) -> u64 {
     const MEDIA_HEADER: u64 = 64 << 10;
-    let Some(ext) = extract::ext_of(path) else {
-        return size;
-    };
-    if extract::is_text_like_ext(&ext) {
+    if extract::ext_of(path).is_none_or(|ext| extract::is_text_like_ext(&ext)) {
         size.min(extract::max_extract_bytes() as u64)
-    } else if crate::meta::is_media_ext(&ext) {
+    } else if crate::meta::is_media_path(path) {
         size.min(MEDIA_HEADER)
-    } else {
+    } else if extract::is_content_path(path) {
         size
+    } else {
+        // Only its tags.
+        0
     }
 }
 
+/// Whether there is something to read in `path`: its name says so, or it is tagged.
 pub(crate) fn is_extraction_candidate(path: &Path) -> bool {
+    is_named_candidate(path) || (crate::sources::policy_for(path).1 && crate::meta::is_tagged(path))
+}
+
+/// [`is_extraction_candidate`] by the name alone, without asking the disk.
+pub(crate) fn is_named_candidate(path: &Path) -> bool {
     let (do_content, do_metadata) = crate::sources::policy_for(path);
     (do_content && extract::is_content_path(path))
-        || (do_metadata && crate::meta::is_meta_candidate(path))
+        || (do_metadata && crate::meta::is_media_path(path))
 }
 
 struct ContentResult {

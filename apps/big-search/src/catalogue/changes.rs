@@ -43,7 +43,7 @@ impl Changes {
                 .iter()
                 .map(PathBuf::as_path)
                 .chain(set)
-                .filter(|path| crate::content::is_extraction_candidate(path))
+                .filter(|path| crate::content::is_named_candidate(path))
                 .count();
             self.set.clear();
             self.gone.clear();

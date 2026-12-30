@@ -556,6 +556,29 @@ fn catalog_byte_budget_is_exclusive() {
     assert!(one.has_more);
 }
 
+/// Its document would answer for the tag it lost.
+#[test]
+fn marked_file_read_by_every_pass() {
+    let _lock = env_lock();
+    let base = scratch_dir("lsearch-catalog-marked");
+    let db = base.join("state.sqlite");
+    let mut catalog = catalogue::State::open(&db, crate::catalogue::NAME_NAMESPACE).unwrap();
+    let mut done = catalogue::State::open(&db, crate::catalogue::CONTENT_NAMESPACE).unwrap();
+    let (untagged, skipped) = (base.join("backup.bin"), base.join("other.bin"));
+    for path in [&untagged, &skipped] {
+        std::fs::write(path, b"x").unwrap();
+        catalog.set(path, 1_000, 1);
+    }
+    let (mtime, size) = STALE_CONTENT;
+    done.set(&untagged, mtime, size);
+    catalog.persist().unwrap();
+    done.persist().unwrap();
+
+    let (batch, _) =
+        pending_catalog_batch_with_byte_limit(&catalog, None, 10, 1 << 20, Duration::ZERO).unwrap();
+    assert_eq!(batch.files, [untagged]);
+}
+
 #[test]
 fn pictures_share_a_batch() {
     let _lock = env_lock();
@@ -723,7 +746,12 @@ fn unreachable_file_stays_pending() {
     std::fs::write(folder.join("a.md"), "zebra").unwrap();
     let mut selection = CatalogSelection::new(10, u64::MAX, None, Duration::ZERO);
     std::fs::set_permissions(&folder, PermissionsExt::from_mode(0o000)).unwrap();
-    let taken = selection.take(folder.join("a.md"), 1, 5, false);
+    let taken = selection.take(StaleEntry {
+        path: folder.join("a.md"),
+        mtime: 1,
+        size: 5,
+        done: None,
+    });
     std::fs::set_permissions(&folder, PermissionsExt::from_mode(0o700)).unwrap();
     assert!(taken);
     let (batch, _) = selection.finish();

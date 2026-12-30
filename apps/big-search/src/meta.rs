@@ -8,8 +8,9 @@ use crate::regular_file::{self, OpenedFile};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
-/// Most bytes read of one audio or video file, whatever its size: `symphonia` holds a
-/// tag or an index whole in memory. An hour of sound has under 1 MiB of them.
+/// Most bytes read of one media file, whatever its size: `symphonia` holds a tag or an
+/// index whole in memory, and `imagesize` looks for the size until the file ends. An
+/// hour of sound has under 1 MiB of them.
 const MAX_HEADER_BYTES: usize = 32 << 20;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -32,14 +33,14 @@ fn media_from_ext(ext: &str) -> Option<Media> {
     })
 }
 
-/// A tagged file, audio, video or a picture.
-pub(crate) fn is_meta_candidate(path: &Path) -> bool {
-    ext_of(path).is_some_and(|ext| is_media_ext(&ext)) || tag_text(path).is_some()
+/// Audio, video and pictures, of which only the header is read.
+pub(crate) fn is_media_path(path: &Path) -> bool {
+    ext_of(path).as_deref().and_then(media_from_ext).is_some()
 }
 
-/// Audio, video and pictures, of which only the header is read.
-pub(crate) fn is_media_ext(ext: &str) -> bool {
-    media_from_ext(ext).is_some()
+/// Whether the person gave `path` a tag.
+pub(crate) fn is_tagged(path: &Path) -> bool {
+    tag_text(path).is_some()
 }
 
 /// The extended attribute desktops store user tags in.
@@ -101,6 +102,15 @@ struct Header {
     left: usize,
 }
 
+impl Header {
+    fn open(path: &Path) -> Option<Self> {
+        Some(Self {
+            file: regular_file::open(path)?,
+            left: MAX_HEADER_BYTES,
+        })
+    }
+}
+
 impl Read for Header {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.left == 0 {
@@ -137,11 +147,10 @@ fn stream_tags(path: &Path) -> Vec<String> {
     use symphonia::core::meta::{MetadataOptions, RawValue};
 
     let mut values = Vec::new();
-    let Some(file) = regular_file::open(path) else {
+    let Some(header) = Header::open(path) else {
         return values;
     };
-    let left = MAX_HEADER_BYTES;
-    let mss = MediaSourceStream::new(Box::new(Header { file, left }), Default::default());
+    let mss = MediaSourceStream::new(Box::new(header), Default::default());
     let mut hint = Hint::new();
     if let Some(ext) = ext_of(path) {
         hint.with_extension(&ext);
@@ -182,8 +191,8 @@ fn stream_tags(path: &Path) -> Vec<String> {
 
 /// The dimensions from the header alone.
 fn picture_size(path: &Path) -> Option<String> {
-    let file = regular_file::open(path)?;
-    let size = imagesize::reader_size(std::io::BufReader::new(file)).ok()?;
+    let header = io::BufReader::new(Header::open(path)?);
+    let size = imagesize::reader_size(header).ok()?;
     Some(format!("{}x{}", size.width, size.height))
 }
 
@@ -223,10 +232,6 @@ pub(crate) mod tag_tests {
         // As the desktop writes it: comma-separated, with spaces.
         if write_xattr(&file, TAGS_XATTR, "Férias, Imposto 2026,, ".as_bytes()) {
             assert_eq!(tag_text(&file).as_deref(), Some("Férias Imposto 2026"));
-            assert!(
-                is_meta_candidate(&file),
-                "a tagged file must be indexed whatever its type"
-            );
             assert_eq!(metadata_text(&file), tag_text(&file));
         }
     }
@@ -304,7 +309,27 @@ mod tests {
     /// The size of the file does not count, only what is read of it.
     #[test]
     fn header_over_limit_unread() {
+        use std::os::unix::fs::FileExt as _;
         let dir = crate::test_env::scratch_dir("bsmeta-limit");
+        let path = dir.join("pic.jpg");
+        let picture = std::fs::File::create(&path).unwrap();
+        // Each skipped segment costs the reader one buffer, 8 KiB.
+        for (segments, facts) in [(1, Some("320x240")), (MAX_HEADER_BYTES as u64 >> 13, None)] {
+            picture.write_all_at(b"\xFF\xD8", 0).unwrap();
+            for segment in 0..segments {
+                picture
+                    .write_all_at(b"\xFF\xE1\xFF\xFF", 2 + segment * 0x1_0001)
+                    .unwrap();
+            }
+            picture
+                .write_all_at(
+                    b"\xFF\xC0\x00\x11\x08\x00\xF0\x01\x40",
+                    2 + segments * 0x1_0001,
+                )
+                .unwrap();
+            assert_eq!(metadata_text(&path).as_deref(), facts, "{segments}");
+        }
+
         let path = dir.join("song.mp3");
         let artist = (b"TPE1", b"\x03Elis Regina".as_slice());
         let padding = vec![0; MAX_HEADER_BYTES];

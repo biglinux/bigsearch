@@ -257,24 +257,23 @@ fn stale_entries_stream_pending_work() {
     names.persist().unwrap();
     content.persist().unwrap();
 
-    let pending = names
-        .entries_stale_against(CONTENT_NAMESPACE, None, 10)
-        .unwrap();
-    assert_eq!(
-        pending,
-        vec![
-            (PathBuf::from("/b/changed.md"), 200, 9),
-            (PathBuf::from("/c/never-extracted.md"), 300, 7),
-        ]
-    );
-
+    let entry = |path: &str, mtime, size, done| StaleEntry {
+        path: PathBuf::from(path),
+        mtime,
+        size,
+        done,
+    };
+    let never_extracted = entry("/c/never-extracted.md", 300, 7, None);
     let resumed = names
         .entries_stale_against(CONTENT_NAMESPACE, Some("/b/changed.md"), 10)
         .unwrap();
-    assert_eq!(
-        resumed,
-        vec![(PathBuf::from("/c/never-extracted.md"), 300, 7)]
-    );
+    assert_eq!(resumed, [never_extracted]);
+
+    let pending = names
+        .entries_stale_against(CONTENT_NAMESPACE, None, 10)
+        .unwrap();
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[0], entry("/b/changed.md", 200, 9, Some((150, 9))));
 }
 
 #[test]

@@ -146,7 +146,9 @@ fn read_document<T>(
         (Some(Reader::Html), Some(Reader::Text)) => Reader::Text,
         (Some(declared), _) => declared,
         // A program, most often: none of it is read past here.
-        (None, None) if looks_binary(&opening) => return None,
+        (None, None) if looks_binary(&opening) && decode::utf16(&opening).is_none() => {
+            return None;
+        }
         // Nothing but OLE2 is for `antiword`; old README files end in `.doc` too.
         (None, None | Some(Reader::Word)) => Reader::Text,
         (None, Some(by_ext)) => by_ext,

@@ -551,6 +551,7 @@ fn bare_name_read_by_its_bytes() {
     for (name, bytes, text) in [
         ("LEIAME", b"segredo\n".as_slice(), Some("segredo")),
         ("carta", b"{\\rtf1 segredo}", Some("segredo")),
+        ("diario", b"\xFF\xFEs\0e\0g\0r\0e\0d\0o\0", Some("segredo")),
         ("ls", b"\x7FELF\0\0segredo", None),
     ] {
         let path = dir.join(name);
