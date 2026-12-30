@@ -94,11 +94,12 @@ fi
 
 echo "== 5. a peer of another uid (SO_PEERCRED) =="
 status='{"v":2,"cmd":"status"}'
-own=$(printf '%s\n' "$status" | timeout 5 socat - "UNIX-CONNECT:$SOCK" 2>/dev/null)
+# On its own, socat drops an answer that takes over half a second.
+own=$(printf '%s\n' "$status" | timeout 6 socat -t 5 - "UNIX-CONNECT:$SOCK" 2>/dev/null)
 [[ $own == *'"kind":"status"'* ]] || fail "the daemon does not answer its own uid"
 # Root passes the directory's 0700, so only the uid check stands in its way.
 if sudo -n true 2>/dev/null; then
-	other=$(printf '%s\n' "$status" | sudo -n timeout 5 socat - "UNIX-CONNECT:$SOCK" 2>/dev/null)
+	other=$(printf '%s\n' "$status" | sudo -n timeout 6 socat -t 5 - "UNIX-CONNECT:$SOCK" 2>/dev/null)
 	# The log line proves the connection reached the check, not a failed connect.
 	if [[ $other == *'"kind"'* ]]; then
 		fail "answered uid 0"
