@@ -1,36 +1,56 @@
-//! The big-search configuration file, `$XDG_CONFIG_HOME/big-search/config.toml`: what
-//! it says, and how to change it.
+//! The big-search configuration file: what it says, and how to change it.
 //!
-//! The service reads it; `big-search config` and the desktop's settings window write
-//! it, and both sides share this one description. The service never writes it: every
-//! change comes from a tool the person started.
+//! One file, `$XDG_CONFIG_HOME/big-search/config.toml`, read by the search
+//! service and written by whatever the person is using to change it: the
+//! `big-search config` command and the desktop's own settings window. This
+//! crate is the single description of that file, so the two sides cannot drift.
 //!
-//! - Comments, layout, line endings, permissions and a symbolic link to the file
-//!   survive a change.
-//! - A file that cannot be read, or that does not parse, is an error and stays as it
-//!   is.
-//! - Writers take a lock beside the file, so two at once keep both changes, and a
-//!   reader sees the old file or the new one.
-//! - An edit is made by line, and kept only when TOML then reads the file the way the
-//!   request asked.
+//! ## The service never writes it
 //!
-//! A file without a `[[source]]` block means the home folder alone. So [`add_source`]
-//! writes the home folder beside the first folder added, and [`remove_source`] refuses
-//! to take out the last one.
+//! `big-search.service` runs with `ProtectHome=read-only`; every write comes
+//! from a tool the person started. The file is theirs and a running service
+//! may read it at any moment, so:
+//!
+//! * Comments, layout and line endings survive a change. A setting is
+//!   rewritten in place, and only a setting that was not there yet is appended.
+//! * A file that does not parse is refused, never edited: rewriting it would
+//!   drop the person's folders and settings, and editing lines the parser
+//!   rejects could write a second block for one folder.
+//! * Writers take a lock beside the file, so the settings window and
+//!   `big-search config` writing at once keep both changes.
+//! * The write is atomic (a temporary file beside the real one, then a rename
+//!   over it), so a reader sees the old file or the new one, never half of
+//!   each. A symbolic link is written through to its target, and the file keeps
+//!   its permissions.
+//! * A file that exists but cannot be read is an error, never an empty file to
+//!   write over.
+//! * A folder edit is made by line and kept only when the file then reads, as
+//!   TOML, the way the request asked: a line the editor misreads (a header in a
+//!   string, an inline array) leaves the file as it was.
+//!
+//! ## The empty file means "my home folder"
+//!
+//! With no `[[source]]` block at all, the service indexes the home folder on its
+//! own. So the moment anything writes the first source, the home folder has to
+//! be written with it; otherwise adding an external disk silently removes the
+//! person's own files from the search. [`add_source`] does that; nothing else
+//! needs to remember it. For the same reason [`remove_source`] refuses to take
+//! out the last folder listed.
 
 use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
 
 mod edit;
 pub use edit::{
-    add_source, apply_preset, remove_source, seed, set_defaults, set_history, set_origin,
-    set_source_content, string_literal, write_atomically,
+    add_source, apply_preset, remove_source, set_defaults, set_history, set_origin,
+    set_source_content, string_literal,
 };
 
-/// What the file says. Missing pieces read as their defaults.
+/// What the file says. Missing pieces read as their defaults; a file that
+/// cannot be parsed is read by [`read_text`], which keeps the search running
+/// with privacy features off.
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(default)]
 pub struct SearchConfig {
@@ -45,34 +65,37 @@ pub struct SearchConfig {
     pub sources: Vec<SourceEntry>,
 }
 
-/// Settings that apply to every source unless it says otherwise. The field names are
-/// the file's keys: renaming one changes what existing files mean.
+/// Settings that apply to every catalogued folder unless the folder says
+/// otherwise.
+///
+/// Field names are the file's keys: renaming one changes what existing files
+/// mean.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct Defaults {
     /// Read the text inside files, not only their names.
     pub content: bool,
-    /// Read the tags of music and video (artist, title, album), the size of a picture
-    /// and the tags the person gave a file.
+    /// Read the details a file carries: kind, how long a video runs, how large
+    /// a picture is.
     pub metadata: bool,
-    /// Index names only, whatever else is set: no file is opened.
+    /// Names only, whatever else is set. The one switch that turns off all
+    /// reading of file contents.
     pub names_only: bool,
     /// How much detail the content index keeps per word.
     pub content_index_mode: ContentIndexMode,
-    /// Most text kept per file, in MiB, up to 128; 0 follows the memory the service may
-    /// use.
+    /// Most text kept per file, in MiB. 0 chooses by the size of the machine.
     pub extract_max_mb: u64,
-    /// Largest plain-text file read, in MiB; 0 reads any size.
+    /// Largest plain-text file read, in MiB. 0 reads any size.
     pub text_max_mb: u64,
-    /// Largest office document read, in MiB; 0 follows the memory the service may use.
+    /// Largest office document read, in MiB. 0 chooses by the machine.
     pub office_max_mb: u64,
-    /// Largest PDF read, in MiB; 0 reads any size.
+    /// Largest PDF read, in MiB. 0 reads any size.
     pub pdf_max_mb: u64,
     /// Seconds of work (CPU time at full clock) one PDF may take to read; the text
     /// read by then is kept.
     pub pdf_timeout_secs: u64,
-    /// Seconds a changed file rests before its text is read again, so a document being
-    /// edited is not read at each save.
+    /// How long a changed file is left alone before its text is read again, so
+    /// a document being edited is not re-read on every save.
     pub content_cooldown_secs: u64,
     /// Also index the folders a symbolic link in the home folder points at.
     pub follow_symlinks: bool,
@@ -84,7 +107,7 @@ impl Default for Defaults {
     fn default() -> Self {
         Self {
             content: true,
-            metadata: true,
+            metadata: false,
             names_only: false,
             content_index_mode: ContentIndexMode::Auto,
             extract_max_mb: 0,
@@ -99,14 +122,15 @@ impl Default for Defaults {
     }
 }
 
-/// Whether the service remembers where files came from, and from which evidence.
+/// Whether the service remembers where files came from, and from which
+/// evidence. Its own `[origin]` block because it is a privacy setting.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct Origin {
-    /// Remember where files came from.
+    /// Remember where files came from at all.
     pub enabled: bool,
-    /// Also read the download list that Chromium-based browsers keep. Off by
-    /// default: that list is the browser's.
+    /// Also read the download list the web browsers keep. Off by default: that
+    /// list is the browser's.
     pub browser_history: bool,
 }
 
@@ -119,27 +143,33 @@ impl Default for Origin {
     }
 }
 
-/// Whether the service keeps earlier versions of documents, and how many.
+/// Whether the service keeps earlier versions of the person's documents, and
+/// how many.
+///
+/// Only the values somebody could reasonably want to change live here. The
+/// rest (which files qualify, how long the service waits before saving a
+/// version, when it stops for lack of space) are constants: one known case
+/// each, and no reader for a knob.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct FileHistory {
-    /// Keep earlier versions, where the filesystem supports it.
+    /// Keep earlier versions at all, where the filesystem supports it.
     pub enabled: bool,
-    /// Most versions kept of a document, at most half of them for the last day. The
-    /// thinning by age usually keeps fewer. Kept beyond it: the one before the last
-    /// save, the first ever and the undo of a restore.
+    /// Most versions kept per document. A ceiling, not a target: the thinning
+    /// by age below usually keeps fewer, and the last day takes at most half.
     pub keep_versions: u32,
     /// Days a version is kept after a newer one replaced it.
     pub keep_days: u32,
-    /// Most disk all versions may take, in GiB; 0 takes a twentieth of the disk, at
-    /// most 10 GiB.
+    /// Most disk the whole history may hold, in GiB. `0` means "decide by the
+    /// size of the disk": the smaller of a twentieth of it and 10 GiB.
     pub max_total_gib: u64,
-    /// Keep nothing inside a git or Jujutsu work tree: its history already holds every
-    /// committed state, and a branch switch would turn thousands of files into
-    /// versions.
+    /// Keep nothing inside a work tree, a folder tree that holds a `.git` or a
+    /// Jujutsu `.jj`: its history already keeps every committed state there,
+    /// and a branch switch rewrites thousands of files that would each become
+    /// a version.
     pub skip_git_repositories: bool,
-    /// When work trees are not skipped, still skip what their `.gitignore` files
-    /// exclude.
+    /// When git repositories are not skipped, still skip what their
+    /// `.gitignore` files exclude, such as build output and generated files.
     pub respect_gitignore: bool,
 }
 
@@ -156,8 +186,10 @@ impl Default for FileHistory {
     }
 }
 
-/// The most bytes the versions may take on a disk of `disk_bytes`: `configured_gib`, or
-/// for 0 a twentieth of the disk and at most 10 GiB.
+/// How much disk the history may hold, resolved against the disk it lives on.
+///
+/// A fixed number cannot fit both a 120 GB netbook and a 2 TB desktop, so `0`
+/// means "a twentieth of the disk, and never more than 10 GiB".
 #[must_use]
 pub fn history_budget_bytes(configured_gib: u64, disk_bytes: u64) -> u64 {
     const GIB: u64 = 1 << 30;
@@ -171,14 +203,15 @@ pub fn history_budget_bytes(configured_gib: u64, disk_bytes: u64) -> u64 {
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum ContentIndexMode {
-    /// Which files hold the word. The smallest index.
+    /// Which files hold the word, and nothing else. Smallest index.
     Basic,
     /// How often each word appears too, which ranks results better.
     Freqs,
-    /// Decide by the memory the service may use.
+    /// Decide by the size of the machine.
     ///
-    /// A value this build does not know reads as this one, so a choice another build
-    /// added does not cost the rest of `[defaults]`; serde wants that variant last.
+    /// Also what a value this build does not know reads as, so a choice another
+    /// build added does not cost the rest of `[defaults]`; serde wants that
+    /// variant last.
     #[default]
     #[serde(other)]
     Auto,
@@ -195,26 +228,31 @@ impl ContentIndexMode {
         }
     }
 
-    /// The mode of this name, or `None` for an unknown one.
+    /// Reads a value from the file or the command line, ignoring case and
+    /// accepting the aliases. `None` for an unknown one.
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
-        [Self::Auto, Self::Basic, Self::Freqs]
-            .into_iter()
-            .find(|mode| mode.as_str() == value)
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "basic" | "docids" | "doc-ids" => Some(Self::Basic),
+            "freqs" | "with-freqs" | "frequency" | "frequencies" => Some(Self::Freqs),
+            _ => None,
+        }
     }
 }
 
-/// Which symbolic links inside a source are followed.
+/// Which symbolic links inside a catalogued folder are followed.
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum SymlinkPolicy {
     /// Follow a link to any local folder. Network and virtual file systems are
     /// still skipped.
     LocalExact,
-    /// Follow a link only to what looks like personal data, not to a system folder.
+    /// Follow a link only to a local folder that looks like the person's own
+    /// data, such as the documents of another system's user.
     ///
-    /// A value this build does not know reads as this one, as in
-    /// [`ContentIndexMode::Auto`].
+    /// Also what a value this build does not know reads as; serde wants that
+    /// variant last.
     #[default]
     #[serde(other)]
     PersonalLocal,
@@ -222,24 +260,15 @@ pub enum SymlinkPolicy {
 
 impl SymlinkPolicy {
     /// The value written in the file.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::LocalExact => "local-exact",
             Self::PersonalLocal => "personal-local",
         }
     }
-
-    /// The policy of this name, or `None` for an unknown one.
-    #[must_use]
-    pub fn parse(value: &str) -> Option<Self> {
-        [Self::LocalExact, Self::PersonalLocal]
-            .into_iter()
-            .find(|policy| policy.as_str() == value)
-    }
 }
 
-/// One `[[source]]` block: a folder to index, and what to read in it.
+/// One `[[source]]` block: a folder to catalogue, and what to read in it.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct SourceEntry {
@@ -257,14 +286,14 @@ pub struct SourceEntry {
     pub follow_symlinks: Option<bool>,
     /// Overrides [`Defaults::symlink_policy`] for this folder.
     pub symlink_policy: Option<SymlinkPolicy>,
-    /// A disk that comes and goes: its entries are kept while it is unplugged.
+    /// A disk that comes and goes. Its catalogue is kept while it is unplugged.
     pub removable: bool,
-    /// A folder on another machine: its entries are kept while it is away.
+    /// A folder on another machine. Same keeping, different reason.
     pub network: bool,
 }
 
 impl SourceEntry {
-    /// A source at `path` with the settings of [`Defaults`].
+    /// A folder catalogued with the settings everything else uses.
     #[must_use]
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
@@ -274,155 +303,101 @@ impl SourceEntry {
     }
 }
 
-/// Where the file is.
-///
-/// # Errors
-///
-/// When the account has no home folder, as for [`home_dir`].
-pub fn path() -> io::Result<PathBuf> {
-    Ok(config_home()?.join("big-search").join("config.toml"))
+/// Where the file lives.
+#[must_use]
+pub fn path() -> PathBuf {
+    config_home().join("big-search").join("config.toml")
 }
 
-/// `$XDG_CONFIG_HOME`, or `~/.config` when it is unset, empty or relative: the XDG
-/// specification has a relative value ignored.
-///
-/// # Errors
-///
-/// When the variable names no folder and the account has no home folder.
-pub fn config_home() -> io::Result<PathBuf> {
+/// `$XDG_CONFIG_HOME`, or `~/.config` when it is unset or not absolute: the XDG
+/// spec says a relative value is invalid and must be ignored, and an empty one
+/// is relative too.
+#[must_use]
+pub fn config_home() -> PathBuf {
     match std::env::var_os("XDG_CONFIG_HOME").filter(|value| Path::new(value).is_absolute()) {
-        Some(dir) => Ok(PathBuf::from(dir)),
-        None => Ok(home_dir()?.join(".config")),
+        Some(dir) => PathBuf::from(dir),
+        None => home_dir().join(".config"),
     }
 }
 
-/// The person's home folder, which the service indexes when the file lists no folder.
-///
-/// # Errors
-///
-/// When neither `$HOME` nor the account names an absolute folder. No other folder can
-/// stand in for it: the service would index that one.
-pub fn home_dir() -> io::Result<PathBuf> {
-    std::env::home_dir()
-        .filter(|home| home.is_absolute())
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                "HOME does not name an absolute folder",
-            )
-        })
+/// The person's home folder, which is also the folder the service catalogues
+/// when the file names none.
+#[must_use]
+pub fn home_dir() -> PathBuf {
+    std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
 }
 
-/// What the file says now, as [`read_reporting`] reads it.
+/// What the file says now.
+///
+/// A missing file reads as the defaults. A file that exists but cannot be read
+/// is treated like a malformed one (see [`read_text`]). This never creates the
+/// file: writing is the caller's decision, and the service that reads it is
+/// not allowed to write anyway.
 #[must_use]
 pub fn read() -> SearchConfig {
-    read_reporting().0
+    match std::fs::read_to_string(path()) {
+        Ok(text) => read_text(&text),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => SearchConfig::default(),
+        Err(_) => unreadable(),
+    }
 }
 
-/// What the file says now, and what is wrong with it, one line for each fault. A
-/// missing file reads as the defaults, and is not created.
-///
-/// Of a malformed file, each table that parses on its own (`[defaults]`, `[origin]`,
-/// `[history]`, every `[[source]]`) is kept, and the others read as the defaults with
-/// origins and earlier versions off. Of a file that cannot be read, both are off.
+/// Each choice in `text` this build does not know, as `key = "value"`: it
+/// reads as the default (`auto`, `personal-local`), so a typo would otherwise
+/// pass unseen.
 #[must_use]
-pub fn read_reporting() -> (SearchConfig, Vec<String>) {
-    match path().and_then(|path| text_at(&path)) {
-        Ok(Some(text)) => (read_text(&text), faults(&text)),
-        Ok(None) => (SearchConfig::default(), Vec::new()),
-        Err(error) => (
-            unreadable(),
-            vec![format!(
-                "the file cannot be read ({error}): origins and versions are off"
-            )],
-        ),
-    }
-}
-
-/// The text at `path`, or `None` when nothing is there. A link whose target is
-/// away is an error: what the person set is unknown, not absent.
-fn text_at(path: &Path) -> io::Result<Option<String>> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound && !path.is_symlink() => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
-/// What is wrong with `text`: where it does not parse, each name this build
-/// does not know, and each choice that reads as the default for the same reason.
-fn faults(text: &str) -> Vec<String> {
-    let mut faults = Vec::new();
-    if let Err(error) = parse(text) {
-        faults.push(format!(
-            "{error}: only the tables that read are used, origins and versions are off without theirs"
-        ));
-    }
-    let Ok(file) = text.parse::<toml::Table>() else {
-        return faults;
+pub fn unknown_choices(text: &str) -> Vec<String> {
+    // Each key, its values, and whether a folder may set it for itself.
+    const CHOICES: [(&str, &[&str], bool); 2] = [
+        ("content_index_mode", &["auto", "basic", "freqs"], false),
+        ("symlink_policy", &["local-exact", "personal-local"], true),
+    ];
+    let Ok(table) = text.parse::<toml::Table>() else {
+        return Vec::new();
     };
-    for (name, value) in &file {
-        let block_faults = match (name.as_str(), value) {
-            ("defaults", toml::Value::Table(block)) => {
-                block_faults::<Defaults>("[defaults]", block)
+    let defaults = table.get("defaults").and_then(toml::Value::as_table);
+    let sources = table
+        .get("source")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(toml::Value::as_table);
+    let blocks = defaults
+        .into_iter()
+        .map(|block| (block, false))
+        .chain(sources.map(|block| (block, true)));
+    let mut unknown = Vec::new();
+    for (block, in_folder) in blocks {
+        for (key, known, per_folder) in CHOICES {
+            if in_folder && !per_folder {
+                continue;
             }
-            ("origin", toml::Value::Table(block)) => block_faults::<Origin>("[origin]", block),
-            ("history", toml::Value::Table(block)) => {
-                block_faults::<FileHistory>("[history]", block)
+            if let Some(value) = block.get(key).and_then(toml::Value::as_str)
+                && !known.contains(&value)
+            {
+                unknown.push(format!("{key} = {}", string_literal(value)));
             }
-            ("source", toml::Value::Array(blocks)) => blocks
-                .iter()
-                .filter_map(toml::Value::as_table)
-                .flat_map(|block| block_faults::<SourceEntry>("[[source]]", block))
-                .collect(),
-            _ if knows::<SearchConfig>(name) => Vec::new(),
-            _ => vec![format!("{name:?} is not a table of this file")],
-        };
-        faults.extend(block_faults);
+        }
     }
-    faults
+    unknown
 }
 
-/// The faults of the block under `header`, which reads as a `Block`.
-fn block_faults<Block: DeserializeOwned>(header: &str, block: &toml::Table) -> Vec<String> {
-    block
-        .iter()
-        .filter_map(|(key, value)| {
-            if !knows::<Block>(key) {
-                return Some(format!("{key:?} is not a setting of {header}"));
-            }
-            let choice = value.as_str()?;
-            let known = match key.as_str() {
-                "content_index_mode" => ContentIndexMode::parse(choice).is_some(),
-                "symlink_policy" => SymlinkPolicy::parse(choice).is_some(),
-                _ => true,
-            };
-            (!known).then(|| {
-                format!(
-                    "{key} = {} is not a known value and reads as the default",
-                    string_literal(choice)
-                )
-            })
-        })
-        .collect()
-}
-
-/// Whether `Block` has a field `key`. Serde skips a name it does not know, and no
-/// setting takes a negative number, so only a known name refuses one.
-fn knows<Block: DeserializeOwned>(key: &str) -> bool {
-    toml::Table::from_iter([(key.to_owned(), toml::Value::Integer(-1))])
-        .try_into::<Block>()
-        .is_err()
-}
-
-/// What `text` says or, when the whole does not parse, what its tables say on their
-/// own.
-fn read_text(text: &str) -> SearchConfig {
+/// What `text` says, keeping the search running when it is malformed.
+///
+/// A malformed file must not take the search down, and it must not turn on what
+/// the person turned off either. So when the whole file does not parse, each
+/// table that still parses on its own (`[defaults]`, `[origin]`, `[history]`,
+/// every `[[source]]`) is kept, and everything else is replaced by the defaults
+/// with remembering where files came from (`[origin]`) and keeping earlier
+/// versions (`[history]`) off. When no `[[source]]` survives, the service
+/// falls back to the home folder, as for an empty file.
+#[must_use]
+pub fn read_text(text: &str) -> SearchConfig {
     parse(text).unwrap_or_else(|_| salvage(text))
 }
 
-/// The defaults with everything that records something about the person off: what a
-/// file means when what it says cannot be known.
+/// The defaults with every feature that records something about the person
+/// off: what a file stands for when what it says cannot be known.
 fn unreadable() -> SearchConfig {
     SearchConfig {
         origin: Origin {
@@ -461,12 +436,20 @@ fn salvage(text: &str) -> SearchConfig {
     config
 }
 
-fn parse(text: &str) -> Result<SearchConfig, toml::de::Error> {
+/// Parse the file's text, reporting what is wrong with it.
+///
+/// For the service, the one place that can tell somebody their hand-edited
+/// file has a typo; everything else uses [`read`] and its defaults.
+///
+/// # Errors
+///
+/// Returns the parse error, with the line the file went wrong on.
+pub fn parse(text: &str) -> Result<SearchConfig, toml::de::Error> {
     toml::from_str(text)
 }
 
-/// The named amounts of work the settings window offers. Each sets several keys
-/// together.
+/// The named amounts of work the settings window offers. Each sets several
+/// keys together, because they only make sense as a set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Preset {
     /// Names of files and folders only.
@@ -491,12 +474,15 @@ impl Preset {
         }
     }
 
-    /// The preset of this name, or `None` for an unknown one.
     #[must_use]
     pub fn parse(name: &str) -> Option<Self> {
-        Self::all()
-            .into_iter()
-            .find(|preset| preset.as_str() == name)
+        match name {
+            "names-only" | "name-only" => Some(Self::NamesOnly),
+            "low-memory" | "lowmem" => Some(Self::Light),
+            "balanced" | "auto" => Some(Self::Balanced),
+            "complete" | "full" => Some(Self::Complete),
+            _ => None,
+        }
     }
 
     /// Every preset, in the order a person reads them: least work first.
@@ -504,12 +490,64 @@ impl Preset {
     pub const fn all() -> [Self; 4] {
         [Self::NamesOnly, Self::Light, Self::Balanced, Self::Complete]
     }
+
+    /// The values this preset writes.
+    #[must_use]
+    fn values(self) -> Vec<(&'static str, String)> {
+        let text = |value: &str| string_literal(value);
+        match self {
+            Self::NamesOnly => vec![
+                ("names_only", "true".to_owned()),
+                ("content", "false".to_owned()),
+                ("metadata", "false".to_owned()),
+                ("content_index_mode", text("basic")),
+                ("extract_max_mb", "0".to_owned()),
+            ],
+            Self::Light => vec![
+                ("names_only", "false".to_owned()),
+                ("content", "true".to_owned()),
+                ("metadata", "true".to_owned()),
+                ("content_index_mode", text("basic")),
+                ("extract_max_mb", "4".to_owned()),
+                ("text_max_mb", "0".to_owned()),
+                ("office_max_mb", "64".to_owned()),
+                ("pdf_max_mb", "0".to_owned()),
+                ("pdf_timeout_secs", "5".to_owned()),
+            ],
+            Self::Balanced => vec![
+                ("names_only", "false".to_owned()),
+                ("content", "true".to_owned()),
+                ("metadata", "true".to_owned()),
+                ("content_index_mode", text("auto")),
+                ("extract_max_mb", "0".to_owned()),
+                ("text_max_mb", "0".to_owned()),
+                ("office_max_mb", "0".to_owned()),
+                ("pdf_max_mb", "0".to_owned()),
+                ("pdf_timeout_secs", "5".to_owned()),
+            ],
+            Self::Complete => vec![
+                ("names_only", "false".to_owned()),
+                ("content", "true".to_owned()),
+                ("metadata", "true".to_owned()),
+                ("content_index_mode", text("freqs")),
+                ("extract_max_mb", "32".to_owned()),
+                ("text_max_mb", "0".to_owned()),
+                ("office_max_mb", "512".to_owned()),
+                ("pdf_max_mb", "0".to_owned()),
+                ("pdf_timeout_secs", "10".to_owned()),
+            ],
+        }
+    }
 }
 
-/// The preset these settings are, or `None` for a mixture of the person's own.
+/// Which preset these settings are, or `None` when they are somebody's own
+/// mixture.
 ///
-/// Only the keys that tell the presets apart are compared, so a person who turns
-/// `metadata` off keeps the preset.
+/// Only the keys that tell the presets apart are compared. Comparing every
+/// key would answer `None` for a machine nobody has ever configured: the file's
+/// own defaults have `metadata = false` while three of the four presets turn it
+/// on, so a brand-new installation would be reported as a hand-made mixture and
+/// the settings window would show no choice selected.
 #[must_use]
 pub fn preset_of(defaults: &Defaults) -> Option<Preset> {
     Preset::all().into_iter().find(|preset| {
@@ -530,30 +568,26 @@ fn distinguishing(defaults: &Defaults) -> (bool, ContentIndexMode, u64, u64, u64
     )
 }
 
-/// Apply a preset to settings in memory, as [`apply_preset`] does to the file.
+/// Apply a preset to a settings value in memory, the same way writing it to the
+/// file would, so a settings window needs no second copy of the values.
 pub fn apply_preset_in_memory(defaults: &mut Defaults, preset: Preset) {
-    let (names_only, content_index_mode, extract_max_mb) = match preset {
-        Preset::NamesOnly => (true, ContentIndexMode::Basic, 0),
-        Preset::Light => (false, ContentIndexMode::Basic, 4),
-        Preset::Balanced => (false, ContentIndexMode::Auto, 0),
-        Preset::Complete => (false, ContentIndexMode::Freqs, 32),
-    };
-    defaults.names_only = names_only;
-    defaults.content = !names_only;
-    defaults.metadata = !names_only;
-    defaults.content_index_mode = content_index_mode;
-    defaults.extract_max_mb = extract_max_mb;
-    let (office_max_mb, pdf_timeout_secs) = match preset {
-        // The limits on contents stay for the day contents are read again.
-        Preset::NamesOnly => return,
-        Preset::Light => (64, 5),
-        Preset::Balanced => (0, 5),
-        Preset::Complete => (512, 10),
-    };
-    defaults.text_max_mb = 0;
-    defaults.office_max_mb = office_max_mb;
-    defaults.pdf_max_mb = 0;
-    defaults.pdf_timeout_secs = pdf_timeout_secs;
+    for (key, literal) in preset.values() {
+        match key {
+            "names_only" => defaults.names_only = literal == "true",
+            "content" => defaults.content = literal == "true",
+            "metadata" => defaults.metadata = literal == "true",
+            "content_index_mode" => {
+                defaults.content_index_mode =
+                    ContentIndexMode::parse(literal.trim_matches('"')).unwrap_or_default();
+            }
+            "extract_max_mb" => defaults.extract_max_mb = literal.parse().unwrap_or_default(),
+            "text_max_mb" => defaults.text_max_mb = literal.parse().unwrap_or_default(),
+            "office_max_mb" => defaults.office_max_mb = literal.parse().unwrap_or_default(),
+            "pdf_max_mb" => defaults.pdf_max_mb = literal.parse().unwrap_or_default(),
+            "pdf_timeout_secs" => defaults.pdf_timeout_secs = literal.parse().unwrap_or_default(),
+            _ => {}
+        }
+    }
 }
 
 #[cfg(test)]

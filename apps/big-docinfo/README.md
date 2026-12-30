@@ -13,9 +13,9 @@ big-docinfo rename FILE NAME    # rename, keeping the extension; never replaces 
 ```
 
 `free_name` is the suggestion with ` (2)`, ` (3)`… added when the folder
-already holds that name. When the document says too little, `suggested_name` is
-null, `kept_name` is true and `free_name` is the current name. `rename` refuses
-a name that holds a path, and the names `.` and `..`.
+already holds that name; `kept_name` is true when the document says too little
+and the current name stays. `rename` refuses a name that holds a path, and the
+names `.` and `..`.
 
 | Exit status | Meaning |
 |---|---|

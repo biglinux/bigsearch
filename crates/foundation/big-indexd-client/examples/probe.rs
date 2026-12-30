@@ -1,9 +1,10 @@
-//! A minimal client: the daemon filters and pages, and the client shows one page.
+//! A minimal client, the shape a graphical one takes: the daemon filters and
+//! pages, the client shows the page and keeps no state.
 //!
 //! ```sh
 //! cargo run -p big-indexd-client --example probe -- 'relatorio'
 //! ```
-use big_indexd_client::{Client, Filter, Mode, Page};
+use big_indexd_client::{Client, Filter, Page};
 
 fn main() {
     let query = std::env::args().nth(1).unwrap_or_else(|| "the".to_string());
@@ -23,10 +24,10 @@ fn main() {
         }
     }
 
-    // The first page only: `next_offset` asks for the rest.
+    // First page only; virtual scroll would request the rest via `next_offset`.
     let page = match client.query(
         &query,
-        Mode::Both,
+        "both",
         Filter::default(),
         Page {
             offset: 0,

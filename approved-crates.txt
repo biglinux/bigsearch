@@ -1,3 +1,4 @@
+adler2
 aho-corasick
 anstream
 anstyle
@@ -44,6 +45,7 @@ env_logger
 equivalent
 erased-serde
 errno
+extended
 fallible-iterator
 fallible-streaming-iterator
 fastdivide
@@ -96,6 +98,7 @@ measure_time
 memchr
 memmap2
 minimal-lexical
+miniz_oxide
 mio
 murmurhash32
 nix
@@ -163,6 +166,7 @@ symphonia-core
 symphonia-format-isomp4
 symphonia-format-mkv
 symphonia-format-ogg
+symphonia-format-riff
 symphonia-metadata
 syn
 tantivy

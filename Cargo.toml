@@ -47,11 +47,9 @@ should_panic_without_expect = "warn"
 redundant_test_prefix = "warn"
 
 [workspace.package]
-version = "26.12.30"
 edition = "2024"
 rust-version = "1.100.0"
 license = "MIT"
-publish = false
 repository = "https://github.com/biglinux/bigsearch"
 
 [profile.dev]

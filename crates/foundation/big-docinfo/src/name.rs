@@ -1,9 +1,12 @@
-//! The suggested file name, `[date] [kind] title.ext`. A part without evidence is left
-//! out, and the extension is the one the file has.
+//! The suggested file name: `[date] [kind] title.ext`, built from fields, never
+//! guessed.
 //!
-//! The title reads as the document writes it, spaces and accents included. Three things
-//! change it: capitals throughout, characters a path or a FAT drive refuses, and the
-//! length limits.
+//! The title reads as the document writes it (capitals, spaces, accents and
+//! all), so the name is the one a person would type. Parts with no evidence are
+//! left out; the extension is the one the file already has. The characters that
+//! break a path or a FAT/exFAT pen drive (`/ \ : * ? " < > |`) are replaced, a
+//! title in capitals is set in sentence case (acronyms kept), and a long title
+//! is cut between words.
 
 use crate::text::fold_lower;
 
@@ -19,14 +22,15 @@ const DANGLING: &[&str] = &[
     "con",
 ];
 
-/// `kind` is the word for the kind, given only when the title does not already say it,
-/// and `date` only when its evidence is strong. `None` with neither kind nor title.
+/// Builds `[date] [kind] title.ext`. `kind` is the word for the kind, given only
+/// when the title does not already say it; `date` only when the evidence for it
+/// is strong. With neither kind nor title the stem is `documento`.
 pub fn suggested_name(
     kind: Option<&str>,
     title: Option<&str>,
     date: Option<&str>,
     ext: &str,
-) -> Option<String> {
+) -> String {
     let dotted_ext = if ext.is_empty() {
         String::new()
     } else {
@@ -43,13 +47,13 @@ pub fn suggested_name(
     let title = tidy_end(&cut(&title, room_chars, room_bytes));
     // A title that was nothing but punctuation and joining words ("; o") is none.
     if title.is_empty() && kind.is_none() {
-        return None;
+        return format!("documento{dotted_ext}");
     }
-    Some(format!("{}{dotted_ext}", format!("{lead}{title}").trim()))
+    format!("{}{dotted_ext}", format!("{lead}{title}").trim())
 }
 
-/// `title` as a file name part: characters a path or a FAT drive refuses replaced,
-/// spaces collapsed, no leading dot, capitals tamed.
+/// `title` as a file name part: characters a path or a FAT drive refuses
+/// replaced, spaces collapsed, no leading dot (a hidden file), capitals tamed.
 fn readable(title: &str) -> String {
     let mut out = String::with_capacity(title.len());
     let mut chars = title.chars().peekable();
@@ -59,7 +63,6 @@ fn readable(title: &str) -> String {
             ':' if chars.peek().is_some_and(|n| n.is_whitespace()) => out.push_str(" -"),
             '/' | '\\' | ':' | '|' => out.push('-'),
             '*' | '?' | '"' | '<' | '>' => {}
-            c if is_unseen(c) => {}
             c if c.is_control() || c == '\u{AD}' => out.push(' '),
             c => out.push(c),
         }
@@ -73,25 +76,12 @@ fn readable(title: &str) -> String {
     sentence_case(out.trim_start_matches(['.', '-', ' ']))
 }
 
-/// Whether `c` shows nothing: direction marks, which can make "cod.exe" read as
-/// "exe.doc", and zero-width characters. The two joiners stay, since Persian, Hindi
-/// and emoji are written with them.
-const fn is_unseen(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'
-            | '\u{200E}'
-            | '\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-/// Tames a title in capitals: title case up to six words, usually a name, and sentence
-/// case for a longer one. Words with digits, parts without vowels (PBM, the "NFS" of
-/// "NFS-e"), abbreviations (S.A.) and a title mostly in lower case stay as written.
+/// A title written in capitals, tamed: a short one (up to six words, usually a
+/// name) in title case ("KAUAN RODRIGUES DE LIMA" → "Kauan Rodrigues de Lima"),
+/// a longer one in sentence case ("CONTRATO DE LOCAÇÃO DA SALA" → "Contrato de
+/// locação da sala"). Words with digits (TF-8-SECEC/2025), parts without vowels
+/// (PBM, CNPJ, the "NFS" of "NFS-e") and abbreviations (S.A.) stay as written. A
+/// title mostly in lower case is left alone.
 fn sentence_case(title: &str) -> String {
     // "º" counts as lower case but has no capital: it does not make "Nº" mixed.
     let cased_lower = |c: &char| c.is_lowercase() && c.to_uppercase().next() != Some(*c);
@@ -159,7 +149,7 @@ fn cut(title: &str, chars: usize, bytes: usize) -> String {
         end = at + c.len_utf8();
     }
     let mut kept = &title[..end];
-    // Chinese and Japanese titles have no space to cut at.
+    // Between words, when the title has them (Chinese and Japanese do not).
     if let Some(space) = kept.rfind(' ')
         && title[end..].starts_with(|c: char| !c.is_whitespace())
     {
@@ -191,7 +181,7 @@ mod tests {
 
     #[test]
     fn names_read_as_written() {
-        let name = |kind, title, date| suggested_name(kind, title, date, "pdf").unwrap();
+        let name = |kind, title, date| suggested_name(kind, title, date, "pdf");
         assert_eq!(
             name(
                 None,
@@ -233,19 +223,14 @@ mod tests {
             "Vinos y Aceites del Maule S.A.pdf"
         );
         assert_eq!(name(None, Some(".hidden?"), None), "hidden.pdf");
-        assert_eq!(
-            name(None, Some("Ata \u{202E}fdp.exe\u{200B}\u{2069}"), None),
-            "Ata fdp.exe.pdf"
-        );
-        for title in [None, Some("; o")] {
-            assert_eq!(suggested_name(None, title, Some("2026-03-14"), "pdf"), None);
-        }
+        assert_eq!(name(None, None, Some("2026-03-14")), "documento.pdf");
+        assert_eq!(name(None, Some("; o"), None), "documento.pdf");
     }
 
     #[test]
     fn long_titles_cut_between_words() {
         let long = "Development and validation of a clinical prediction model for ninety day venous thromboembolism risk after hospital discharge in adults";
-        let name = suggested_name(None, Some(long), Some("2023-06-12"), "pdf").unwrap();
+        let name = suggested_name(None, Some(long), Some("2023-06-12"), "pdf");
         let stem = name.trim_end_matches(".pdf");
         assert!(stem.chars().count() <= MAX_NAME, "{name}");
         assert!(
@@ -254,7 +239,7 @@ mod tests {
         );
         assert!(!stem.ends_with(" in") && !stem.ends_with(" for"), "{name}");
         let cjk = "房屋租赁合同".repeat(40);
-        let name = suggested_name(None, Some(&cjk), None, "pdf").unwrap();
+        let name = suggested_name(None, Some(&cjk), None, "pdf");
         assert!(
             name.len() <= NAME_MAX_BYTES && name.ends_with(".pdf"),
             "{name}"

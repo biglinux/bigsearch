@@ -1,13 +1,13 @@
 [package]
 name = "big-indexd-client"
-version.workspace = true
+version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 description = "Lightweight client and wire types for the big-indexd (big-search) Unix-socket protocol"
 license.workspace = true
-publish.workspace = true
 repository.workspace = true
 workspace = "../../.."
+publish = false
 
 [dependencies]
 serde = { version = "1.0.228", features = ["derive"] }

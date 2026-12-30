@@ -62,7 +62,7 @@ Padrão: IEEE 802.11ax/ac/n/g/b/a | Velocidade: até 574 Mbps (2,4 GHz) +
 de 5 dBi | Segurança: WPA3/WPA2-PSK
 
 Garantia: 12 meses contra defeitos de fabricação, mediante nota fiscal.
-Suporte: suporte@nexalink-br.example (fictício) | 0800 771 3030
+Suporte: suporte@nexalink-br.com.br (fictício) | 0800 771 3030
 
 Fabricado por NexaLink Tecnologia Ltda - Produzido no Polo Industrial de
 Manaus. Imagens meramente ilustrativas.

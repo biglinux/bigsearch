@@ -1,15 +1,15 @@
-//! Client and wire types of the `big-indexd` protocol, which the big-search daemon
-//! speaks on a Unix socket.
+//! Client and wire types for the big-indexd (big-search) Unix-socket protocol.
 //!
-//! `serde` and `std` only, so a graphical program never links the index engine. The
-//! daemon uses these same types, and the crate's `README.md` states the contract of the
-//! socket.
+//! `serde` and `std` only, so graphical clients (the desktop, the file manager)
+//! never link the index engine. The daemon (`big-search`) depends on these same
+//! types, so the wire format cannot drift between server and client; the
+//! crate's `README.md` states the contract.
 //!
 //! ```rust,no_run
 //! # use std::io::{BufRead, BufReader, Write};
 //! # use std::os::unix::net::UnixListener;
 //! # use std::thread;
-//! use big_indexd_client::{Client, Filter, Mode, Page};
+//! use big_indexd_client::{Client, Filter, Page};
 //! # let socket_path = std::env::temp_dir().join(format!("big-indexd-doc-{}.sock", std::process::id()));
 //! # let _ = std::fs::remove_file(&socket_path);
 //! # let listener = UnixListener::bind(&socket_path)?;
@@ -22,7 +22,7 @@
 //! #     Ok(())
 //! # });
 //! let client = Client::new(socket_path.clone());
-//! let query_page = client.query("relatorio", Mode::Both, Filter { ext: vec!["pdf".into()], ..Default::default() }, Page { offset: 0, limit: 50 })?;
+//! let query_page = client.query("relatorio", "both", Filter { ext: vec!["pdf".into()], ..Default::default() }, Page { offset: 0, limit: 50 })?;
 //! for hit in &query_page.hits {
 //!     println!("{} ({} bytes)", hit.path, hit.size);
 //! }
@@ -38,22 +38,22 @@ mod client;
 
 pub use client::{Client, PersistentClient, default_socket};
 
-/// The protocol version this client speaks.
+/// Wire protocol version understood by this client.
 pub const PROTOCOL_VERSION: u32 = 2;
 
-/// The most candidates the daemon reads for one query, before filtering and paging.
+/// How many candidates the daemon considers before filtering and paging.
 ///
-/// Where [`QueryOutcome::total`] is capped at it, a total equal to it means "at least
-/// this many", and must not be shown as an exact count. A `list` or `largest` page is
-/// also at most this long.
+/// Part of the wire contract rather than an implementation detail of the daemon,
+/// because in every mode but `list` and `largest` [`QueryOutcome::total`] is
+/// capped at it, so a caller cannot tell an exact count from a floor without
+/// knowing this number. A total below it is how many matched, within what
+/// [`QueryOutcome::total`] says about paged counts; a total equal to it means
+/// "this many, and possibly far more", and a surface that prints it as an exact
+/// figure is stating something nobody established. A `list` or `largest` page
+/// is also at most this long.
 pub const CANDIDATE_CEILING: usize = 5_000;
 
-/// The most characters of [`QueryRequest::q`] the daemon searches for. It stops at the
-/// last whole word within them, so a longer text finds at least what the whole of it
-/// would.
-pub const MAX_QUERY_CHARS: usize = 256;
-
-/// The origin of a hit, sent when [`QueryRequest::include_origin`] asks for it.
+/// Short origin/provenance summary attached to visible hits only when requested.
 #[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq, Eq)]
 pub struct OriginSummary {
     pub kind: String,
@@ -62,7 +62,7 @@ pub struct OriginSummary {
     pub first_seen_at: i64,
 }
 
-/// Where one file came from.
+/// Full origin/provenance detail for a single path.
 #[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq, Eq)]
 pub struct OriginProvenance {
     /// How the file arrived: `web_download`, `removable_copy`,
@@ -102,25 +102,30 @@ impl From<OriginProvenance> for OriginSummary {
     }
 }
 
-/// Which index a hit was found through, so a client can explain one whose name does not
-/// hold the query.
+/// Which index a hit was found through, so a GUI can explain a result whose
+/// filename does not contain the query at all.
+///
+/// The daemon learns this while it merges the two searches in `search_both`.
+/// Carrying it costs a single tag on a hit that already exists: no larger
+/// index, no token positions, no stored bodies and no extra query.
+///
+/// `Body` does not mean "found in the document text": the content index also
+/// holds extracted metadata and tags, so the claim is that the match came from
+/// inside the file rather than from its name.
 #[derive(Serialize, Deserialize, Clone, Copy, Default, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum MatchKind {
-    /// The file name. The default, so a hit that does not say reads as a name match.
+    /// The file name contains the query. The default, so a hit written by an
+    /// older daemon, and every `name`-mode hit, reads as what it is.
     #[default]
     Name,
-    /// The content index alone, which holds the text of the file, its metadata and its
-    /// tags.
+    /// Only the content/metadata index matched.
     Body,
-    /// The name and the content.
+    /// Both the name and the content matched.
     Both,
-    /// One this client does not know, from a newer daemon.
-    #[serde(other)]
-    Unknown,
 }
 
-/// One search result, with the metadata a client would otherwise read from the disk.
+/// One search result, with metadata the daemon resolved so the GUI never stats.
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]
 pub struct Hit {
     /// Absolute path of the file.
@@ -129,36 +134,39 @@ pub struct Hit {
     pub name: String,
     #[serde(default)]
     pub score: f32,
-    /// Which index found it; [`MatchKind::Name`] from a daemon that does not say.
+    /// Which index this hit came through. Additive: a hit from an older daemon
+    /// has no such field and defaults to [`MatchKind::Name`].
     #[serde(default)]
     pub match_kind: MatchKind,
-    /// Size in bytes; 0 when unknown.
+    /// Size in bytes (0 = unknown).
     #[serde(default)]
     pub size: u64,
-    /// Modification time in seconds since 1970; 0 when unknown.
+    /// Modification time, epoch seconds (0 = unknown).
     #[serde(default)]
     pub mtime: i64,
     /// Lowercase extension without the dot; empty for none.
     #[serde(default)]
     pub ext: String,
-    /// Media type (`video/mp4`), from the name or, when the name cannot tell, the first
-    /// bytes; empty when unknown or from a daemon that does not say.
+    /// Media type (`video/mp4`), from the name or, when the name cannot tell,
+    /// the first bytes; empty when unknown or from an older daemon.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub mime: String,
-    /// Display name of the source the file is in; empty for none.
+    /// Display name of the source/device the hit lives on (empty if none).
     #[serde(default)]
     pub source: String,
-    /// Whether the file can be reached right now. `false` means that it is on a
-    /// removable or network source that is away, which `source` names; `size` and
-    /// `mtime` are then 0.
+    /// Whether the file is reachable right now. `false` ⇒ it lives on an offline
+    /// removable/network source (`source` says which); `size`/`mtime` are then 0.
     #[serde(default)]
     pub available: bool,
-    /// The file's origin, when the query asked for it and one is recorded.
+    /// Optional historical origin/provenance summary, omitted unless requested.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<OriginSummary>,
 }
 
-/// What the daemon keeps of the results: a hit passes every field that is set.
+/// Server-side result filter. `under`/`ext` are path-only; `mime` takes exact
+/// types or `major/*` groups (daemons with the `mime-filter` capability);
+/// `mtime`/`size` are inclusive `[min, max]` ranges; `kind` keeps folders or
+/// everything else (daemons with the [`KIND_FILTER`] capability).
 #[derive(Serialize, Deserialize, Default, Clone, Debug)]
 pub struct Filter {
     /// Only paths inside this folder, at any depth; the folder itself is not
@@ -168,18 +176,19 @@ pub struct Filter {
     /// Only these extensions, lowercase without the dot; empty for any.
     #[serde(default)]
     pub ext: Vec<String>,
-    /// Only these media types (`application/pdf`) or groups (`image/*`); empty for any.
-    /// For daemons with the [`MIME_FILTER`] capability.
+    /// Only these MIME types (`application/pdf`) or groups (`image/*`);
+    /// empty for any.
     #[serde(default)]
     pub mime: Vec<String>,
-    /// Only modification times in `[from, to]`, both included, in seconds since 1970.
+    /// Only modification times in `[from, to]`, epoch seconds.
     #[serde(default)]
     pub mtime: Option<[i64; 2]>,
-    /// Only sizes in `[from, to]`, both included, in bytes.
+    /// Only sizes in `[from, to]`, bytes.
     #[serde(default)]
     pub size: Option<[u64; 2]>,
-    /// Only folders, or only the rest. For daemons with the [`KIND_FILTER`] capability:
-    /// any other ignores it and answers both. `None` is left out of the request.
+    /// Left out when `None`, so a request without it reads the same to a
+    /// daemon that predates it. Such a daemon ignores the field and answers
+    /// both kinds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<EntryKind>,
 }
@@ -193,35 +202,19 @@ pub enum EntryKind {
     File,
 }
 
-// The entries of [`Status::capabilities`]. One that ends in `:` is followed by
-// its value.
-
-/// The daemon answers [`RequestBody::Sources`].
-pub const SOURCES: &str = "sources";
-/// [`Mode::List`] obeys [`Filter::under`] and [`Filter::ext`].
-pub const LIST_FILTERED: &str = "list-filtered";
-/// The daemon answers [`Mode::Largest`].
-pub const LIST_LARGEST: &str = "list-largest";
-/// The daemon obeys [`Filter::mime`], and hits carry [`Hit::mime`].
-pub const MIME_FILTER: &str = "mime-filter";
-/// The daemon obeys [`Filter::kind`].
+/// The [`Status::capabilities`] entry of a daemon that answers
+/// [`Filter::kind`].
 pub const KIND_FILTER: &str = "kind-filter";
-/// The daemon answers [`RequestBody::Rescan`].
-pub const RESCAN: &str = "rescan";
-/// The daemon answers [`RequestBody::Origin`].
-pub const FILE_ORIGIN: &str = "file_origin";
-/// The daemon records the origins programs report, such as
-/// [`RequestBody::RegisterCopy`].
-pub const FILE_ORIGIN_REGISTER: &str = "file_origin_register";
-/// The daemon keeps no content index: its [`Mode::Content`] and
-/// [`Mode::Both`] searches find no file by its text.
-pub const NAMES_ONLY: &str = "names-only";
-/// How much the content index records of each word: `freqs` or `basic`.
-pub const CONTENT_INDEX_MODE: &str = "content-index-mode:";
-/// The most text read of one file.
-pub const EXTRACT_CAP: &str = "extract-cap:";
 
-/// The window of results a query asks for.
+/// The [`Status::capabilities`] entry of a daemon that answers
+/// [`RequestBody::Rescan`].
+pub const RESCAN: &str = "rescan";
+
+/// The [`Status::capabilities`] entry of a daemon that keeps no content
+/// index: its `content` and `both` searches find no file by its text.
+pub const NAMES_ONLY: &str = "names-only";
+
+/// Page window for virtual scrolling.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Page {
     /// How many results to skip, from the first.
@@ -245,44 +238,51 @@ impl Default for Page {
     }
 }
 
-/// One page of results.
+/// One page of results plus scrollbar context.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct QueryOutcome {
     /// The results on this page, at most [`Page::limit`] of them.
     pub hits: Vec<Hit>,
     /// Matches after filtering.
     ///
-    /// In the `name`, `content` and `both` modes it is capped at [`CANDIDATE_CEILING`]:
-    /// equal to it, it means "at least this many". In the `name` and `content` modes
-    /// without date or size filters the daemon reads only the candidates a page needs
-    /// and counts the rest from the index, so a total can run over what paging reaches:
-    /// the last `next_offset` may return fewer hits than asked for, or none.
+    /// In the `name`, `content` and `both` modes it is capped at
+    /// [`CANDIDATE_CEILING`]: equal to that ceiling means the real number is
+    /// unknown and at least this large. In the `name` and `content` modes
+    /// without date or size filters the daemon reads only the candidates a
+    /// page needs and counts the rest from the index, so a total can run over
+    /// what paging reaches: the last `next_offset` may return fewer hits than
+    /// asked for, or none.
     ///
-    /// In the `list` and `largest` modes without a `mime` or `kind` filter it is exact,
-    /// and may exceed the ceiling: hits come newest (`list`) or largest (`largest`)
-    /// first, and paging by `next_offset` reaches every one. With a `mime` or `kind`
-    /// filter, both modes are unordered and capped like the others.
+    /// In the `list` and `largest` modes without a `mime` or `kind` filter it
+    /// is the exact number of catalogued files matching the filter, and may
+    /// exceed the ceiling; hits come newest modification (`list`) or largest
+    /// size (`largest`) first, and every match is reachable by paging with
+    /// `next_offset`. A client that reads a total at or above the ceiling as
+    /// "at least this many" is still right. With a `mime` or `kind` filter,
+    /// both are unordered and capped like the other modes.
     ///
-    /// Files deleted since they were indexed are counted in every mode, so a page can
-    /// hold fewer hits than asked for while `next_offset` still advances by the full
-    /// page.
+    /// Files deleted since they were indexed are counted in every mode, so a
+    /// page can hold fewer hits than asked for while `next_offset` still
+    /// advances by the full page.
     pub total: usize,
-    /// The offset to ask for next; `None` at the end.
+    /// Offset to request next, or `None` at the end.
     pub next_offset: Option<usize>,
-    /// About how many files have text still to be read, in the `content` and `both`
-    /// modes: with any, matches may be missing. The query itself asks for them to be
-    /// read at once, the ones just edited too.
+    /// Approximate number of files whose content is not yet (re-)extracted
+    /// because they changed recently or another program held them busy. `> 0`
+    /// on a content/both query means results may be incomplete; the daemon has
+    /// already been nudged to extract them, so a retry shortly will see them
+    /// ("loading" hint for UIs).
     #[serde(default)]
     pub content_pending: u64,
-    /// The search stopped at [`CANDIDATE_CEILING`] candidates before the folder,
-    /// extension, type, date and size filters ran: matches past them were never read,
-    /// so this page can miss some and `total` is a floor. A narrower query reaches
-    /// them; paging does not.
+    /// The search stopped at [`CANDIDATE_CEILING`] candidates before the
+    /// folder, extension, type, date and size filters ran: matches past them
+    /// were never read, so this page can miss some and `total` is a floor.
+    /// Narrowing the query reaches them; paging does not.
     #[serde(default)]
     pub truncated: bool,
 }
 
-/// One request: a command and the protocol version it is written in.
+/// A versioned, command-tagged request.
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Request {
     pub v: u32,
@@ -290,44 +290,46 @@ pub struct Request {
     pub body: RequestBody,
 }
 
-/// One command and its fields. On the wire, `cmd` is the variant's name in snake case.
+/// One command and its fields; the variant's name in snake case is `cmd` on
+/// the wire.
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum RequestBody {
     /// Search, or list what a filter keeps.
     Query(QueryRequest),
     /// The full origin of one file.
-    Origin(PathRequest),
+    Origin(OriginRequest),
     /// A program copied a file.
-    RegisterCopy(PairRequest),
+    RegisterCopy(RegisterCopyRequest),
     /// A program moved or renamed a file.
-    RegisterMove(PairRequest),
+    RegisterMove(RegisterMoveRequest),
     /// A program made a new file.
     RegisterCreated(RegisterCreatedRequest),
     /// A program made a file out of another, as an archive extracted.
-    RegisterDerived(PairRequest),
-    /// How big the indexes are and what the daemon is doing.
+    RegisterDerived(RegisterDerivedRequest),
+    /// How big the index is and what the daemon is doing.
     Status,
     /// Stop indexing; queries keep answering from the current index.
     Pause,
     /// Index again, catching up on what changed while paused.
     Resume,
-    /// Reconcile the sources with the catalogue. Refused while indexing is paused.
+    /// Reconcile the sources with the catalogue without resuming: refused
+    /// while indexing is paused.
     Rescan,
-    /// Read every source from the start. Refused while indexing is paused.
+    /// Read every catalogued folder from the start: refused while indexing is
+    /// paused.
     Rebuild,
-    /// Index one path again although neither its size nor its modification time
-    /// changed, as after an edit of its tags, which are an extended attribute.
-    Reindex(PathRequest),
-    /// The folders this daemon indexes, each an [`IndexedRoot`].
+    /// Index one path again.
+    Reindex(ReindexRequest),
+    /// Which directories this daemon catalogues. See [`IndexedRoot`].
     Sources,
-    /// Forget every recorded origin. The daemon holds the database open, so a client
-    /// that deletes the file instead loses what is recorded next.
+    /// Forget every recorded file origin. Done by the daemon because it holds
+    /// the database open; unlinking the file would orphan its writes.
     ClearOrigin,
     /// The earlier versions kept for one document.
     Versions(PathRequest),
-    /// Keep the current state of a document, so that restoring a version over it can be
-    /// undone.
+    /// Keep the state a document is in right now, e.g. before restoring an
+    /// older version, so the restore can be undone.
     SaveVersion(PathRequest),
     /// Forget the versions of one document.
     ForgetVersions(PathRequest),
@@ -349,41 +351,32 @@ pub struct FileVersion {
     pub saved_at: i64,
     /// Its size in bytes.
     pub size: u64,
-    /// `saved`, or `before_restore` for the state a restore was about to overwrite.
+    /// `baseline`, `saved` or `before_restore`.
     pub reason: String,
-    /// The file this version can be read from. A client must not write to it.
+    /// The file this version can be read from. Readable, never writable.
     pub object: String,
     /// The name the document had then, when it is not the name it has now.
     #[serde(default)]
     pub was_named: Option<String>,
 }
 
-/// What a query searches, or the order it lists in. The daemon refuses a mode it
-/// does not know.
-#[derive(Serialize, Deserialize, Clone, Copy, Default, Debug, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum Mode {
-    /// The words of [`QueryRequest::q`] in file names.
-    #[default]
-    Name,
-    /// The words in what the files say, their metadata and tags.
-    Content,
-    /// The words in either.
-    Both,
-    /// Everything [`QueryRequest::filter`] keeps, newest first; `q` is not read.
-    List,
-    /// Everything the filter keeps, largest first; `q` is not read. A folder is
-    /// catalogued with its own size, so a [`Filter::size`] floor keeps folders
-    /// out. For daemons with the [`LIST_LARGEST`] capability.
-    Largest,
+/// Index one path again although nothing about its size or modification time
+/// changed: the shape of a tag write, which lives in an extended attribute.
+#[derive(Serialize, Deserialize, Debug)]
+pub struct ReindexRequest {
+    pub path: String,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct QueryRequest {
-    /// The words to search for, up to [`MAX_QUERY_CHARS`].
     pub q: String,
-    #[serde(default)]
-    pub mode: Mode,
+    /// `name` (the default), `content` or `both` search for the words in `q`;
+    /// `list` and `largest` ignore `q` and list what matches `filter`, newest
+    /// or largest first (daemons with the `list-largest` capability know
+    /// `largest`). A folder is catalogued with its own size, so a `size`
+    /// floor keeps folders out of `largest`.
+    #[serde(default = "default_mode")]
+    pub mode: String,
     #[serde(default)]
     pub filter: Filter,
     #[serde(default)]
@@ -392,12 +385,27 @@ pub struct QueryRequest {
     pub include_origin: bool,
 }
 
-/// A file a program made out of another: copied, moved or derived.
+fn default_mode() -> String {
+    "name".to_string()
+}
+
 #[derive(Serialize, Deserialize, Debug)]
-pub struct PairRequest {
+pub struct OriginRequest {
+    pub path: String,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct RegisterCopyRequest {
     pub src: String,
     pub dst: String,
-    /// The program that did it, by its desktop entry's name.
+    #[serde(default)]
+    pub app_id: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct RegisterMoveRequest {
+    pub src: String,
+    pub dst: String,
     #[serde(default)]
     pub app_id: Option<String>,
 }
@@ -409,8 +417,16 @@ pub struct RegisterCreatedRequest {
     pub app_id: Option<String>,
 }
 
-/// One reply, told apart by `kind`. Each carries `v`, the protocol version the daemon
-/// speaks.
+#[derive(Serialize, Deserialize, Debug)]
+pub struct RegisterDerivedRequest {
+    pub src: String,
+    pub dst: String,
+    #[serde(default)]
+    pub app_id: Option<String>,
+}
+
+/// A versioned reply; `kind` discriminates. Each carries `v`, the protocol
+/// version the daemon speaks.
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Reply {
@@ -450,9 +466,6 @@ pub enum Reply {
         /// Folders the daemon could not watch.
         #[serde(default)]
         unwatched_dirs: u64,
-        /// The daemon's own version; empty from one that does not say.
-        #[serde(default)]
-        version: String,
     },
     /// The answer to [`RequestBody::Origin`].
     Origin {
@@ -460,23 +473,22 @@ pub enum Reply {
         /// The file's origin; `None` when none is recorded.
         origin: Option<OriginProvenance>,
     },
-    /// The command was carried out. `pause`, `resume`, `rescan`, `rebuild` and
-    /// `reindex` were only queued, and are carried out after this reply: a pause that
-    /// reaches the queue first puts off a rescan or rebuild until `resume`.
+    /// A command that returns nothing was carried out; `pause`, `resume`,
+    /// `rescan`, `rebuild` and `reindex` were queued for the watcher, which
+    /// carries them out after this reply. A pause that reaches it first puts
+    /// off a queued rescan or rebuild until `resume`.
     Ok { v: u32 },
     /// The daemon refused the request; the client returns
     /// [`ClientError::Daemon`].
     Error {
         v: u32,
-        #[serde(default)]
-        code: ErrorCode,
         /// Why, in the daemon's words.
         message: String,
     },
     /// The answer to [`RequestBody::Sources`].
     Sources {
         v: u32,
-        /// Every folder the daemon indexes.
+        /// Every catalogued directory.
         roots: Vec<IndexedRoot>,
     },
     /// The answer to [`RequestBody::Versions`].
@@ -484,61 +496,41 @@ pub enum Reply {
         v: u32,
         /// The versions kept, newest first.
         versions: Vec<FileVersion>,
-        /// Why none is kept of this document, a word of [`Unavailable::as_str`]; empty
-        /// when they are kept, and beside any version.
+        /// Why this machine keeps no versions, when it keeps none: `disabled`,
+        /// `no_reflink`, `old_kernel`, `live_session`. Empty when it does.
         #[serde(default)]
         unavailable: String,
-        /// The disk is too full, so new versions are not kept.
+        /// The disk got too full, so new versions are not being kept. A
+        /// different sentence from "there are none".
         #[serde(default)]
         paused_for_space: bool,
     },
 }
 
-/// Why the daemon refused a request, for a client that says it in its own words.
-#[derive(Serialize, Deserialize, Clone, Copy, Default, Debug, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ErrorCode {
-    /// It speaks another version of the protocol.
-    UnsupportedVersion,
-    /// It does not know the command, or a field has a value it does not take.
-    BadRequest,
-    /// Too many connections are open: a later try may be answered.
-    Busy,
-    /// Indexing is paused, and the command would index.
-    Paused,
-    /// The path is in no searched folder, is relative or holds `..`.
-    OutsideSources,
-    /// It could not do what was asked, for the reason the message gives. Also
-    /// what a code this client does not know, or none, reads as.
-    #[default]
-    #[serde(other)]
-    Failed,
-}
-
-/// Why no earlier versions of a document are kept.
+/// Why a machine keeps no earlier versions of documents, when it keeps none.
+///
+/// An enum shared by daemon and clients so a new reason is a compile error in
+/// every screen that explains it, not a silent catch-all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unavailable {
     /// The person turned it off.
     Disabled,
-    /// The filesystem cannot share blocks (ext4, FAT, a network folder), or is another
-    /// than the one that holds the versions.
+    /// The filesystem cannot share blocks: ext4, FAT, a network folder.
     NoReflink,
-    /// The kernel does not share blocks across mount points, as Linux does from 5.18:
-    /// the service sees the home folder and its own data folder as two mounts.
+    /// The kernel refuses to share blocks across mount points, which is exactly
+    /// what the service has to do: it sees the home folder and its own data
+    /// directory as two mounts. Linux allows it from 5.18.
     OldKernel,
-    /// A live session, where nothing outlives the reboot.
+    /// A live session: nothing here survives the reboot anyway.
     LiveSession,
-    /// The versions here are in the format of a newer daemon, and stay as they are
-    /// until the program is updated.
-    NewerStore,
-    /// The versions kept here cannot be read or written; the daemon's log says why.
-    StoreFailed,
-    /// A reason this client does not know, from a newer daemon.
+    /// A reason this build has never heard of, from a newer daemon. Not a
+    /// catch-all for the screens to hide behind: it is the answer when an old
+    /// program is talking to a new service.
     Unknown,
 }
 
 impl Unavailable {
-    /// The word on the wire.
+    /// The word that travels on the wire.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -546,14 +538,11 @@ impl Unavailable {
             Self::NoReflink => "no_reflink",
             Self::OldKernel => "old_kernel",
             Self::LiveSession => "live_session",
-            Self::NewerStore => "newer_store",
-            Self::StoreFailed => "store_failed",
             Self::Unknown => "unknown",
         }
     }
 
-    /// Reads the word the daemon sent; `None` for an empty one, which means that
-    /// versions are kept.
+    /// Read the word the daemon sent. An empty string means versions *are* kept.
     #[must_use]
     pub fn from_wire(word: &str) -> Option<Self> {
         match word {
@@ -562,8 +551,6 @@ impl Unavailable {
             "no_reflink" => Some(Self::NoReflink),
             "old_kernel" => Some(Self::OldKernel),
             "live_session" => Some(Self::LiveSession),
-            "newer_store" => Some(Self::NewerStore),
-            "store_failed" => Some(Self::StoreFailed),
             _ => Some(Self::Unknown),
         }
     }
@@ -574,33 +561,40 @@ impl Unavailable {
 pub struct VersionsAnswer {
     /// The versions kept, newest first.
     pub versions: Vec<FileVersion>,
-    /// Why none is kept. `None` when they are kept, and beside any version.
+    /// Why nothing is kept on this machine. `None` when versions are kept.
     pub unavailable: Option<Unavailable>,
-    /// The disk is too full, so new versions are not kept.
+    /// The disk got too full, so new versions are not being kept.
     pub paused_for_space: bool,
 }
 
-/// One folder the daemon indexes. It lets a client tell "nothing here matches" from
-/// "this folder is not searched", which a query answers alike.
+/// One directory the daemon catalogues.
+///
+/// This exists so a file manager can tell "the index has nothing matching here"
+/// apart from "the index has never looked here": two states that produce the
+/// same empty reply and mean opposite things to the person standing in the
+/// folder. Without it a search surface either stays silent about which search it
+/// ran, or guesses.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct IndexedRoot {
-    /// Absolute path of the folder. Everything below it is covered, except what the
-    /// daemon's ignore rules skip.
+    /// Absolute path of the catalogued directory. Everything below it is
+    /// covered, minus whatever the daemon's ignore rules skip.
     pub path: String,
-    /// Display name of the source.
+    /// Display name for the source/device, for a surface that names it.
     #[serde(default)]
     pub name: String,
-    /// Whether the text inside its files is indexed too. With `false` only names are,
-    /// and a search for words inside a document has to read the files.
+    /// Whether the text inside files under this root is indexed too. `false`
+    /// means only names are, so a search for words inside a document has to
+    /// read the files instead of asking here.
     #[serde(default)]
     pub content: bool,
-    /// Whether the folder can be read right now. A disk that is away still answers
-    /// queries, but its files cannot be opened.
+    /// Whether the directory is mounted and readable right now. A retained
+    /// catalogue for an unplugged disk answers queries but the files cannot be
+    /// opened.
     #[serde(default)]
     pub available: bool,
 }
 
-/// What the daemon holds and is doing.
+/// Index daemon status: catalog size plus current background activity.
 #[derive(Clone, Debug)]
 pub struct Status {
     /// Entries in the catalogue: files and folders.
@@ -613,39 +607,32 @@ pub struct Status {
     /// Optional features this daemon answers, such as [`KIND_FILTER`]: a
     /// request field it does not list is ignored by it.
     pub capabilities: Vec<String>,
-    /// About how many files have text still to be read: not reached yet, just
-    /// edited, or held busy by another program.
+    /// Files whose content extraction is still deferred: changed recently, or
+    /// held busy by another program.
     pub pending_content: u64,
-    /// Documents in the content index.
+    /// Live document count in the content index.
     pub content_docs: u64,
-    /// Bytes the name index takes on disk.
+    /// On-disk size of the name index directory, in bytes.
     pub name_index_bytes: u64,
-    /// Bytes the content index takes on disk.
+    /// On-disk size of the content index directory, in bytes.
     pub content_index_bytes: u64,
-    /// Folders the daemon could not watch, usually for the inotify watch limit: changes
-    /// in them are seen only by the next full reconcile. Zero from a daemon that does
-    /// not say.
+    /// Folders the daemon could not watch, usually for the inotify watch
+    /// limit: changes in them are seen only by the next full reconcile. Zero
+    /// from a daemon that does not report it.
     pub unwatched_dirs: u64,
-    /// The daemon's own version, as `big-search --version` prints it; empty
-    /// from one that does not say.
-    pub version: String,
 }
 
-/// Why a call to the daemon failed.
+/// Errors talking to the daemon.
 #[derive(Debug)]
 pub enum ClientError {
-    /// No daemon is listening, or the socket failed or timed out.
+    /// No daemon listening / socket I/O failure.
     Io(io::Error),
-    /// The reply does not decode: malformed JSON, or a kind this client does not know.
+    /// Malformed JSON on the wire.
     Decode(serde_json::Error),
-    /// The daemon refused the request.
-    Daemon {
-        code: ErrorCode,
-        /// Why, in the daemon's words.
-        message: String,
-    },
-    /// The daemon answered with the reply of another command. One that refuses the
-    /// request's protocol version answers with [`ClientError::Daemon`].
+    /// The daemon returned an error reply.
+    Daemon(String),
+    /// The daemon answered with an unexpected reply kind. A daemon that refuses
+    /// the request's protocol version answers with [`ClientError::Daemon`].
     Protocol(String),
 }
 
@@ -654,7 +641,7 @@ impl std::fmt::Display for ClientError {
         match self {
             ClientError::Io(e) => write!(f, "io: {e}"),
             ClientError::Decode(e) => write!(f, "decode: {e}"),
-            ClientError::Daemon { message, .. } => write!(f, "daemon error: {message}"),
+            ClientError::Daemon(m) => write!(f, "daemon error: {m}"),
             ClientError::Protocol(m) => write!(f, "protocol: {m}"),
         }
     }
@@ -683,7 +670,7 @@ mod tests {
             v: PROTOCOL_VERSION,
             body: RequestBody::Query(QueryRequest {
                 q: "rel".into(),
-                mode: Mode::Name,
+                mode: "name".into(),
                 filter: Filter {
                     ext: vec!["pdf".into()],
                     ..Default::default()
@@ -709,7 +696,7 @@ mod tests {
                 assert_eq!(outcome.total, 1);
                 assert_eq!(outcome.hits[0].size, 5);
                 assert_eq!(outcome.hits[0].ext, "txt");
-                assert_eq!(outcome.content_pending, 0);
+                assert_eq!(outcome.content_pending, 0); // additive field defaults
                 assert!(!outcome.truncated);
             }
             other => panic!("wrong kind: {other:?}"),
@@ -745,22 +732,6 @@ mod tests {
         }
     }
 
-    /// An older daemon sends no code, and a later one may send another.
-    #[test]
-    fn unknown_error_code_reads_failed() {
-        for (code, expected) in [
-            ("", ErrorCode::Failed),
-            (r#""code":"paused","#, ErrorCode::Paused),
-            (r#""code":"from_a_later_daemon","#, ErrorCode::Failed),
-        ] {
-            let wire = format!(r#"{{"kind":"error","v":2,{code}"message":"m"}}"#);
-            match serde_json::from_str::<Reply>(&wire).unwrap() {
-                Reply::Error { code, .. } => assert_eq!(code, expected, "{wire}"),
-                other => panic!("wrong kind: {other:?}"),
-            }
-        }
-    }
-
     #[test]
     fn rescan_wire_spelling() {
         let request = Request {
@@ -773,9 +744,12 @@ mod tests {
         );
     }
 
-    /// A root that names only its path reads as neither content-indexed nor available:
-    /// the opposite would promise a search the daemon cannot run and files nobody can
-    /// open.
+    /// The `sources` command and its reply keep the spelling both ends use.
+    ///
+    /// A root written by a daemon that only knows the path still reads, and it
+    /// reads as "not content-indexed, not available", the cautious pair. The
+    /// opposite defaults would have a file manager promise a search it cannot
+    /// run and offer files it cannot open.
     #[test]
     fn sources_wire_spelling_round_trips() {
         let request = Request {
@@ -812,6 +786,12 @@ mod tests {
         }
     }
 
+    /// A hit written before `match_kind` existed still reads, and it reads as a
+    /// name match rather than as an unexplained one.
+    ///
+    /// This is what makes the field free to add: the GUI shows an explanatory
+    /// marker only for `Body`, so an old daemon's hits carry no marker at all,
+    /// which is right because a `name`-mode query is all they can be.
     #[test]
     fn match_kind_defaults_to_name() {
         let old_hit =
@@ -825,7 +805,6 @@ mod tests {
             ("name", MatchKind::Name),
             ("body", MatchKind::Body),
             ("both", MatchKind::Both),
-            ("from_a_later_daemon", MatchKind::Unknown),
         ] {
             let hit = format!(r#"{{"path":"/a/b.txt","name":"b.txt","match_kind":"{wire}"}}"#);
             assert_eq!(
@@ -881,7 +860,7 @@ mod tests {
     fn origin_commands_serialize_to_wire_shape() {
         let request = Request {
             v: PROTOCOL_VERSION,
-            body: RequestBody::RegisterCopy(PairRequest {
+            body: RequestBody::RegisterCopy(RegisterCopyRequest {
                 src: "/from".into(),
                 dst: "/to".into(),
                 app_id: Some("big-filemanager".into()),

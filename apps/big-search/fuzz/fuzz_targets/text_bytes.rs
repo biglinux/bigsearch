@@ -1,6 +1,5 @@
 #![no_main]
-//! Fuzz the plain-text reader: the refusal of binary files and the lossy UTF-8
-//! decoding. It must not panic.
+//! Fuzz the plain-text decode path: NUL/binary rejection + lossy-UTF-8 decode.
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {

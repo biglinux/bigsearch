@@ -1,7 +1,7 @@
 LABORATÓRIO ANALÍTICO VITA DIAGNÓSTICOS
 Rua Dom Pedro II, 912 - Centro - Ribeirão Preto/SP - CEP 14015-070
 Resp. Técnico: Dr. Paulo César Rinaldi - CRF/SP 38.441
-CNPJ 09.317.552/0001-08 | www.vitadiagnosticos.example (fictício)
+CNPJ 09.317.552/0001-08 | www.vitadiagnosticos.com.br (fictício)
 
                      LAUDO DE EXAMES LABORATORIAIS
 

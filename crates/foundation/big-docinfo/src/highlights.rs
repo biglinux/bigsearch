@@ -1,9 +1,10 @@
-//! A few sentences of the document itself, as a preview.
+//! A few sentences of the document itself, as a preview ("trechos principais").
 //!
-//! Sentences are scored by how close they are to the document as a whole (TF-IDF,
-//! cosine to the centroid), picked greedily against redundancy (MMR) up to about 90
-//! words, and shown in reading order, never rewritten. Documents made of short lines
-//! (bills, forms, lists) get no preview: their fields say more than any sentence.
+//! Nothing is rewritten, so nothing can be invented: sentences are scored by how
+//! close they are to the document as a whole (TF-IDF, cosine to the centroid),
+//! picked greedily against redundancy (MMR) up to about 90 words, and shown in
+//! reading order. Documents made of short lines (bills, forms, lists) get no
+//! preview: their fields say more than any sentence.
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -13,7 +14,7 @@ use regex::Regex;
 use crate::text::{first_chars, lines, norm, word_count};
 
 const MAX_WORDS: usize = 90;
-/// The opening is enough for a preview, and bounds its cost on a whole book.
+/// The preview reads the first characters and sentences only.
 const HEAD_CHARS: usize = 100_000;
 const MAX_SENTENCES: usize = 400;
 const DIVERSITY: f64 = 0.4;
@@ -31,6 +32,8 @@ fn is_label(line: &str) -> bool {
 }
 
 pub fn extract(text: &str) -> Option<String> {
+    // A preview comes from the opening; reading a whole book for it would cost
+    // time and memory that grow with the file.
     let text = first_chars(text, HEAD_CHARS);
     let mut sents = sentences(text);
     sents.truncate(MAX_SENTENCES);
@@ -57,7 +60,7 @@ pub fn extract(text: &str) -> Option<String> {
     for c in &mut centroid {
         *c /= length;
     }
-    pick(&vecs, &centroid, &sents)
+    Some(pick(&vecs, &centroid, &sents))
 }
 
 /// Candidate sentences: wrapped lines rejoined, headers and label lines dropped.
@@ -188,8 +191,7 @@ fn tfidf(sents: &[String]) -> (Vec<Sparse>, usize) {
                     *x /= length;
                 }
             }
-            // A second division by the length plus 1e-9, which the recorded answers of
-            // `tests/parity.rs` include.
+            // The reference divided once more by (length + 1e-9); kept for stable output.
             let length = v.iter().map(|(_, x)| x * x).sum::<f64>().sqrt() + 1e-9;
             for (_, x) in &mut v {
                 *x /= length;
@@ -200,9 +202,8 @@ fn tfidf(sents: &[String]) -> (Vec<Sparse>, usize) {
     (rows, vocab.len())
 }
 
-/// Greedy MMR: relevance to the centroid minus similarity to what is already
-/// chosen; `None` when every sentence alone is over [`MAX_WORDS`].
-fn pick(vecs: &[Sparse], centroid: &[f64], sents: &[String]) -> Option<String> {
+/// Greedy MMR: relevance to the centroid minus similarity to what is already chosen.
+fn pick(vecs: &[Sparse], centroid: &[f64], sents: &[String]) -> String {
     let rel: Vec<f64> = vecs
         .iter()
         .map(|v| v.iter().map(|&(j, x)| x * centroid[j]).sum())
@@ -210,11 +211,8 @@ fn pick(vecs: &[Sparse], centroid: &[f64], sents: &[String]) -> Option<String> {
     let mut chosen: Vec<usize> = Vec::new();
     let mut words = 0;
     while chosen.len() < sents.len() {
-        // The first one has to fit by itself; a later one that does not ends the choice.
-        let may_come =
-            |i: &usize| !chosen.contains(i) && (words > 0 || word_count(&sents[*i]) <= MAX_WORDS);
         let mut best: Option<(f64, usize)> = None;
-        for i in (0..sents.len()).filter(may_come) {
+        for i in (0..sents.len()).filter(|i| !chosen.contains(i)) {
             let redundancy = chosen
                 .iter()
                 .map(|&j| dot(&vecs[i], &vecs[j]))
@@ -227,17 +225,21 @@ fn pick(vecs: &[Sparse], centroid: &[f64], sents: &[String]) -> Option<String> {
         }
         let Some((_, i)) = best else { break };
         let n = word_count(&sents[i]);
-        if words + n > MAX_WORDS {
+        if words > 0 && words + n > MAX_WORDS {
             break;
         }
         chosen.push(i);
         words += n;
     }
     chosen.sort_unstable();
-    let shown: Vec<&str> = chosen.iter().map(|&i| sents[i].as_str()).collect();
-    (!shown.is_empty()).then(|| shown.join(" "))
+    chosen
+        .iter()
+        .map(|&i| sents[i].as_str())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
+/// Dot product of two term-sorted sparse rows.
 fn dot(a: &Sparse, b: &Sparse) -> f64 {
     let (mut i, mut j, mut sum) = (0, 0, 0.0);
     while i < a.len() && j < b.len() {
@@ -252,24 +254,4 @@ fn dot(a: &Sparse, b: &Sparse) -> f64 {
         }
     }
     sum
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn preview_stays_within_its_words() {
-        let short = "The committee met to review the budget of the school library.";
-        let long = format!(
-            "The committee {}the budget.",
-            "read the budget of the library and ".repeat(13)
-        );
-        assert!(word_count(&long) > MAX_WORDS);
-        assert_eq!(
-            extract(&format!("{long}\n{short}\n")).as_deref(),
-            Some(short)
-        );
-        assert_eq!(extract(&format!("{long}\n{long}\n")), None);
-    }
 }

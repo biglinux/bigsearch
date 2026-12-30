@@ -1,8 +1,16 @@
-//! `big-docinfo`: suggests a name for a document from what it says, and renames the
-//! file when asked.
+//! `big-docinfo`: suggest a name for a document from what it says.
 //!
-//! Text comes out of the file the way the search service extracts it, with the same
-//! limits; the service need not be running. `rename` never replaces an existing file.
+//! ```text
+//! big-docinfo FILE              what the document is, and a suggested name
+//! big-docinfo --json FILE       the same as JSON
+//! big-docinfo --name FILE       only the suggested name, for the file manager's menu
+//! big-docinfo rename FILE NAME  rename FILE to NAME in its own folder
+//! ```
+//!
+//! Text comes out of the file the way the search service extracts it (same
+//! limits, same `pdftotext` sandbox); the service does not need to be running.
+//! Nothing is renamed without an explicit `rename`, and `rename` never replaces
+//! an existing file: the kernel refuses atomically (`RENAME_NOREPLACE`).
 
 use std::ffi::{CString, OsString};
 use std::os::unix::ffi::OsStrExt;
@@ -25,8 +33,8 @@ fn main() -> ExitCode {
     // Without a catalog every message stays in English, the source language.
     let _ = gettextrs::bindtextdomain("big-docinfo", LOCALE_DIR);
     let _ = gettextrs::textdomain("big-docinfo");
-    // An error is one sentence for the person reading the dialog: the cause and what to
-    // do, without a path or an error chain.
+    // Messages are written for the person reading the dialog: one sentence with
+    // the cause and what to do, no paths or error chains.
     match run() {
         Ok(code) => code,
         Err(err) => {
@@ -69,15 +77,9 @@ enum Output {
 
 fn describe(path: &Path, output: Output) -> Result<()> {
     let Some(file) = big_search::extract::described(path) else {
-        // Extraction gives no cause: opening the file tells an unreadable one from a
-        // type without text. A FIFO is not opened, which would wait for its writer.
-        let opened = std::fs::metadata(path).and_then(|found| {
-            if found.is_file() {
-                std::fs::File::open(path)?;
-            }
-            Ok(())
-        });
-        bail!(match opened {
+        // Extraction reads no cause back; opening the file tells an unreadable
+        // one from a type without text.
+        bail!(match std::fs::File::open(path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 gettext("This file is no longer there: it was moved or deleted.")
             }
@@ -85,7 +87,7 @@ fn describe(path: &Path, output: Output) -> Result<()> {
                 gettext("You do not have permission to read this file.")
             }
             Err(_) => gettext("This file could not be read."),
-            Ok(()) => gettext(
+            Ok(_) => gettext(
                 "This file has no readable text: its type is not supported, or it is a scanned PDF.",
             ),
         });
@@ -96,12 +98,15 @@ fn describe(path: &Path, output: Output) -> Result<()> {
         prominent: &file.prominent,
     };
     let analysis = analyze(&file.text, ext, &hints);
-    let kept = analysis.suggested_name.is_none();
-    let free = match &analysis.suggested_name {
-        Some(name) => free_name(path, name, ext),
-        None => path
-            .file_name()
-            .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
+    // A suggestion with nothing to say ("documento.odt") would say less than the
+    // current name, so the current name stays.
+    let kept = analysis.suggested_name == format!("documento.{ext}")
+        || analysis.suggested_name == "documento";
+    let free = if kept {
+        path.file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+    } else {
+        free_name(path, &analysis.suggested_name, ext)
     };
     match output {
         Output::Json => {
@@ -216,14 +221,9 @@ fn same_file(a: &Path, b: &Path) -> bool {
     matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
 }
 
-/// Renames `path` to `name` in the same folder, adding back an extension the new name
-/// lost. An existing file is never replaced.
+/// Renames `path` to `name` in the same folder. The original extension is kept
+/// (added back if the new name lost it); an existing file is never replaced.
 fn rename(path: &Path, name: &str) -> Result<()> {
-    // The dialog shows a name that stays with its control characters escaped.
-    let current = path.file_name().unwrap_or_default().to_string_lossy();
-    if name == big_search::terminal_text(&current) {
-        return Ok(());
-    }
     if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
         bail!(
             // Translators: keep {name} as written; it is the name the person typed.
@@ -280,9 +280,8 @@ fn rename_noreplace(from: &Path, to: &Path, name: &str) -> Result<()> {
                 .replace("{name}", name)
             )
         }
-        // File systems without RENAME_NOREPLACE: a hard link also refuses to replace,
-        // then the old name goes. Where links are impossible too, the rename is
-        // refused.
+        // File systems without RENAME_NOREPLACE: a hard link also refuses to
+        // replace, then the old name goes. Where links are impossible too, stop.
         Some(libc::EINVAL | libc::ENOSYS) => {
             std::fs::hard_link(from, to).with_context(|| {
                 gettext("This disk cannot rename without risking another file. Rename it in the file manager.")

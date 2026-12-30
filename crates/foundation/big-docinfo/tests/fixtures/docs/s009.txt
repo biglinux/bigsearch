@@ -1,5 +1,5 @@
-De: Paulo Henrique Sato <paulo.sato@editoraalvorada.example>
-Para: Equipe Editorial <editorial@editoraalvorada.example>
+De: Paulo Henrique Sato <paulo.sato@editoraalvorada.com.br>
+Para: Equipe Editorial <editorial@editoraalvorada.com.br>
 Assunto: Atraso na impressão do livro "Rios do Cerrado" e novo cronograma
 Data: 2 de setembro de 2026
 

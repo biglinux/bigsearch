@@ -1,24 +1,34 @@
-//! The socket transport: one connection per call ([`Client`]), or one that is reused
-//! ([`PersistentClient`]).
+//! Socket transport: one connection per call, or one reused session.
 
 use crate::{
-    ClientError, Filter, IndexedRoot, Mode, OriginProvenance, PROTOCOL_VERSION, Page, PairRequest,
-    PathRequest, QueryOutcome, QueryRequest, RegisterCreatedRequest, Reply, Request, RequestBody,
-    Status, Unavailable, VersionsAnswer,
+    ClientError, Filter, IndexedRoot, OriginProvenance, OriginRequest, PROTOCOL_VERSION, Page,
+    PathRequest, QueryOutcome, QueryRequest, RegisterCopyRequest, RegisterCreatedRequest,
+    RegisterDerivedRequest, RegisterMoveRequest, Reply, Request, RequestBody, Status, Unavailable,
+    VersionsAnswer,
 };
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// How long one read or write may block. A daemon that accepted the connection and then
-/// stopped answering would otherwise hold the calling thread forever.
+/// How long one read or write on the socket may block before the caller gets
+/// an error instead of a thread that never returns.
+///
+/// Without a deadline, a daemon that accepted the connection and then stopped
+/// answering (a wedged commit, a stopped process still holding the socket)
+/// blocks the calling thread forever, and `PersistentClient`'s single retry
+/// only fires on a closed connection, which a silent hang never produces.
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// The largest reply read, far above the daemon's pages: `read_line` alone grows
-/// without limit on a socket that never sends a newline.
+/// The largest reply this client will assemble.
+///
+/// `read_line` grows its `String` without limit, so without this ceiling a
+/// socket that streams bytes and never sends a newline could take the process
+/// out on memory alone. The
+/// daemon's own pages are far below this.
 const MAX_REPLY_BYTES: u64 = 8 * 1024 * 1024;
 
+/// Read one newline-terminated reply, refusing anything past the ceiling.
 fn read_reply_line(reader: &mut impl BufRead, line: &mut String) -> Result<(), ClientError> {
     let read = reader.take(MAX_REPLY_BYTES).read_line(line)?;
     if read == 0 {
@@ -36,25 +46,34 @@ fn read_reply_line(reader: &mut impl BufRead, line: &mut String) -> Result<(), C
     Ok(())
 }
 
+/// Apply `deadline` to reads and writes on `stream`.
 fn apply_deadlines(stream: &UnixStream, deadline: Duration) -> Result<(), ClientError> {
     stream.set_read_timeout(Some(deadline))?;
     stream.set_write_timeout(Some(deadline))?;
     Ok(())
 }
 
-/// The socket the daemon listens on: `$XDG_RUNTIME_DIR/biglinux/indexd.sock`.
+/// The default socket path: `$XDG_RUNTIME_DIR/biglinux/indexd.sock`.
 ///
-/// `None` when `XDG_RUNTIME_DIR` is unset, empty or relative, as in a session started
-/// by cron. There is no fallback in `/tmp`, where another local account could bind the
-/// socket first: the client does not check who owns the one it connects to, and would
-/// show that account's replies as results.
+/// `None` when there is no `XDG_RUNTIME_DIR` (a session started by cron, over
+/// ssh, or by a misconfigured display manager). There is no `/tmp` fallback:
+/// `/tmp` is world-writable, so the first local account to create
+/// `/tmp/biglinux` owns it and can bind its own socket there. This client does
+/// not check who owns the socket it connects to, so the search window would
+/// render another account's replies as trusted results, including the paths
+/// the person then clicks and opens.
+///
+/// Refusing costs a session with no runtime directory its search. That session
+/// has no private directory to put a socket in either, so there is nothing to
+/// refuse it for.
 #[must_use]
 pub fn default_socket() -> Option<PathBuf> {
     socket_in(std::env::var_os("XDG_RUNTIME_DIR"))
 }
 
-/// An empty or relative value counts as unset, as the XDG specification has it: joined,
-/// it would name a socket under the current folder.
+/// The socket under the runtime directory `runtime`. An empty or relative
+/// value is unset (XDG Base Directory spec): joining it would name a socket
+/// under the current folder. The daemon binds this path.
 fn socket_in(runtime: Option<std::ffi::OsString>) -> Option<PathBuf> {
     runtime
         .map(PathBuf::from)
@@ -62,8 +81,8 @@ fn socket_in(runtime: Option<std::ffi::OsString>) -> Option<PathBuf> {
         .map(|runtime| runtime.join("biglinux").join("indexd.sock"))
 }
 
-/// A handle to the daemon that opens a connection for each call and keeps nothing
-/// between them. A read or write that takes 15 seconds fails.
+/// A thin handle to the index daemon. Each call is one short-lived connection: the
+/// client holds no result state, so a GUI can't leak the index through it.
 pub struct Client {
     sock: PathBuf,
 }
@@ -73,7 +92,7 @@ struct PersistentConnection {
     reader: BufReader<UnixStream>,
 }
 
-/// A handle to the daemon that reuses one connection, for calls that come in runs.
+/// A reusable daemon session over one Unix-socket connection.
 pub struct PersistentClient {
     sock: PathBuf,
     connection: Option<PersistentConnection>,
@@ -81,18 +100,21 @@ pub struct PersistentClient {
 }
 
 impl Client {
-    /// A client of the daemon at `sock`. Nothing connects before the first call.
+    /// Talk to the daemon at `sock`.
     pub fn new(sock: impl Into<PathBuf>) -> Self {
         Client { sock: sock.into() }
     }
 
-    /// A client of the daemon at [`default_socket`]; `None` when this session has none.
+    /// Talk to the daemon at the default socket path.
+    ///
+    /// `None` when this session has no private runtime directory to hold a
+    /// socket; see [`default_socket`].
     #[must_use]
     pub fn connect_default() -> Option<Self> {
         default_socket().map(Client::new)
     }
 
-    /// Whether a daemon accepts connections at the socket.
+    /// Whether a daemon appears to be listening (a cheap connect probe).
     #[must_use]
     pub fn is_available(&self) -> bool {
         UnixStream::connect(&self.sock).is_ok()
@@ -102,7 +124,7 @@ impl Client {
         exchange(&mut connect(&self.sock, IO_TIMEOUT)?, &request_line(body)?)
     }
 
-    /// Searches. The daemon filters, pages and fills in the metadata of the hits.
+    /// Run a query; the daemon filters, pages, and attaches metadata server-side.
     ///
     /// # Errors
     ///
@@ -111,14 +133,14 @@ impl Client {
     pub fn query(
         &self,
         q: &str,
-        mode: Mode,
+        mode: &str,
         filter: Filter,
         page: Page,
     ) -> Result<QueryOutcome, ClientError> {
         self.run_query(q, mode, filter, page, false)
     }
 
-    /// [`Client::query`], with the origin of each hit of the page.
+    /// Run a query and request origin summaries for the visible page.
     ///
     /// # Errors
     ///
@@ -127,7 +149,7 @@ impl Client {
     pub fn query_with_origin(
         &self,
         q: &str,
-        mode: Mode,
+        mode: &str,
         filter: Filter,
         page: Page,
     ) -> Result<QueryOutcome, ClientError> {
@@ -137,14 +159,14 @@ impl Client {
     fn run_query(
         &self,
         q: &str,
-        mode: Mode,
+        mode: &str,
         filter: Filter,
         page: Page,
         include_origin: bool,
     ) -> Result<QueryOutcome, ClientError> {
         match self.roundtrip(RequestBody::Query(QueryRequest {
             q: q.to_string(),
-            mode,
+            mode: mode.to_string(),
             filter,
             page,
             include_origin,
@@ -156,14 +178,14 @@ impl Client {
         }
     }
 
-    /// The recorded origin of one file; `None` when there is none.
+    /// Fetch full origin/provenance details for one path.
     ///
     /// # Errors
     ///
     /// Returns [`ClientError`] when the daemon is absent, refuses, or answers
     /// with another kind of reply.
     pub fn origin(&self, path: &str) -> Result<Option<OriginProvenance>, ClientError> {
-        match self.roundtrip(RequestBody::Origin(PathRequest {
+        match self.roundtrip(RequestBody::Origin(OriginRequest {
             path: path.to_string(),
         }))? {
             Reply::Origin { origin, .. } => Ok(origin),
@@ -173,7 +195,7 @@ impl Client {
         }
     }
 
-    /// Records that a file was copied. Call it once the copy succeeded.
+    /// Register a successful file copy.
     ///
     /// # Errors
     ///
@@ -184,14 +206,14 @@ impl Client {
         dst: &str,
         app_id: Option<&str>,
     ) -> Result<(), ClientError> {
-        self.expect_ok(RequestBody::RegisterCopy(PairRequest {
+        self.expect_ok(RequestBody::RegisterCopy(RegisterCopyRequest {
             src: src.to_string(),
             dst: dst.to_string(),
             app_id: app_id.map(str::to_string),
         }))
     }
 
-    /// Records that a file was moved or renamed. Call it once the move succeeded.
+    /// Register a successful move or rename.
     ///
     /// # Errors
     ///
@@ -202,14 +224,14 @@ impl Client {
         dst: &str,
         app_id: Option<&str>,
     ) -> Result<(), ClientError> {
-        self.expect_ok(RequestBody::RegisterMove(PairRequest {
+        self.expect_ok(RequestBody::RegisterMove(RegisterMoveRequest {
             src: src.to_string(),
             dst: dst.to_string(),
             app_id: app_id.map(str::to_string),
         }))
     }
 
-    /// Records that a program created a file.
+    /// Register a file created by an application.
     ///
     /// # Errors
     ///
@@ -221,7 +243,7 @@ impl Client {
         }))
     }
 
-    /// Records that a program made `dst` out of `src`.
+    /// Register a file derived from another file.
     ///
     /// # Errors
     ///
@@ -232,14 +254,14 @@ impl Client {
         dst: &str,
         app_id: Option<&str>,
     ) -> Result<(), ClientError> {
-        self.expect_ok(RequestBody::RegisterDerived(PairRequest {
+        self.expect_ok(RequestBody::RegisterDerived(RegisterDerivedRequest {
             src: src.to_string(),
             dst: dst.to_string(),
             app_id: app_id.map(str::to_string),
         }))
     }
 
-    /// What the daemon holds and is doing.
+    /// Cataloged count + paused flag.
     ///
     /// # Errors
     ///
@@ -257,7 +279,6 @@ impl Client {
                 name_index_bytes,
                 content_index_bytes,
                 unwatched_dirs,
-                version,
                 ..
             } => Ok(Status {
                 indexed,
@@ -273,7 +294,6 @@ impl Client {
                 name_index_bytes,
                 content_index_bytes,
                 unwatched_dirs,
-                version,
             }),
             other => Err(ClientError::Protocol(format!(
                 "expected status reply, got {other:?}"
@@ -281,12 +301,14 @@ impl Client {
         }
     }
 
-    /// The folders this daemon indexes.
+    /// Which directories this daemon catalogues.
     ///
     /// # Errors
     ///
-    /// [`ClientError::Io`] when no daemon is listening, [`ClientError::Daemon`] from
-    /// one that does not know the command. Neither means that nothing is indexed.
+    /// [`ClientError::Io`] when no daemon is listening, and
+    /// [`ClientError::Daemon`] from one too old to know the command. Neither
+    /// means "nothing is indexed": a caller that cannot get an answer knows
+    /// only that it does not know, and must not tell the person otherwise.
     pub fn sources(&self) -> Result<Vec<IndexedRoot>, ClientError> {
         match self.roundtrip(RequestBody::Sources)? {
             Reply::Sources { roots, .. } => Ok(roots),
@@ -296,7 +318,7 @@ impl Client {
         }
     }
 
-    /// Forgets every recorded file origin.
+    /// Forget every recorded file origin.
     ///
     /// # Errors
     ///
@@ -309,8 +331,7 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Returns [`ClientError`] when the daemon is absent, refuses, or answers with
-    /// another kind of reply.
+    /// Returns [`ClientError`] when the daemon is absent or answers oddly.
     pub fn versions(&self, path: &str) -> Result<VersionsAnswer, ClientError> {
         match self.roundtrip(RequestBody::Versions(PathRequest {
             path: path.to_string(),
@@ -331,7 +352,8 @@ impl Client {
         }
     }
 
-    /// Keeps the current state of a document, before a version is restored over it.
+    /// Keep the state a document is in right now, before a version is restored
+    /// over it.
     ///
     /// # Errors
     ///
@@ -344,7 +366,7 @@ impl Client {
         }))
     }
 
-    /// Forgets the versions of one document.
+    /// Forget the versions of one document.
     ///
     /// # Errors
     ///
@@ -355,7 +377,7 @@ impl Client {
         }))
     }
 
-    /// Forgets every version of everything, also when versions are turned off.
+    /// Forget every version of everything, also when versions are turned off.
     ///
     /// # Errors
     ///
@@ -364,7 +386,7 @@ impl Client {
         self.expect_ok(RequestBody::ClearHistory)
     }
 
-    /// Pauses indexing. Queries keep answering from the current index.
+    /// Pause indexing (queries keep working against the current index).
     ///
     /// # Errors
     ///
@@ -373,7 +395,7 @@ impl Client {
         self.expect_ok(RequestBody::Pause)
     }
 
-    /// Resumes indexing and catches up on what changed while it was paused.
+    /// Resume indexing and reconcile changes missed while paused.
     ///
     /// # Errors
     ///
@@ -382,8 +404,8 @@ impl Client {
         self.expect_ok(RequestBody::Resume)
     }
 
-    /// Reconciles the sources with the catalogue, for changes made while the service
-    /// was stopped. The daemon refuses it while indexing is paused.
+    /// Reconcile the sources with the catalogue, for changes made while the
+    /// service was stopped. The daemon refuses it while indexing is paused.
     ///
     /// # Errors
     ///
@@ -392,8 +414,8 @@ impl Client {
         self.expect_ok(RequestBody::Rescan)
     }
 
-    /// Reads every source from the start. Queries keep answering meanwhile, from what
-    /// is catalogued so far. The daemon refuses it while indexing is paused.
+    /// Read every catalogued folder from the start. Queries keep answering
+    /// meanwhile, from what is catalogued so far.
     ///
     /// # Errors
     ///
@@ -408,7 +430,7 @@ impl Client {
 }
 
 impl PersistentClient {
-    /// A client of the daemon at `sock`. Nothing connects before the first call.
+    /// Talk to the daemon at `sock` with a reusable connection.
     pub fn new(sock: impl Into<PathBuf>) -> Self {
         Self {
             sock: sock.into(),
@@ -417,7 +439,10 @@ impl PersistentClient {
         }
     }
 
-    /// A client of the daemon at [`default_socket`]; `None` when this session has none.
+    /// Talk to the daemon at the default socket path with a reusable connection.
+    ///
+    /// `None` when this session has no private runtime directory; see
+    /// [`default_socket`].
     #[must_use]
     pub fn connect_default() -> Option<Self> {
         default_socket().map(Self::new)
@@ -431,10 +456,11 @@ impl PersistentClient {
         Ok(self.connection.insert(connection))
     }
 
-    /// Sends again only when a reused connection turns out closed: the daemon restarted
-    /// or dropped it while idle. A timeout is not retried, so a stuck daemon costs one
-    /// deadline. Any failure but the daemon's own error reply drops the connection, so
-    /// a late answer is never read as the next one.
+    /// Sent again only when a reused connection turns out closed: the daemon
+    /// restarted or dropped it while idle. A timeout is not retried, so a
+    /// stuck daemon costs one deadline. After any failure but the daemon's own
+    /// error reply the connection is dropped, so a late answer is never read
+    /// as the next one.
     fn roundtrip(&mut self, body: RequestBody) -> Result<Reply, ClientError> {
         let request_bytes = request_line(body)?;
         let reused = self.connection.is_some();
@@ -453,19 +479,21 @@ impl PersistentClient {
         };
         if result
             .as_ref()
-            .is_err_and(|error| !matches!(error, ClientError::Daemon { .. }))
+            .is_err_and(|error| !matches!(error, ClientError::Daemon(_)))
         {
             self.connection = None;
         }
         result
     }
 
-    /// Forgets the versions of one document. Emptying the Trash forgets many, and a
-    /// connection for each would cost the daemon a thread each.
+    /// Forget the versions kept for one document.
+    ///
+    /// Also here because forgetting comes in runs (emptying the Trash), where a
+    /// connection per item costs a daemon thread each.
     ///
     /// # Errors
     ///
-    /// Returns [`ClientError`] when the daemon is absent or refuses.
+    /// Returns [`ClientError`] when the daemon is absent or answers oddly.
     pub fn forget_versions(&mut self, path: &str) -> Result<(), ClientError> {
         ok_from(self.roundtrip(RequestBody::ForgetVersions(PathRequest {
             path: path.to_string(),
@@ -489,7 +517,7 @@ fn connect(sock: &Path, deadline: Duration) -> Result<PersistentConnection, Clie
     Ok(PersistentConnection { stream, reader })
 }
 
-/// One newline-terminated line, so the request goes out in one write.
+/// The request as one newline-terminated line, so it goes out in one write.
 fn request_line(body: RequestBody) -> Result<Vec<u8>, ClientError> {
     let mut line = serde_json::to_vec(&Request {
         v: PROTOCOL_VERSION,
@@ -503,25 +531,24 @@ fn exchange(
     connection: &mut PersistentConnection,
     request_bytes: &[u8],
 ) -> Result<Reply, ClientError> {
-    let sent = connection.stream.write_all(request_bytes);
+    connection.stream.write_all(request_bytes)?;
+    connection.stream.flush()?;
+
     let mut line = String::new();
-    let answered = read_reply_line(&mut connection.reader, &mut line);
-    match sent {
-        Ok(()) => answered?,
-        // A busy daemon says so and hangs up before it reads the request.
-        Err(error) if error.kind() == io::ErrorKind::BrokenPipe && answered.is_ok() => {}
-        Err(error) => return Err(error.into()),
+    read_reply_line(&mut connection.reader, &mut line)?;
+    let reply: Reply = serde_json::from_str(line.trim())?;
+    if let Reply::Error { message, .. } = &reply {
+        return Err(ClientError::Daemon(message.clone()));
     }
-    match serde_json::from_str(line.trim())? {
-        Reply::Error { code, message, .. } => Err(ClientError::Daemon { code, message }),
-        reply => Ok(reply),
-    }
+    Ok(reply)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Guards: bound: a reply line up to the ceiling is read, one byte more is
+    /// refused instead of growing without end.
     #[test]
     fn reply_line_capped() {
         let ceiling = usize::try_from(MAX_REPLY_BYTES).unwrap();
@@ -541,28 +568,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn refusal_read_after_hangup() {
-        let (stream, mut daemon) = UnixStream::pair().unwrap();
-        let reader = BufReader::new(stream.try_clone().unwrap());
-        daemon
-            .write_all(b"{\"kind\":\"error\",\"v\":2,\"code\":\"busy\",\"message\":\"full\"}\n")
-            .unwrap();
-        drop(daemon);
-        let mut connection = PersistentConnection { stream, reader };
-        let refused = exchange(&mut connection, b"{}\n");
-        assert!(
-            matches!(
-                refused,
-                Err(ClientError::Daemon {
-                    code: crate::ErrorCode::Busy,
-                    ..
-                })
-            ),
-            "{refused:?}"
-        );
-    }
-
+    /// Guards: security refusal: a runtime directory that is unset, empty or
+    /// relative names no socket, so none lands under the working folder.
     #[test]
     fn socket_needs_absolute_runtime() {
         for runtime in [None, Some(""), Some("run/user/1000")] {
@@ -626,7 +633,8 @@ mod tests {
         let listener = UnixListener::bind(&socket_path).unwrap();
         listener.set_nonblocking(true).unwrap();
         let done = Arc::new(AtomicBool::new(false));
-        // Takes the request and never answers. A second connection would be a resend.
+        // Takes the request and never answers; a second connection would be a
+        // resend.
         let server = std::thread::spawn({
             let done = done.clone();
             move || {
@@ -647,8 +655,9 @@ mod tests {
         };
         let (sent, outcome) = std::sync::mpsc::channel();
         std::thread::spawn(move || sent.send(client.forget_versions("/home/p/a")));
-        // Half the default deadline: a client that ignores its own fails here instead
-        // of holding the test.
+        // Half the default deadline: a client that kept the default, or hangs,
+        // fails here instead of holding the test; the connection count below
+        // tells a resend.
         let outcome = outcome.recv_timeout(IO_TIMEOUT / 2);
         done.store(true, Ordering::Relaxed);
         let _ = std::fs::remove_file(&socket_path);

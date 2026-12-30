@@ -24,8 +24,6 @@ allow = [
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
-# The crates of this workspace name each other by path.
-allow-wildcard-paths = true
 
 [advisories]
 yanked = "deny"
