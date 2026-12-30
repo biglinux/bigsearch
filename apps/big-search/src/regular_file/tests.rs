@@ -41,6 +41,32 @@ fn only_regular_files_opened() {
     ));
 }
 
+/// Guards: compatibility: a kernel before 7.2 refuses the same files.
+#[test]
+fn older_kernel_refuses_alike() {
+    let dir = scratch_dir("bs-older-kernel");
+    let file = dir.join("b.txt");
+    std::fs::write(&file, "beta").unwrap();
+    let link = dir.join("link.txt");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    let fifo = dir.join("fifo");
+    crate::test_env::make_fifo(&fifo);
+    let refused = |path: &Path, flags| open_checked(path, flags).err()?.raw_os_error();
+    for path in [Path::new("/"), &fifo, Path::new("/dev/null")] {
+        assert_eq!(refused(path, 0), Some(EFTYPE), "{}", path.display());
+    }
+    assert_eq!(refused(&link, libc::O_NOFOLLOW), Some(EFTYPE));
+    assert_eq!(refused(&dir.join("none"), 0), Some(libc::ENOENT));
+    let text = io::read_to_string(open_checked(&link, 0).unwrap()).unwrap();
+    assert_eq!(text, "beta");
+
+    let mut holder = crate::test_env::hold_write_lease(&file);
+    let leased = refused(&file, libc::O_NONBLOCK);
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    assert_eq!(leased, Some(libc::EWOULDBLOCK));
+}
+
 /// A FUSE server is told of the flag and may answer a read with `EAGAIN`.
 #[test]
 fn opened_file_waits_for_its_reads() {

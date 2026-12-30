@@ -176,8 +176,11 @@ batch under way.
 Every indexed file may have been written by someone else.
 
 - `regular_file::open` is the one way to open a document. A path checked earlier
-  can be replaced by a FIFO, which would block a worker forever, so it checks the
-  descriptor. It also leaves alone a file another program holds a lease on.
+  can be replaced by a FIFO, which would block a worker forever, so the kernel
+  checks the type in the same call that opens the file (`openat2` with
+  `OPENAT2_REGULAR`). Before Linux 7.2 it takes four calls: open a handle that
+  reads nothing, check its type, open the file through it and close it. It also
+  leaves alone a file another program holds a lease on.
 - The first bytes choose the reader, then the extension.
 - Text that is not UTF-8 is UTF-16 by its first bytes, or Windows-1252 while its
   other bytes come one or two at a time (`extract/decode.rs`). Longer runs are the
