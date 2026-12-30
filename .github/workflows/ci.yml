@@ -107,4 +107,4 @@ jobs:
         run: |
           cargo test --locked -p big-search --all-features --lib history::
           cargo test --locked -p big-search --all-features \
-            --test history_store --test history_sequences --test daemon_control
+            --test history_store --test history_sequences --test daemon_control --test daemon_restart
