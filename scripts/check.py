@@ -37,6 +37,8 @@ def run(*command: str | Path, **environment: str) -> str | None:
         )
     except FileNotFoundError:
         return f"{command[0]} is not installed"
+    except subprocess.TimeoutExpired as late:
+        return f"{command[0]} ran for more than {late.timeout:.0f} seconds"
     return None if done.returncode == 0 else done.stdout.strip() or "failed"
 
 
