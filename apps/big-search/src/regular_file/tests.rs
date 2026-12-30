@@ -15,6 +15,43 @@ fn only_regular_files_opened() {
     }
     assert!(open_with(&link, libc::O_NOFOLLOW, OnLease::Fail).is_err());
     assert!(open(&dir).is_none());
+
+    let folder = dir.join("folder");
+    std::fs::create_dir(&folder).unwrap();
+    let fifo = dir.join("fifo");
+    crate::test_env::make_fifo(&fifo);
+    let socket = dir.join("socket");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    // The person may not read it, and it still holds no text.
+    let locked = dir.join("locked");
+    crate::test_env::make_fifo(&locked);
+    std::fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+    for path in [&folder, &fifo, &socket, &locked, Path::new("/dev/null")] {
+        for on_lease in [OnLease::Fail, OnLease::Wait] {
+            assert!(
+                matches!(open_with(path, 0, on_lease), Err(Unopened::NotAFile)),
+                "{}",
+                path.display()
+            );
+        }
+    }
+    assert!(matches!(
+        open_with(&link, libc::O_NOFOLLOW, OnLease::Fail),
+        Err(Unopened::NotAFile)
+    ));
+}
+
+/// A FUSE server is told of the flag and may answer a read with `EAGAIN`.
+#[test]
+fn opened_file_waits_for_its_reads() {
+    use std::os::fd::AsRawFd as _;
+    let dir = scratch_dir("bs-blocking");
+    let path = dir.join("b.txt");
+    std::fs::write(&path, "beta").unwrap();
+    let file = open_with(&path, 0, OnLease::Fail).ok().unwrap();
+    // SAFETY: the descriptor is open, and `F_GETFL` takes no argument.
+    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+    assert_eq!(flags & libc::O_NONBLOCK, 0);
 }
 
 #[test]

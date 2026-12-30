@@ -346,34 +346,42 @@ fn failed_read_is_no_answer() {
 
 #[test]
 fn pulled_disk_keeps_the_text() {
-    let script = r#"#!/bin/sh
-disk=${3%/*}
+    // The program sees the error, or a limit ends it by a signal.
+    for ending in ["exit 1", "kill -KILL $$"] {
+        let script = format!(
+            r#"#!/bin/sh
+disk=${{3%/*}}
 [ -e "$disk.pulled" ] || exec echo zebra
 mv "$disk" "$disk.away"
-exit 1
-"#;
-    let _programs = fake_programs(&[("pdftotext", script)]);
-    let base = scratch_dir("lsearch-pulled-disk");
-    let _xdg = xdg_dirs_in(&base);
-    let document = base.join("disk/a.pdf");
-    std::fs::create_dir(base.join("disk")).unwrap();
-    std::fs::write(&document, "%PDF first").unwrap();
-    let index = crate::index::open_content_or_create(&base.join("idx")).unwrap();
-    assert_eq!(index_files(&index, vec![document.clone()]).unwrap(), 1);
+{ending}
+"#
+        );
+        let _programs = fake_programs(&[("pdftotext", &script)]);
+        // Moving the folder may wait for a busy disk longer than the fakes' short limit.
+        let _patient = EnvVarGuard::set("BIG_SEARCH_PDF_TIMEOUT_SECS", "60");
+        let base = scratch_dir("lsearch-pulled-disk");
+        let _xdg = xdg_dirs_in(&base);
+        let document = base.join("disk/a.pdf");
+        std::fs::create_dir(base.join("disk")).unwrap();
+        std::fs::write(&document, "%PDF first").unwrap();
+        let index = crate::index::open_content_or_create(&base.join("idx")).unwrap();
+        assert_eq!(index_files(&index, vec![document.clone()]).unwrap(), 1);
 
-    std::fs::write(&document, "%PDF second, longer").unwrap();
-    let (mtime, size) = catalogue::meta(&document).unwrap();
-    std::fs::write(base.join("disk.pulled"), "").unwrap();
-    assert_eq!(index_files(&index, vec![document.clone()]).unwrap(), 0);
+        std::fs::write(&document, "%PDF second, longer").unwrap();
+        let (mtime, size) = catalogue::meta(&document).unwrap();
+        std::fs::write(base.join("disk.pulled"), "").unwrap();
+        let read = index_files(&index, vec![document.clone()]).unwrap();
+        assert_eq!(read, 0, "{ending}");
 
-    let hits = crate::query::search_content(&index.reader().unwrap(), "zebra", 10).unwrap();
-    assert_eq!(hits.len(), 1);
-    let rows = catalogue::State::open(
-        &crate::paths::state_db_path(),
-        crate::catalogue::CONTENT_NAMESPACE,
-    )
-    .unwrap();
-    assert_ne!(rows.recorded(&document).unwrap(), Some((mtime, size)));
+        let hits = crate::query::search_content(&index.reader().unwrap(), "zebra", 10).unwrap();
+        assert_eq!(hits.len(), 1, "{ending}");
+        let rows = catalogue::State::open(
+            &crate::paths::state_db_path(),
+            crate::catalogue::CONTENT_NAMESPACE,
+        )
+        .unwrap();
+        assert_ne!(rows.recorded(&document).unwrap(), Some((mtime, size)));
+    }
 }
 
 fn readable_files(dir: &Path) -> [PathBuf; 2] {

@@ -131,13 +131,12 @@ pub(crate) fn open_with(
     let reopened = if on_lease == OnLease::Wait {
         File::open(&reopen_path)
     } else {
-        // The non-blocking reopen fails at once under a write lease and bars a new one
-        // while it is open, so the blocking reopen beside it cannot wait.
+        // It fails at once under a write lease and bars a new one while the file is open.
         OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK)
             .open(&reopen_path)
-            .and_then(|_lease_guard| File::open(&reopen_path))
+            .and_then(wait_for_reads)
     };
     reopened.map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound
@@ -147,6 +146,16 @@ pub(crate) fn open_with(
         }
         error.into()
     })
+}
+
+/// Clears `O_NONBLOCK`, which a FUSE server is told of and may answer with `EAGAIN`.
+fn wait_for_reads(file: File) -> io::Result<File> {
+    use std::os::fd::AsRawFd as _;
+    // SAFETY: the descriptor is open, and `F_SETFL` takes an integer.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, 0) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(file)
 }
 
 #[cfg(test)]
