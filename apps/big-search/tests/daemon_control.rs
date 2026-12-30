@@ -524,8 +524,9 @@ fn save_before_stop_kept() {
     let newest: String = rusqlite::Connection::open(matrix.data.join("big-search/history.sqlite"))
         .unwrap()
         .query_row(
-            "SELECT object FROM versions ORDER BY id DESC LIMIT 1",
-            [],
+            "SELECT object FROM versions v JOIN files f ON f.id = v.file_id
+              WHERE f.current_path = ?1 ORDER BY v.id DESC LIMIT 1",
+            [file.to_str().unwrap()],
             |row| row.get(0),
         )
         .unwrap();
