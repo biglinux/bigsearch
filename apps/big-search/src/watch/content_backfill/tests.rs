@@ -413,26 +413,36 @@ fn deleted_folder_drops_only_its_documents() {
     }
 }
 
+/// One file leaves before it is read, the other held no text.
 #[test]
-fn unread_deletion_commits_nothing() {
+fn deletion_without_text_commits_nothing() {
     let _lock = env_lock();
     let base = crate::test_env::scratch_dir("bs-backfill-gone-unread");
     let _env = backfill_env(&base, "250", "0");
-    let brief = base.join("brief.md");
+    let (brief, tool) = (base.join("brief.md"), base.join("tool.o"));
+    std::fs::write(&tool, b"object").unwrap();
+    catalogue_files(std::slice::from_ref(&tool));
     let index = crate::index::open_content_or_create(&crate::paths::content_index_dir()).unwrap();
     let f = crate::index::content_fields(&index).unwrap();
     let mut backfill = ContentBackfill::new(Arc::default());
     run_until_done(&index, &mut None, &f, &mut backfill);
+    let has_row = || {
+        let rows = catalogue::State::open(&crate::paths::state_db_path(), CONTENT_NAMESPACE);
+        rows.unwrap().contains(&tool).unwrap()
+    };
+    assert!(has_row());
     let before = index.load_metas().unwrap().opstamp;
 
     let mut state = name_state();
     state.set(&brief, 1, 1);
     state.persist().unwrap();
     state.remove(&brief);
+    state.remove(&tool);
     state.persist().unwrap();
     backfill.note_changes(state.take_changes());
     run_until_done(&index, &mut None, &f, &mut backfill);
 
+    assert!(!has_row());
     assert_eq!(index.load_metas().unwrap().opstamp, before);
 }
 
@@ -467,7 +477,7 @@ fn document_without_a_row_is_dropped() {
 
 /// Too many new files to list say nothing about deletions, which stay listed.
 #[test]
-fn overflow_asks_for_the_scan_after_deletions() {
+fn overflow_scans_after_deletions() {
     let _lock = env_lock();
     let base = crate::test_env::scratch_dir("bs-backfill-overflow");
     let _env = backfill_env(&base, "250", "0");

@@ -415,15 +415,8 @@ fn prune_orphans_after_deletion(
         return Ok(());
     }
     if !content_backfill.gone.is_empty() {
-        let orphans = listed_orphans(content_backfill)?;
-        if orphans.len() > MAX_LISTED {
-            content_backfill.deletion_seen = true;
-        } else if !orphans.is_empty() {
-            let writer = open_content_writer(content_index, writer)?;
-            let removed = content::prune_gone_paths(writer, f, &orphans)?;
-            // allow-noisy-log: one line per prune that removed documents
-            log::info!("content prune: dropped {removed} document(s) for deleted files");
-        }
+        content_backfill.deletion_seen |=
+            !prune_listed(content_index, writer, f, content_backfill)?;
         content_backfill.gone.clear();
     }
     // This costs a scan of every content row.
@@ -452,25 +445,48 @@ fn prune_orphans_after_deletion(
     Ok(())
 }
 
-/// The content rows of the listed deletions, folders with what they held; more than
-/// [`MAX_LISTED`] when they are too many to list. A file deleted before it was read has
-/// none, and costs the content index no commit.
-fn listed_orphans(content_backfill: &ContentBackfill) -> Result<BTreeSet<String>> {
-    let content_rows = State::open(&crate::paths::state_db_path(), CONTENT_NAMESPACE)?;
-    // A stop or a failure between a document's commit and its row leaves no row to find.
-    let mut orphans = if content_backfill.full || content_backfill.failures > 0 {
-        content_backfill.gone.clone()
-    } else {
-        BTreeSet::new()
-    };
-    for path in &content_backfill.gone {
-        let found = content_rows.tree_missing_from(NAME_NAMESPACE, path, MAX_LISTED + 1)?;
+/// Drop the documents and rows of the listed deletions, folders with what they held, and
+/// return `false`, with nothing dropped, when they are too many to list.
+fn prune_listed(
+    content_index: &Index,
+    writer: &mut Option<IndexWriter>,
+    f: &ContentFields,
+    content_backfill: &ContentBackfill,
+) -> Result<bool> {
+    let gone = &content_backfill.gone;
+    let mut rows = State::open(&crate::paths::state_db_path(), CONTENT_NAMESPACE)?;
+    let mut orphans = BTreeSet::new();
+    for path in gone {
+        let found = rows.tree_missing_from(NAME_NAMESPACE, path, MAX_LISTED + 1)?;
         orphans.extend(found.iter().map(|path| path.to_string_lossy().into_owned()));
         if orphans.len() > MAX_LISTED {
-            break;
+            return Ok(false);
         }
     }
-    Ok(orphans)
+    // A stop or a failure between a document's commit and its row leaves no row to find.
+    let rowless = (content_backfill.full || content_backfill.failures > 0).then_some(gone);
+    if orphans.is_empty() && rowless.is_none() {
+        return Ok(true);
+    }
+    // A row may say that there was nothing to read: its removal needs no commit.
+    let searcher = crate::index::fixed_reader(content_index)?.searcher();
+    let mut documents = BTreeSet::new();
+    for path in orphans.iter().chain(rowless.into_iter().flatten()) {
+        if searcher.doc_freq(&crate::scan::path_term(f.path, Path::new(path)))? > 0 {
+            documents.insert(path.clone());
+        }
+    }
+    for path in orphans.difference(&documents) {
+        rows.remove(Path::new(path));
+    }
+    rows.persist()?;
+    if !documents.is_empty() {
+        let writer = open_content_writer(content_index, writer)?;
+        let removed = content::prune_gone_paths(writer, f, &documents)?;
+        // allow-noisy-log: one line per prune that removed documents
+        log::info!("content prune: dropped {removed} document(s) for deleted files");
+    }
+    Ok(true)
 }
 
 /// End a pass at the end of its list; `true` when the backfill is done.
