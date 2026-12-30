@@ -360,6 +360,35 @@ fn nested_source_anchors_its_rules() {
     assert_eq!(found("old"), 0, "the rescan indexed the excluded folder");
 }
 
+/// An empty folder at a removable source is the mount point of an unplugged disk.
+#[test]
+fn linked_mount_point_left_alone() {
+    let sandbox = Sandbox::new("bs-linked-mount-point");
+    let disk = sandbox.home.join("disk");
+    let elsewhere = sandbox.base.join("elsewhere");
+    std::fs::create_dir(&disk).unwrap();
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::fs::write(disk.join("onusb.txt"), "a").unwrap();
+    sandbox.configure(&format!(
+        "[[source]]\npath = \"{}\"\n[[source]]\npath = \"{}\"\nremovable = true\n",
+        sandbox.home.display(),
+        disk.display()
+    ));
+    let _daemon = sandbox.start();
+    sandbox.await_docs_watched();
+    let heard = |marker: &str| {
+        std::fs::write(sandbox.docs.join(marker), "b").unwrap();
+        settles(|| sandbox.name_hits(marker) == 1)
+    };
+    std::fs::rename(&disk, sandbox.base.join("unplugged")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &disk).unwrap();
+    assert!(heard("linked"));
+    std::fs::write(elsewhere.join("beyond.txt"), "c").unwrap();
+    assert!(heard("followed"));
+    assert_eq!(sandbox.name_hits("beyond"), 0);
+    assert_eq!(sandbox.name_hits("onusb"), 1);
+}
+
 #[test]
 fn dot_ignore_applies_to_every_pass() {
     let sandbox = Sandbox::new("bs-dot-ignore");

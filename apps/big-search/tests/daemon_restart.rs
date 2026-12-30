@@ -419,16 +419,7 @@ fn unmounted_disk_stays_in_search() {
     assert_eq!(sandbox.name_hits("beside"), 0);
     assert_eq!(sandbox.name_hits("steady"), 1);
 
-    let elsewhere = sandbox.base.join("elsewhere");
-    std::fs::create_dir(&elsewhere).unwrap();
     std::fs::rename(&disk, sandbox.base.join("mounted")).unwrap();
-    std::os::unix::fs::symlink(&elsewhere, &disk).unwrap();
-    stays_after("linked");
-    std::fs::write(elsewhere.join("beyond.txt"), "x").unwrap();
-    stays_after("followed");
-    assert_eq!(sandbox.name_hits("beyond"), 0);
-
-    std::fs::remove_file(&disk).unwrap();
     std::fs::create_dir(&disk).unwrap();
     stays_after("mountpoint");
     std::fs::write(disk.join("copied.txt"), "x").unwrap();
@@ -462,6 +453,34 @@ fn moved_folder_brings_its_hidden_source() {
     assert!(settles(|| sandbox.name_hits("minutes") == 1));
     std::fs::write(notes.join("agenda.md"), "x").unwrap();
     assert!(settles(|| sandbox.name_hits("agenda") == 1));
+}
+
+/// Neither source is in a folder that is watched.
+#[test]
+fn replaced_source_renews_the_one_inside() {
+    let sandbox = Sandbox::new("bs-source-replaced");
+    let project = sandbox.base.join("project");
+    let replacement = sandbox.base.join("replacement");
+    let notes = project.join(".config/notes");
+    for (folder, name) in [(&project, "early"), (&replacement, "late")] {
+        std::fs::create_dir_all(folder.join(".config/notes")).unwrap();
+        std::fs::write(folder.join(format!(".config/notes/{name}.md")), "x").unwrap();
+        std::fs::write(folder.join(format!("{name}.txt")), "x").unwrap();
+    }
+    sandbox.configure(&format!(
+        "[[source]]\npath = \"{}\"\n[[source]]\npath = \"{}\"\n",
+        project.display(),
+        notes.display()
+    ));
+    let found = |name: &str| query_paths(&sandbox.sock, "name", name, &sandbox.base).0;
+    let _daemon = sandbox.start();
+    assert!(settles(|| found("early") == 2));
+
+    std::fs::rename(&project, sandbox.base.join("replaced")).unwrap();
+    std::fs::rename(&replacement, &project).unwrap();
+    assert!(settles(|| found("late") == 2 && found("early") == 0));
+    std::fs::write(notes.join("agenda.md"), "x").unwrap();
+    assert!(settles(|| found("agenda") == 1));
 }
 
 /// The folder that holds the source is not there at the start.

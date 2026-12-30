@@ -85,8 +85,8 @@ impl Sources {
         self.list.iter().find(|s| path.starts_with(&s.path))
     }
 
-    /// The sources inside `folder`, itself left out.
-    pub(crate) fn below(&self, folder: &Path) -> impl Iterator<Item = &Source> {
+    /// The sources inside `folder`, itself left out, innermost first.
+    pub(crate) fn below(&self, folder: &Path) -> impl DoubleEndedIterator<Item = &Source> {
         self.list
             .iter()
             .filter(move |source| source.path != folder && source.path.starts_with(folder))

@@ -161,8 +161,8 @@ impl<'a> ReconcilePass<'a> {
     ) -> Result<()> {
         // A folder renamed over a listed one can match its time and size, since a
         // small ext4 folder is one block: the inode tells them apart, and the old
-        // folder's rows leave before the new one is read.
-        if recorded.is_some() && watches.listed_as_other(path, metadata)? {
+        // folder's rows leave before the new one is read. A source has no row of its own.
+        if watches.listed_as_other(path, metadata)? {
             let evicted = evict(
                 self.writer,
                 self.f,
@@ -222,8 +222,28 @@ impl<'a> ReconcilePass<'a> {
             });
         }
         let mut outcome = self.walk_whole(watches, state, path)?;
-        for source in crate::sources::configured().below(path) {
-            if !watches.dirs.contains(&source.path)? && source.is_available() {
+        // Outermost first: one replaced takes along what was read of those inside it.
+        for source in crate::sources::configured().below(path).rev() {
+            let Ok(metadata) = std::fs::symlink_metadata(&source.path) else {
+                continue;
+            };
+            if !source.is_available() {
+                continue;
+            }
+            if watches.listed_as_other(&source.path, &metadata)?
+                && evict(
+                    self.writer,
+                    self.f,
+                    state,
+                    watches,
+                    &source.path,
+                    false,
+                    &mut self.offline_sources,
+                )?
+            {
+                outcome.removed();
+            }
+            if !watches.dirs.contains(&source.path)? {
                 outcome.absorb(self.walk_whole(watches, state, &source.path)?);
             }
         }
