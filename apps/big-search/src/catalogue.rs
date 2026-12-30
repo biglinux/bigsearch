@@ -733,7 +733,6 @@ fn init_schema(conn: &Connection) -> Result<()> {
             key TEXT PRIMARY KEY,
             value INTEGER NOT NULL
         );
-        INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', 1);
         CREATE TABLE IF NOT EXISTS file_state (
             namespace TEXT NOT NULL,
             path TEXT NOT NULL,

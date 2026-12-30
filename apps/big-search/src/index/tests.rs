@@ -49,18 +49,22 @@ fn schema_avoids_position_indexing() {
 
 #[test]
 fn body_stays_out_of_name_index() {
-    // Both schemas resolve the mode another test may be setting.
-    let _lock = crate::test_env::env_lock();
-    let name_schema = build_name_schema();
-    assert!(name_schema.get_field("body").is_err());
+    assert!(build_name_schema().get_field("body").is_err());
 
-    let content_schema = build_content_schema();
-    let body = content_schema.get_field("body").unwrap();
-    let body_record = match content_schema.get_field_entry(body).field_type() {
-        FieldType::Str(options) => options.get_indexing_options().unwrap().index_option(),
-        other => panic!("body should be text, got {other:?}"),
-    };
-    assert_eq!(body_record, content_record_option());
+    let _lock = crate::test_env::env_lock();
+    for (mode, record) in [
+        ("basic", IndexRecordOption::Basic),
+        ("freqs", IndexRecordOption::WithFreqs),
+    ] {
+        let _mode = crate::test_env::EnvVarGuard::set("BIG_SEARCH_CONTENT_INDEX_MODE", mode);
+        let content_schema = build_content_schema();
+        let body = content_schema.get_field("body").unwrap();
+        let FieldType::Str(options) = content_schema.get_field_entry(body).field_type() else {
+            panic!("the body is no text field");
+        };
+        let indexing = options.get_indexing_options().unwrap();
+        assert_eq!(indexing.index_option(), record, "{mode}");
+    }
 }
 
 #[test]

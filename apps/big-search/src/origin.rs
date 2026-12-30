@@ -27,7 +27,7 @@ mod tests;
 
 pub(crate) use departures::{Departure, Departures};
 pub(crate) use downloads::domain_from_url;
-use downloads::{read_xdg_origin_domain, should_probe_xdg_origin};
+use downloads::{downloads_dir, is_completed_download, read_xdg_origin_domain};
 
 /// The format this build writes, kept as `schema_version` in `meta`. A format
 /// older builds cannot write takes the next number.
@@ -375,21 +375,27 @@ impl OriginWriter {
         Ok(recorded)
     }
 
-    pub(crate) fn observe_recent_path(&self, path: &Path) {
-        if !settings().enabled {
+    /// Records where those of `paths` came from that a browser left in the downloads
+    /// folder.
+    pub(crate) fn observe_recent_paths<'a>(&self, paths: impl IntoIterator<Item = &'a PathBuf>) {
+        let mut paths = paths.into_iter().peekable();
+        if paths.peek().is_none() || !settings().enabled {
             return;
         }
-        if !should_probe_xdg_origin(path) {
-            return;
-        }
-        let Some(domain) = read_xdg_origin_domain(path) else {
-            return;
-        };
-        if let Err(e) = self.register_web_download(path, &domain) {
-            log::debug!(
-                "origin xattr registration failed for {}: {e:#}",
-                path.display()
-            );
+        let downloads = downloads_dir();
+        for path in paths {
+            if !is_completed_download(path, &downloads) {
+                continue;
+            }
+            let Some(domain) = read_xdg_origin_domain(path) else {
+                continue;
+            };
+            if let Err(e) = self.register_web_download(path, &domain) {
+                log::debug!(
+                    "origin xattr registration failed for {}: {e:#}",
+                    path.display()
+                );
+            }
         }
     }
 }

@@ -105,6 +105,13 @@ pub fn lock_path() -> PathBuf {
     data_dir().join("indexd.lock")
 }
 
+/// Whether a lookup that failed with `kind` found nothing at the path. Any other
+/// failure leaves open what is there.
+pub(crate) const fn is_absent(kind: std::io::ErrorKind) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    matches!(kind, NotFound | NotADirectory)
+}
+
 /// Where `path` is once `from` is renamed to `to`, if it is `from` or below it.
 pub(crate) fn after_rename(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
     let below = path.strip_prefix(from).ok()?;

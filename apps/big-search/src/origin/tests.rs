@@ -57,7 +57,7 @@ fn upgrade_drops_statistics() {
     let (_dir, db) = temporary_origin_path("statistics");
     let insert = "INSERT INTO file_origin(path, fs, ino, kind, confidence, label,
                                           first_seen_at, updated_at)
-                  VALUES (?1, 1, ?2, 'downloaded', 1, 'x', 0, 0)";
+                  VALUES (?1, 1, ?2, 'web_download', 1, 'x', 0, 0)";
     {
         let conn = open_writer(&db).unwrap();
         conn.execute(insert, params!["/0", 0]).unwrap();
@@ -98,7 +98,7 @@ fn forget_all_empties_the_database() {
     let conn = open_writer(&db).unwrap();
     conn.execute(
         "INSERT INTO file_origin(path, kind, confidence, label, first_seen_at, updated_at)
-         VALUES ('/a', 'downloaded', 1, 'x', 0, 0)",
+         VALUES ('/a', 'web_download', 1, 'x', 0, 0)",
         [],
     )
     .unwrap();
@@ -340,7 +340,7 @@ fn store_recording_devices_migrated() {
 fn record(conn: &Connection, path: &Path, born: i64, label: &str, updated_at: i64) {
     conn.execute(
         "INSERT INTO file_origin(path, fs, ino, born, kind, confidence, label, first_seen_at, updated_at)
-         VALUES (?1, 1, 1, ?2, 'downloaded', 1, ?3, 0, ?4)",
+         VALUES (?1, 1, 1, ?2, 'web_download', 1, ?3, 0, ?4)",
         params![path.to_str(), born, label, updated_at],
     )
     .unwrap();

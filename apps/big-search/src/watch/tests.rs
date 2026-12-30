@@ -1,7 +1,7 @@
 use super::event_batch::{MAX_FOLDERS, MAX_PATHS, Rescan};
 use super::*;
 use crate::history::HistoryEvent;
-use crate::test_env::{EnvVarGuard, env_lock, scratch_dir};
+use crate::test_env::{EnvVarGuard, env_lock, scratch_dir, xdg_dirs_in};
 use notify::event::{CreateKind, EventKind, Flag, ModifyKind, RenameMode};
 use std::collections::BTreeSet;
 
@@ -9,8 +9,7 @@ use std::collections::BTreeSet;
 fn stop_window_keeps_late_rename() {
     let _lock = env_lock();
     let base = scratch_dir("bs-watch-stop");
-    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
-    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let _xdg = xdg_dirs_in(&base);
     let roots = [base.join("docs")];
     let (watch_loop, tx, history_rx) = stopping_loop(&base, &roots);
     let (from, to) = (roots[0].join("a.txt"), roots[0].join("b.txt"));
@@ -45,8 +44,7 @@ fn stop_window_keeps_late_rename() {
 fn paused_loop_keeps_history_events() {
     let _lock = env_lock();
     let base = scratch_dir("bs-watch-paused");
-    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
-    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let _xdg = xdg_dirs_in(&base);
     let roots = [base.join("docs")];
     let (watch_loop, tx, history_rx) = stopping_loop(&base, &roots);
     watch_loop.status.set_paused(true);
@@ -190,8 +188,7 @@ fn history_told(batch: &WatchBatch) -> Vec<String> {
 fn dropped_saves_begin_versions_pass() {
     let _lock = env_lock();
     let base = scratch_dir("bs-watch-history-overflow");
-    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
-    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let _xdg = xdg_dirs_in(&base);
     let roots = [base.join("docs")];
     for (saves, pass_done) in [(512, true), (513, false)] {
         let (mut watch_loop, _tx, _history_rx) = stopping_loop(&base, &roots);
@@ -210,8 +207,7 @@ fn dropped_saves_begin_versions_pass() {
 fn full_worker_paces_history_pass() {
     let _lock = env_lock();
     let base = scratch_dir("bs-watch-history-room");
-    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
-    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let _xdg = xdg_dirs_in(&base);
     let roots = [base.join("docs")];
     let (mut watch_loop, _tx, history_rx) = stopping_loop(&base, &roots);
     for page in 0..2 {
@@ -246,8 +242,7 @@ fn full_worker_paces_history_pass() {
 fn history_pass_runs_during_cooldown() {
     let _lock = env_lock();
     let base = scratch_dir("bs-watch-history-cooldown");
-    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
-    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let _xdg = xdg_dirs_in(&base);
     let roots = [base.join("docs")];
     let (mut watch_loop, tx, history_rx) = stopping_loop(&base, &roots);
     watch_loop.state.set(&roots[0].join("a.odt"), 1, 1);
@@ -324,8 +319,7 @@ fn heard_paths_collapse_then_rescan() {
 fn collapsed_folder_reads_changes() {
     let _lock = env_lock();
     let base = scratch_dir("bs-watch-collapse");
-    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
-    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let _xdg = xdg_dirs_in(&base);
     let roots = [base.join("docs")];
     let folder = roots[0].join("sub");
     let file = folder.join("a.txt");
@@ -361,8 +355,7 @@ fn collapsed_folder_reads_changes() {
 fn overtaken_pause_forgets_the_run() {
     let _lock = env_lock();
     let base = scratch_dir("bs-watch-overtaken-pause");
-    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
-    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let _xdg = xdg_dirs_in(&base);
     let roots = [base.join("docs")];
     let (mut watch_loop, _tx, _history_rx) = stopping_loop(&base, &roots);
     let watch_list = State::open(&base.join("state.db"), crate::catalogue::WATCH_NAMESPACE);
@@ -400,8 +393,7 @@ fn overtaken_pause_forgets_the_run() {
 fn pause_stops_indexing() {
     let _lock = env_lock();
     let base = scratch_dir("bs-watch-pause-indexing");
-    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
-    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let _xdg = xdg_dirs_in(&base);
     let roots = [base.join("docs")];
     std::fs::create_dir_all(&roots[0]).unwrap();
     let file = roots[0].join("a.txt");
@@ -420,8 +412,7 @@ fn pause_stops_indexing() {
 fn overtaken_rebuild_runs_on_resume() {
     let _lock = env_lock();
     let base = scratch_dir("bs-watch-rebuild-resume");
-    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
-    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let _xdg = xdg_dirs_in(&base);
     let roots = [base.join("docs")];
     std::fs::create_dir_all(&roots[0]).unwrap();
     let (mut watch_loop, _tx, _history_rx) = stopping_loop(&base, &roots);
@@ -450,8 +441,7 @@ fn overtaken_rebuild_runs_on_resume() {
 fn failed_index_passes_saves_on() {
     let _lock = env_lock();
     let base = scratch_dir("bs-watch-failed");
-    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
-    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let _xdg = xdg_dirs_in(&base);
     let _wait = EnvVarGuard::set("BIG_SEARCH_FAILURE_WAIT_MS", "60000");
     let roots = [base.join("docs")];
     std::fs::create_dir_all(&roots[0]).unwrap();
@@ -504,8 +494,7 @@ const FREE_DISK: &str = "DROP TRIGGER full_for_insert; DROP TRIGGER full_for_del
 fn failed_start_forgets_saved_run() {
     let _lock = env_lock();
     let base = scratch_dir("bs-watch-failed-start");
-    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
-    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let _xdg = xdg_dirs_in(&base);
     let _wait = EnvVarGuard::set("BIG_SEARCH_FAILURE_WAIT_MS", "60000");
     let roots = [base.join("docs")];
     std::fs::create_dir_all(&roots[0]).unwrap();
@@ -560,8 +549,7 @@ fn failed_start_forgets_saved_run() {
 fn failed_index_settles_origins() {
     let _lock = env_lock();
     let base = scratch_dir("bs-watch-failed-origin");
-    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
-    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let _xdg = xdg_dirs_in(&base);
     let _wait = EnvVarGuard::set("BIG_SEARCH_FAILURE_WAIT_MS", "6000");
     let (mut watch_loop, _tx, _history_rx) = stopping_loop(&base, &[]);
     let origin_db = base.join("origin.sqlite");
@@ -571,7 +559,7 @@ fn failed_index_settles_origins() {
     records
         .execute(
             "INSERT INTO file_origin(path, kind, confidence, label, first_seen_at, updated_at)
-             VALUES (?1, 'downloaded', 1, 'x', 0, 0)",
+             VALUES (?1, 'web_download', 1, 'x', 0, 0)",
             [deleted.to_str()],
         )
         .unwrap();
@@ -591,8 +579,7 @@ fn failed_index_settles_origins() {
 fn stop_outranks_failed_batch() {
     let _lock = env_lock();
     let base = scratch_dir("bs-watch-stop-failed");
-    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
-    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let _xdg = xdg_dirs_in(&base);
     let _wait = EnvVarGuard::set("BIG_SEARCH_FAILURE_WAIT_MS", "1");
     let roots = [base.join("docs")];
     std::fs::create_dir_all(&roots[0]).unwrap();
@@ -621,6 +608,12 @@ fn stop_outranks_failed_batch() {
 
 fn created(path: PathBuf) -> notify::Event {
     notify::Event::new(EventKind::Create(CreateKind::File)).add_path(path)
+}
+
+fn apply_created(watch_loop: &mut WatchLoop<'_>, path: &std::path::Path) {
+    watch_loop.heard.hear(Ok(created(path.to_path_buf())));
+    let batch = watch_loop.heard.take().unwrap();
+    watch_loop.apply_batch(batch).unwrap();
 }
 
 fn empty_indexes(base: &std::path::Path) -> (Index, Index) {
@@ -677,8 +670,7 @@ fn stopping_loop<'a>(
 fn rescan_begins_both_passes() {
     let _lock = env_lock();
     let base = scratch_dir("bs-history-pass");
-    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
-    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let _xdg = xdg_dirs_in(&base);
     let roots = [base.join("docs")];
     std::fs::create_dir_all(&roots[0]).unwrap();
     let (mut watch_loop, _tx, history_rx) = stopping_loop(&base, &roots);
@@ -709,8 +701,7 @@ fn rescan_begins_both_passes() {
 fn mount_walk_clears_its_request() {
     let _lock = env_lock();
     let base = scratch_dir("bs-mount-walk");
-    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
-    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let _xdg = xdg_dirs_in(&base);
     let roots = [base.join("docs")];
     std::fs::create_dir_all(roots[0].join("disk")).unwrap();
     std::fs::write(roots[0].join("disk/report.txt"), b"x").unwrap();
@@ -758,8 +749,7 @@ fn mount_walk_clears_its_request() {
 fn unheard_saves_reach_versions() {
     let _lock = env_lock();
     let base = scratch_dir("bs-unheard-saves");
-    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
-    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let _xdg = xdg_dirs_in(&base);
     let roots = [base.join("docs")];
     let folder = roots[0].join("new");
     std::fs::create_dir_all(&folder).unwrap();
@@ -786,8 +776,7 @@ fn unheard_saves_reach_versions() {
 fn overflow_begins_versions_pass() {
     let _lock = env_lock();
     let base = scratch_dir("bs-overflow-pass");
-    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
-    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let _xdg = xdg_dirs_in(&base);
     let roots = [base.join("docs")];
     std::fs::create_dir_all(&roots[0]).unwrap();
     let (mut watch_loop, _tx, _history_rx) = stopping_loop(&base, &roots);
@@ -803,7 +792,7 @@ fn overflow_begins_versions_pass() {
 fn no_versions_means_no_worker() {
     let _lock = env_lock();
     let base = scratch_dir("bs-history-off");
-    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
+    let _xdg = xdg_dirs_in(&base);
     let history = crate::history::SharedHistory::new(crate::history::History::open(
         &big_search_config::FileHistory {
             enabled: false,
@@ -819,13 +808,38 @@ fn no_versions_means_no_worker() {
     assert!(sender.is_none() && worker.is_none());
 }
 
+/// Whether the watcher hears of the note, whose lookup fails as "not a folder", or only
+/// of its folder.
+#[test]
+fn file_over_folder_evicts_its_notes() {
+    let _lock = env_lock();
+    let base = scratch_dir("bs-file-over-folder");
+    let _xdg = xdg_dirs_in(&base);
+    let roots = [base.join("docs")];
+    std::fs::create_dir_all(&roots[0]).unwrap();
+    let (mut watch_loop, _tx, _history_rx) = stopping_loop(&base, &roots);
+    for hears_note in [true, false] {
+        let folder = roots[0].join(format!("notes {hears_note}"));
+        let note = folder.join("a.md");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(&note, "x").unwrap();
+        apply_created(&mut watch_loop, &folder);
+        assert!(watch_loop.state.contains(&note).unwrap(), "{hears_note}");
+
+        std::fs::remove_dir_all(&folder).unwrap();
+        std::fs::write(&folder, "a file").unwrap();
+        apply_created(&mut watch_loop, if hears_note { &note } else { &folder });
+        assert!(!watch_loop.state.contains(&note).unwrap(), "{hears_note}");
+        assert!(!watch_loop.watches.missed, "{hears_note}");
+    }
+}
+
 /// makepkg extracts `src/` before it makes `pkg/`, so the sources are indexed first.
 #[test]
 fn makepkg_pkg_evicts_its_sources() {
     let _lock = env_lock();
     let base = scratch_dir("bs-makepkg-live");
-    let _data = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
-    let _config = EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap());
+    let _xdg = xdg_dirs_in(&base);
     let roots = [base.join("docs")];
     let build = roots[0].join("kernel");
     let source = build.join("src/linux/main.c");
@@ -833,18 +847,14 @@ fn makepkg_pkg_evicts_its_sources() {
     std::fs::write(build.join("PKGBUILD"), "pkgname=linux\n").unwrap();
     std::fs::write(&source, "int main;").unwrap();
     let (mut watch_loop, _tx, _history_rx) = stopping_loop(&base, &roots);
-    watch_loop.heard.hear(Ok(created(build.clone())));
-    let batch = watch_loop.heard.take().unwrap();
-    watch_loop.apply_batch(batch).unwrap();
+    apply_created(&mut watch_loop, &build);
     assert!(
         watch_loop.state.contains(&source).unwrap(),
         "the sources were not indexed"
     );
 
     std::fs::create_dir(build.join("pkg")).unwrap();
-    watch_loop.heard.hear(Ok(created(build.join("pkg"))));
-    let batch = watch_loop.heard.take().unwrap();
-    watch_loop.apply_batch(batch).unwrap();
+    apply_created(&mut watch_loop, &build.join("pkg"));
     assert!(
         !watch_loop.state.contains(&source).unwrap(),
         "the sources stayed after pkg/ made the pair a build"

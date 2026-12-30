@@ -14,12 +14,11 @@ fn subtree_indexes_visible_skips_hidden() {
     let base = scratch_dir("lsearch-scan");
     let tree = base.join("tree");
     std::fs::create_dir_all(tree.join("sub")).unwrap();
-    std::fs::write(tree.join("visible_file.txt"), b"bodyonlyneedle").unwrap();
+    std::fs::write(tree.join("visible_file.txt"), b"x").unwrap();
     std::fs::write(tree.join(".hidden_file"), b"x").unwrap();
     std::fs::write(tree.join("sub/nested.md"), b"x").unwrap();
 
     let index = open_or_create(&base.join("idx")).unwrap();
-    let content_index = crate::index::open_content_or_create(&base.join("content-idx")).unwrap();
     let f = fields(&index).unwrap();
     let mut writer = index.writer(15_000_000).unwrap();
     let mut state =
@@ -39,11 +38,6 @@ fn subtree_indexes_visible_skips_hidden() {
     assert!(dirs.iter().any(|d| d.ends_with("sub")));
     assert_eq!(name_hits(&index, "nested"), 1);
     assert_eq!(name_hits(&index, "visible"), 1);
-    assert!(
-        crate::query::search_content(&content_index.reader().unwrap(), "bodyonlyneedle", 10)
-            .unwrap()
-            .is_empty()
-    );
     assert_eq!(name_hits(&index, "hidden"), 0);
 
     delete_path(&writer, &f, &tree.join("sub/nested.md"));

@@ -21,21 +21,11 @@ pub(super) fn reconcile_batch(
     batch: &HashSet<PathBuf>,
     watched: Option<&HashSet<PathBuf>>,
 ) -> Result<scan::ReconcileOutcome> {
-    let mut pass = ReconcilePass {
-        writer,
-        f,
-        scope,
+    let pass = ReconcilePass {
         watched,
-        forced: false,
-        outcome: scan::ReconcileOutcome::default(),
-        offline_sources: None,
+        ..ReconcilePass::new(writer, f, scope)
     };
-    for path in batch {
-        pass.path(watches, state, path)?;
-    }
-    // A folder the pass could not read leaves this run unable to vouch for it.
-    watches.missed |= pass.outcome.unread;
-    Ok(pass.outcome)
+    pass.over(batch, watches, state)
 }
 
 /// Reconcile one path as if it were new: the one a forced reindex names, or a
@@ -48,18 +38,11 @@ pub(super) fn reconcile_forced(
     scope: &scan::Scope,
     path: &Path,
 ) -> Result<scan::ReconcileOutcome> {
-    let mut pass = ReconcilePass {
-        writer,
-        f,
-        scope,
-        watched: None,
+    let pass = ReconcilePass {
         forced: true,
-        outcome: scan::ReconcileOutcome::default(),
-        offline_sources: None,
+        ..ReconcilePass::new(writer, f, scope)
     };
-    pass.path(watches, state, path)?;
-    watches.missed |= pass.outcome.unread;
-    Ok(pass.outcome)
+    pass.over([path], watches, state)
 }
 
 struct ReconcilePass<'a> {
@@ -73,7 +56,33 @@ struct ReconcilePass<'a> {
     offline_sources: Option<crate::query::OfflineSources>,
 }
 
-impl ReconcilePass<'_> {
+impl<'a> ReconcilePass<'a> {
+    fn new(writer: &'a mut IndexWriter, f: &'a Fields, scope: &'a scan::Scope) -> Self {
+        Self {
+            writer,
+            f,
+            scope,
+            watched: None,
+            forced: false,
+            outcome: scan::ReconcileOutcome::default(),
+            offline_sources: None,
+        }
+    }
+
+    fn over(
+        mut self,
+        paths: impl IntoIterator<Item = impl AsRef<Path>>,
+        watches: &mut Watches,
+        state: &mut State,
+    ) -> Result<scan::ReconcileOutcome> {
+        for path in paths {
+            self.path(watches, state, path.as_ref())?;
+        }
+        // A folder the pass could not read leaves this run unable to vouch for it.
+        watches.missed |= self.outcome.unread;
+        Ok(self.outcome)
+    }
+
     fn path(&mut self, watches: &mut Watches, state: &mut State, path: &Path) -> Result<()> {
         // Catalogue keys are text: a name with invalid bytes shares its key with
         // others, whose rows it would touch.
@@ -81,12 +90,11 @@ impl ReconcilePass<'_> {
             return Ok(());
         }
         let stat = std::fs::symlink_metadata(path);
-        let gone = matches!(&stat, Err(error) if error.kind() == std::io::ErrorKind::NotFound);
+        let failure = stat.as_ref().err().map(std::io::Error::kind);
+        let gone = failure.is_some_and(crate::paths::is_absent);
         // A lookup that failed otherwise leaves the path unread, and its rows stay.
-        self.outcome.unread |= matches!(&stat, Err(error) if !matches!(
-            error.kind(),
-            std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
-        ));
+        self.outcome.unread |=
+            failure.is_some_and(|kind| !gone && kind != std::io::ErrorKind::PermissionDenied);
         let metadata = stat.ok();
         let is_dir = metadata.as_ref().is_some_and(|m| m.is_dir());
         let recorded = state.recorded(path)?;

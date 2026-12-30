@@ -160,26 +160,21 @@ impl Scope {
     /// Whether the names alone put `path` out of scope. It reads nothing from disk, so it
     /// also answers for a path that is gone.
     pub fn excluded(&self, path: &Path, is_dir: bool) -> bool {
-        walk_down(
-            path,
-            is_dir,
-            false,
-            |files, source_len, entry, entry_is_dir| {
-                self.leaves_out(files, source_len, entry, entry_is_dir)
-            },
-        )
+        self.out_of_scope(path, is_dir, false)
     }
 
     /// [`Self::excluded`], or left out by an ignore file above `path`. It reads those
     /// files, so the watcher asks it only about paths new to the catalogue.
     pub(crate) fn walk_skips(&self, path: &Path, is_dir: bool) -> bool {
+        self.out_of_scope(path, is_dir, true)
+    }
+
+    fn out_of_scope(&self, path: &Path, is_dir: bool, read_files: bool) -> bool {
         walk_down(
             path,
             is_dir,
-            true,
-            |files, source_len, entry, entry_is_dir| {
-                self.leaves_out(files, source_len, entry, entry_is_dir)
-            },
+            read_files,
+            |files, source_len, entry, is_dir| self.leaves_out(files, source_len, entry, is_dir),
         )
     }
 

@@ -99,10 +99,8 @@ impl Sources {
                 // Missing, and no dangling link, which could lead outside once its
                 // target appears.
                 Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                    ) && std::fs::symlink_metadata(existing).is_err() =>
+                    if crate::paths::is_absent(error.kind())
+                        && std::fs::symlink_metadata(existing).is_err() =>
                 {
                     existing = existing.parent()?;
                 }

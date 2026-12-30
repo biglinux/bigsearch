@@ -115,15 +115,14 @@ impl Watches {
         placed
     }
 
-    /// Whether `dir` is a folder listed with another inode: one renamed over the
-    /// folder watched there.
+    /// Whether a listed folder left `dir` to something else: another folder, told by its
+    /// inode, or no folder.
     pub(super) fn listed_as_other(&self, dir: &Path, metadata: &std::fs::Metadata) -> Result<bool> {
         use std::os::unix::fs::MetadataExt;
-        Ok(metadata.is_dir()
-            && self
-                .dirs
-                .recorded(dir)?
-                .is_some_and(|(_, inode)| inode != metadata.ino()))
+        Ok(self
+            .dirs
+            .recorded(dir)?
+            .is_some_and(|(_, inode)| !metadata.is_dir() || inode != metadata.ino()))
     }
 
     /// Place the watch on `dir`. An unreadable folder stays listed for the

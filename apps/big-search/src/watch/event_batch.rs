@@ -370,9 +370,7 @@ pub(super) fn observe_origin_batch(origin_writer: &origin::OriginWriter, batch: 
         log::debug!("origin watcher batch exceeded limit; skipping origin heuristics");
         return;
     }
-    for path in &batch.origin_paths {
-        origin_writer.observe_recent_path(path);
-    }
+    origin_writer.observe_recent_paths(&batch.origin_paths);
 }
 
 fn origin_paths_for_event(kind: EventKind, paths: &[PathBuf]) -> &[PathBuf] {

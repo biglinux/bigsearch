@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_env::{EnvVarGuard, env_lock, fake_programs, scratch_dir};
+use crate::test_env::{EnvVarGuard, env_lock, fake_programs, scratch_dir, xdg_dirs_in};
 
 fn index_files(index: &Index, files: Vec<PathBuf>) -> Result<u64> {
     let mut writer = crate::index::background_writer(index)?;
@@ -54,11 +54,8 @@ fn deleted_files_stop_answering_content_searches() {
     let _lock = env_lock();
     let base = scratch_dir("lsearch-ghost");
     std::fs::create_dir_all(base.join("files")).unwrap();
-    let _env = [
-        EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap()),
-        EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap()),
-        EnvVarGuard::unset("BIG_SEARCH_NAMES_ONLY"),
-    ];
+    let _xdg = xdg_dirs_in(&base);
+    let _content = EnvVarGuard::unset("BIG_SEARCH_NAMES_ONLY");
 
     let kept = base.join("files").join("mantido.md");
     let removed = base.join("files").join("removido.md");
@@ -126,10 +123,7 @@ fn deleted_files_stop_answering_content_searches() {
 fn unopenable_catalogue_sweeps_nothing() {
     let _lock = env_lock();
     let base = scratch_dir("lsearch-empty-catalogue");
-    let _env = [
-        EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap()),
-        EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap()),
-    ];
+    let _xdg = xdg_dirs_in(&base);
     let index = crate::index::open_content_or_create(&crate::paths::content_index_dir()).unwrap();
     let fields = content_fields(&index).unwrap();
     let mut writer = crate::index::background_writer(&index).unwrap();
@@ -145,10 +139,7 @@ fn unopenable_catalogue_sweeps_nothing() {
 fn clearing_state_rearms_unreferenced_sweep() {
     let _lock = env_lock();
     let base = scratch_dir("lsearch-rearm");
-    let _env = [
-        EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap()),
-        EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap()),
-    ];
+    let _xdg = xdg_dirs_in(&base);
     let dir = crate::paths::content_index_dir();
     std::fs::create_dir_all(&dir).unwrap();
 
@@ -196,14 +187,10 @@ fn skipped_entries_become_tombstones() {
         batch.deferred.is_empty(),
         "a directory must never be deferred"
     );
+    let skipped: Vec<&PathBuf> = batch.non_candidates.iter().map(|e| &e.path).collect();
     assert_eq!(
-        batch.non_candidates,
-        vec![
-            (vanished.clone(), 100, 10),
-            (pipe.clone(), 100, 0),
-            (movie.clone(), 100, 50),
-            (folder.clone(), 100, 4096),
-        ],
+        skipped,
+        [&vanished, &pipe, &movie, &folder],
         "deleted file, FIFO, policy-skipped file and directory are all tombstoned"
     );
 
@@ -212,8 +199,8 @@ fn skipped_entries_become_tombstones() {
         crate::catalogue::CONTENT_NAMESPACE,
     )
     .unwrap();
-    for (path, mtime, size) in &batch.non_candidates {
-        content_state.set(path, *mtime, *size);
+    for entry in &batch.non_candidates {
+        content_state.set(&entry.path, entry.mtime, entry.size);
     }
     content_state.set(&note, 100, 10);
     content_state.persist().unwrap();
@@ -226,6 +213,40 @@ fn skipped_entries_become_tombstones() {
     assert!(!next.has_more);
 }
 
+/// The words of a note must not answer for the link, the folder or the FIFO now at its
+/// path.
+#[test]
+fn replaced_file_loses_its_text() {
+    let _lock = env_lock();
+    let base = scratch_dir("lsearch-content-replaced");
+    let _xdg = xdg_dirs_in(&base);
+    let notes = ["linked.md", "folder.md", "pipe.md", "kept.md"].map(|name| base.join(name));
+    for note in &notes {
+        std::fs::write(note, "zebra").unwrap();
+    }
+    let index = crate::index::open_content_or_create(&base.join("idx")).unwrap();
+    assert_eq!(index_files(&index, notes.to_vec()).unwrap(), 4);
+
+    let [linked, folder, pipe, kept] = &notes;
+    for note in [linked, folder, pipe] {
+        std::fs::remove_file(note).unwrap();
+    }
+    std::os::unix::fs::symlink(kept, linked).unwrap();
+    std::fs::create_dir(folder).unwrap();
+    crate::test_env::make_fifo(pipe);
+    let db = crate::paths::state_db_path();
+    let mut catalog = catalogue::State::open(&db, catalogue::NAME_NAMESPACE).unwrap();
+    for note in [linked, folder, pipe] {
+        catalog.set(note, 1, 1);
+    }
+    catalog.persist().unwrap();
+    assert_eq!(index_pending_catalog(&index).unwrap(), 0);
+
+    let hits = crate::query::search_content(&index.reader().unwrap(), "zebra", 10).unwrap();
+    let found: Vec<&str> = hits.iter().map(|hit| hit.path.as_str()).collect();
+    assert_eq!(found, [kept.to_str().unwrap()]);
+}
+
 #[test]
 fn symlinks_skip_content_extraction() {
     use std::os::unix::fs::symlink;
@@ -236,10 +257,7 @@ fn symlinks_skip_content_extraction() {
     let base = scratch_dir("lsearch-content-symlink");
     let target = base.join("target.md");
     let link = base.join("link.md");
-    let _env = [
-        EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap()),
-        EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap()),
-    ];
+    let _xdg = xdg_dirs_in(&base);
     std::fs::write(&target, b"same target").unwrap();
     symlink(&target, &link).unwrap();
 
@@ -256,10 +274,7 @@ fn extraction_passes_over_fifo() {
     let base = scratch_dir("lsearch-content-fifo");
     let note = base.join("note.md");
     let pipe = base.join("pipe.txt");
-    let _env = [
-        EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap()),
-        EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap()),
-    ];
+    let _xdg = xdg_dirs_in(&base);
     std::fs::write(&note, b"reachable body").unwrap();
     crate::test_env::make_fifo(&pipe);
 
@@ -284,10 +299,7 @@ fn leased_file_waits_for_next_pass() {
     let _lock = env_lock();
     let base = scratch_dir("lsearch-content-lease");
     let shared = base.join("shared.md");
-    let _env = [
-        EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap()),
-        EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap()),
-    ];
+    let _xdg = xdg_dirs_in(&base);
     std::fs::write(&shared, b"leased body").unwrap();
     let index = crate::index::open_content_or_create(&base.join("idx")).unwrap();
 
@@ -342,10 +354,7 @@ exit 1
 "#;
     let _programs = fake_programs(&[("pdftotext", script)]);
     let base = scratch_dir("lsearch-pulled-disk");
-    let _env = [
-        EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap()),
-        EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap()),
-    ];
+    let _xdg = xdg_dirs_in(&base);
     let document = base.join("disk/a.pdf");
     std::fs::create_dir(base.join("disk")).unwrap();
     std::fs::write(&document, "%PDF first").unwrap();
@@ -440,10 +449,7 @@ fn few_descriptors_leave_files_busy() {
 fn emptied_file_without_row_stops_answering() {
     let _lock = env_lock();
     let base = scratch_dir("lsearch-content-rowless");
-    let _env = [
-        EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap()),
-        EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap()),
-    ];
+    let _xdg = xdg_dirs_in(&base);
     let note = base.join("note.md");
     std::fs::write(&note, "zebra").unwrap();
     let index = crate::index::open_content_or_create(&base.join("idx")).unwrap();
@@ -604,9 +610,8 @@ fn catalog_pass_indexes_every_batch() {
     let _lock = env_lock();
     let base = scratch_dir("lsearch-catalog-pass");
     std::fs::create_dir_all(base.join("files")).unwrap();
+    let _xdg = xdg_dirs_in(&base);
     let _env = [
-        EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap()),
-        EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap()),
         EnvVarGuard::set("BIG_SEARCH_CATALOG_CONTENT_BATCH", "1"),
         EnvVarGuard::unset("BIG_SEARCH_NAMES_ONLY"),
     ];
@@ -661,10 +666,7 @@ fn unreadable_file_keeps_its_text() {
     }
     let _lock = env_lock();
     let base = scratch_dir("lsearch-unreadable");
-    let _env = [
-        EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap()),
-        EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap()),
-    ];
+    let _xdg = xdg_dirs_in(&base);
     let path = base.join("a.md");
     let index = crate::index::open_content_or_create(&base.join("content")).unwrap();
     for (text, mode) in [("zebra", 0o644), ("zebra and more", 0o000)] {
@@ -688,7 +690,7 @@ fn unreadable_file_keeps_its_text() {
 fn older_readings_read_again_once() {
     let _lock = env_lock();
     let base = scratch_dir("lsearch-reread");
-    let _env = EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap());
+    let _xdg = xdg_dirs_in(&base);
     let open = || {
         catalogue::State::open(
             &crate::paths::state_db_path(),

@@ -5,7 +5,7 @@ use crate::catalogue::{self, ScanChange, State};
 use crate::index::Fields;
 use anyhow::{Context, Result};
 use ignore::WalkBuilder;
-use std::io::ErrorKind::{NotFound, PermissionDenied};
+use std::io::ErrorKind::PermissionDenied;
 use std::path::{Path, PathBuf};
 use std::sync::PoisonError;
 use tantivy::{IndexWriter, TantivyDocument, Term};
@@ -192,8 +192,9 @@ pub(crate) fn reconcile_subtree_inline(
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) => {
-                outcome.unread |= unread_folder(&error)
-                    .is_some_and(|(_, kind)| !matches!(kind, NotFound | PermissionDenied));
+                outcome.unread |= unread_folder(&error).is_some_and(|(_, kind)| {
+                    !crate::paths::is_absent(kind) && kind != PermissionDenied
+                });
                 continue;
             }
         };
@@ -362,7 +363,7 @@ fn mark_walked_entries(
                 Ok(entry) => entry,
                 Err(error) => {
                     if let Some((folder, kind)) = unread_folder(&error)
-                        && kind != NotFound
+                        && !crate::paths::is_absent(kind)
                     {
                         state.mark_seen_prefixes(&[folder.to_path_buf()])?;
                         unread |= kind != PermissionDenied;
@@ -386,7 +387,7 @@ fn mark_walked_entries(
                 Err(error) => {
                     let kind = error.io_error().map(std::io::Error::kind);
                     // Deleted since it was listed: left unmarked, its row is dropped.
-                    if kind == Some(NotFound) {
+                    if kind.is_some_and(crate::paths::is_absent) {
                         continue;
                     }
                     // A failed lookup does not show that the file is gone.

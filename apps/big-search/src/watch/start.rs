@@ -140,14 +140,7 @@ fn still_listed(dir: &Path, saved_inode: u64, is_root: bool) -> std::io::Result<
     use std::os::unix::fs::MetadataExt;
     match std::fs::symlink_metadata(dir) {
         Ok(metadata) => Ok(metadata.is_dir() && (is_root || metadata.ino() == saved_inode)),
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            Ok(false)
-        }
+        Err(e) if crate::paths::is_absent(e.kind()) => Ok(false),
         Err(e) => Err(e),
     }
 }
@@ -166,10 +159,8 @@ fn listed_entries(dir: &Path, watches: &mut Watches) -> Option<HashSet<PathBuf>>
     let listing = match std::fs::read_dir(dir) {
         Ok(listing) => listing,
         Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
-            ) =>
+            if crate::paths::is_absent(e.kind())
+                || e.kind() == std::io::ErrorKind::PermissionDenied =>
         {
             return None;
         }

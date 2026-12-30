@@ -10,7 +10,6 @@ use crate::regular_file::{self, OnLease, Unopened};
 use crate::{catalogue, extract, throttle};
 use anyhow::{Context, Result};
 use std::collections::BTreeSet;
-use std::io::ErrorKind::{NotADirectory, NotFound};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -27,9 +26,9 @@ pub(crate) struct PendingContentBatch {
     pub deferred: Vec<PathBuf>,
     /// Time until the earliest deferred file leaves its cooldown.
     pub retry_in: Option<Duration>,
-    /// Catalogue entries `(path, mtime, size)` with nothing to extract, for
-    /// [`record_skipped_candidates`]: without a row, every pass would list them again.
-    pub non_candidates: Vec<(PathBuf, i64, u64)>,
+    /// Catalogue entries with nothing to extract, for [`record_skipped_candidates`]:
+    /// without a row, every pass would list them again.
+    pub non_candidates: Vec<StaleEntry>,
 }
 
 impl PendingContentBatch {
@@ -44,22 +43,46 @@ impl PendingContentBatch {
     }
 }
 
-/// Bounds the memory of a pass over a catalogue of media files.
-const NON_CANDIDATE_TOMBSTONE_BATCH: usize = 4096;
+/// Most entries a batch passes over without reading them, for the memory of a pass over
+/// a catalogue of files that hold no text or were just written.
+const PASSED_OVER_BATCH: usize = 4096;
 
 /// Gives entries with nothing to extract a content row, which takes them out of the
 /// pending join. After a change of the indexing policy, only `big-search rebuild`
-/// clears these rows.
-pub(crate) fn record_skipped_candidates(entries: &[(PathBuf, i64, u64)]) -> Result<()> {
+/// clears these rows. The document of an entry that held text before, as a file that a
+/// link or a folder has replaced, is deleted first, with the writer `open_writer` gives.
+pub(crate) fn record_skipped_candidates<'w>(
+    index: &Index,
+    open_writer: impl FnOnce() -> Result<&'w mut IndexWriter>,
+    entries: &[StaleEntry],
+) -> Result<()> {
     if entries.is_empty() {
         return Ok(());
+    }
+    if entries.iter().any(|entry| entry.done.is_some()) {
+        let path_field = content_fields(index)?.path;
+        let searcher = crate::index::fixed_reader(index)?.searcher();
+        let mut replaced = Vec::new();
+        for entry in entries.iter().filter(|entry| entry.done.is_some()) {
+            let term = crate::scan::path_term(path_field, &entry.path);
+            if searcher.doc_freq(&term)? > 0 {
+                replaced.push(term);
+            }
+        }
+        if !replaced.is_empty() {
+            let writer = open_writer()?;
+            for term in replaced {
+                writer.delete_term(term);
+            }
+            writer.commit().context("commit replaced content prune")?;
+        }
     }
     let mut content_state = catalogue::State::open(
         &crate::paths::state_db_path(),
         crate::catalogue::CONTENT_NAMESPACE,
     )?;
-    for (path, mtime, size) in entries {
-        content_state.set(path, *mtime, *size);
+    for entry in entries {
+        content_state.set(&entry.path, entry.mtime, entry.size);
     }
     content_state.persist()
 }
@@ -227,7 +250,8 @@ fn index_catalog_batches(writer: &mut IndexWriter, f: &ContentFields) -> Result<
         let (batch, next_cursor) =
             pending_catalog_batch_after(cursor, catalog_content_batch_limit(), Duration::ZERO)?;
         cursor = next_cursor;
-        record_skipped_candidates(&batch.non_candidates)?;
+        let index = writer.index().clone();
+        record_skipped_candidates(&index, || Ok(&mut *writer), &batch.non_candidates)?;
         if batch.files.is_empty() {
             if batch.has_more {
                 continue; // the batch held only entries with nothing to extract
@@ -373,11 +397,10 @@ fn write_content_results(
     rx: mpsc::Receiver<ContentResult>,
     content_state: &mut catalogue::State,
 ) -> Result<u64> {
-    // Rows are persisted only after the commit that holds their documents: a row
-    // persisted first would mark as done a file that a crash leaves unindexed.
+    // The caller persists the rows after this commit: a row persisted first would mark
+    // as done a file that a crash leaves unindexed.
     let mut indexed = 0u64;
     let mut uncommitted = false;
-    let mut since_checkpoint = 0u64;
     // The index as this call found it, opened for the first file without text.
     let mut found: Option<tantivy::Searcher> = None;
     for result in rx {
@@ -399,15 +422,6 @@ fn write_content_results(
             writer.delete_term(term);
         }
         content_state.set(&result.path, result.mtime, result.size);
-        since_checkpoint += 1;
-        if since_checkpoint >= 2000 {
-            if uncommitted {
-                writer.commit().context("commit content batch")?;
-                uncommitted = false;
-            }
-            content_state.persist()?;
-            since_checkpoint = 0;
-        }
     }
     if uncommitted {
         writer.commit().context("commit content")?;
@@ -702,7 +716,7 @@ struct CatalogSelection {
     has_more: bool,
     deferred: Vec<PathBuf>,
     soonest_retry_secs: Option<i64>,
-    non_candidates: Vec<(PathBuf, i64, u64)>,
+    non_candidates: Vec<StaleEntry>,
     /// Unplugged sources, looked up at the first path that is missing.
     offline: std::cell::OnceCell<Vec<PathBuf>>,
 }
@@ -735,21 +749,13 @@ impl CatalogSelection {
     /// Handles one stale entry. Returns false when the batch is full, with the cursor
     /// where the next one must continue.
     fn take(&mut self, entry: StaleEntry) -> bool {
-        let StaleEntry {
-            path,
-            mtime,
-            size,
-            done,
-        } = entry;
-        let path_key = path.to_string_lossy().into_owned();
+        let path_key = entry.path.to_string_lossy().into_owned();
         // A vanished file gets its row here, or every later pass would list it again. A
         // folder's mtime moves with its entries, and opening a FIFO would block the
         // worker, so neither goes to extraction.
-        let settled = match std::fs::symlink_metadata(&path) {
+        let settled = match std::fs::symlink_metadata(&entry.path) {
             Ok(md) => !md.is_file(),
-            Err(e) if matches!(e.kind(), NotFound | NotADirectory) && !self.is_offline(&path) => {
-                true
-            }
+            Err(e) if crate::paths::is_absent(e.kind()) && !self.is_offline(&entry.path) => true,
             // Out of reach is not gone: a row would record the file as read.
             Err(_) => {
                 self.after = Some(path_key);
@@ -758,16 +764,15 @@ impl CatalogSelection {
         };
         // A marked file is read whatever it is: a tag that left, or an older reader,
         // may have had it indexed, and its document has to go.
-        let marked = done == Some(STALE_CONTENT);
-        if settled || !(marked || is_extraction_candidate(&path)) {
+        let marked = entry.done == Some(STALE_CONTENT);
+        if settled || !(marked || is_extraction_candidate(&entry.path)) {
             self.after = Some(path_key);
-            self.non_candidates.push((path, mtime, size));
-            if self.non_candidates.len() >= NON_CANDIDATE_TOMBSTONE_BATCH {
-                self.has_more = true; // bounds memory; the next batch continues here
-                return false;
-            }
-            return true;
+            self.non_candidates.push(entry);
+            return self.has_room_to_pass_over();
         }
+        let StaleEntry {
+            path, mtime, size, ..
+        } = entry;
         // A file changed less than the cooldown ago is still being edited. One with a
         // future mtime (a wrong clock) is read rather than deferred forever.
         let change_age_secs = self.now_epoch_secs.saturating_sub(mtime);
@@ -779,7 +784,7 @@ impl CatalogSelection {
             );
             self.deferred.push(path);
             self.after = Some(path_key);
-            return true;
+            return self.has_room_to_pass_over();
         }
         let estimated = estimated_read_bytes(&path, size);
         if self.files.len() >= self.limit
@@ -793,6 +798,13 @@ impl CatalogSelection {
         self.files.push(path);
         self.after = Some(path_key);
         true
+    }
+
+    /// Whether the batch can pass over one more entry; the next one continues where a
+    /// full one ends.
+    fn has_room_to_pass_over(&mut self) -> bool {
+        self.has_more = self.non_candidates.len() + self.deferred.len() >= PASSED_OVER_BATCH;
+        !self.has_more
     }
 
     fn finish(self) -> (PendingContentBatch, CatalogCursor) {

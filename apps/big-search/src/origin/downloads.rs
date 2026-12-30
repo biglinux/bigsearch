@@ -6,35 +6,22 @@
 //! `browser_downloads` too, which goes through [`domain_from_url`].
 use std::path::{Path, PathBuf};
 
-pub(super) fn should_probe_xdg_origin(path: &Path) -> bool {
-    should_probe_xdg_origin_in_downloads(path, &downloads_dir())
+/// Whether `path` is a file directly in `downloads`, under a name no browser gives to
+/// a download still running.
+pub(super) fn is_completed_download(path: &Path, downloads: &Path) -> bool {
+    path.parent() == Some(downloads)
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                ![".crdownload", ".part", ".download"]
+                    .iter()
+                    .any(|running| name.ends_with(running))
+            })
+        && std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
 }
 
-fn should_probe_xdg_origin_in_downloads(path: &Path, downloads: &Path) -> bool {
-    if !is_regular_file(path) {
-        return false;
-    }
-    looks_like_completed_download(path, downloads)
-}
-
-fn looks_like_completed_download(path: &Path, downloads: &Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| {
-            !name.ends_with(".crdownload")
-                && !name.ends_with(".part")
-                && !name.ends_with(".download")
-                && path.parent().is_some_and(|parent| parent == downloads)
-        })
-}
-
-fn is_regular_file(path: &Path) -> bool {
-    std::fs::symlink_metadata(path)
-        .map(|metadata| metadata.file_type().is_file())
-        .unwrap_or(false)
-}
-
-fn downloads_dir() -> PathBuf {
+pub(super) fn downloads_dir() -> PathBuf {
     downloads_dir_from(
         std::env::var_os("XDG_DOWNLOAD_DIR").map(PathBuf::from),
         &crate::paths::config_home(),
@@ -201,12 +188,9 @@ mod tests {
         std::fs::write(&partial, b"partial").unwrap();
         std::fs::write(&nested_file, b"nested").unwrap();
 
-        assert!(should_probe_xdg_origin_in_downloads(&direct, &downloads));
-        assert!(!should_probe_xdg_origin_in_downloads(&partial, &downloads));
-        assert!(!should_probe_xdg_origin_in_downloads(
-            &nested_file,
-            &downloads
-        ));
-        assert!(!should_probe_xdg_origin_in_downloads(&nested, &downloads));
+        assert!(is_completed_download(&direct, &downloads));
+        assert!(!is_completed_download(&partial, &downloads));
+        assert!(!is_completed_download(&nested_file, &downloads));
+        assert!(!is_completed_download(&nested, &downloads));
     }
 }

@@ -177,10 +177,11 @@ impl ContentBackfill {
         let Some(unread) = &mut self.pass_unread else {
             return;
         };
-        unread.extend(paths.iter().map(|path| path.to_string_lossy().into_owned()));
-        if unread.len() > MAX_LISTED {
+        if unread.len() + paths.len() > MAX_LISTED {
             self.pass_unread = None;
+            return;
         }
+        unread.extend(paths.iter().map(|path| path.to_string_lossy().into_owned()));
     }
 
     fn cap_listed(&mut self) {
@@ -309,6 +310,12 @@ pub(super) fn run_content_backfill_batch(
     prune_orphans_after_deletion(content_index, writer, f, content_backfill)?;
 
     let batch = next_batch(content_backfill)?;
+    content::record_skipped_candidates(
+        content_index,
+        || open_content_writer(content_index, writer),
+        &batch.non_candidates,
+    )
+    .context("record policy-skipped entries")?;
     let reached = batch.files.len() + batch.deferred.len();
 
     let processed = if batch.files.is_empty() {
@@ -351,8 +358,7 @@ pub(super) fn run_content_backfill_batch(
     end_pass(writer, content_backfill)
 }
 
-/// The next files to read, with the cursor moved past them. Files the policy
-/// skips are recorded as such.
+/// The next files to read, with the cursor moved past them.
 fn next_batch(content_backfill: &mut ContentBackfill) -> Result<content::PendingContentBatch> {
     let cooldown = if content_backfill.bypass_cooldown {
         Duration::ZERO
@@ -394,8 +400,6 @@ fn next_batch(content_backfill: &mut ContentBackfill) -> Result<content::Pending
         .into_iter()
         .chain(batch.retry_in.map(|wait| Instant::now() + wait))
         .min();
-    content::record_skipped_candidates(&batch.non_candidates)
-        .context("record policy-skipped entries")?;
     Ok(batch)
 }
 

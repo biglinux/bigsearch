@@ -113,9 +113,7 @@ fn settle_departure(conn: &Connection, departure: &Departure) -> Result<()> {
 
 /// Whether nothing is at `path`. One that cannot be asked about is not vacant.
 fn is_vacant(path: &Path) -> bool {
-    use std::io::ErrorKind::{NotADirectory, NotFound};
-    std::fs::symlink_metadata(path)
-        .is_err_and(|error| matches!(error.kind(), NotFound | NotADirectory))
+    std::fs::symlink_metadata(path).is_err_and(|error| paths::is_absent(error.kind()))
 }
 
 /// Settle the record at `path`, unless it is newer than the departure: a file
@@ -183,7 +181,7 @@ mod tests {
                 other
                     .execute(
                         "INSERT INTO file_origin(path, kind, confidence, label, first_seen_at, updated_at)
-                         VALUES (?1, 'downloaded', 1, 'x', 0, 0)",
+                         VALUES (?1, 'web_download', 1, 'x', 0, 0)",
                         [gone.to_str()],
                     )
                     .unwrap();

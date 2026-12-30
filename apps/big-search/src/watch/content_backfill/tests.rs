@@ -1,13 +1,14 @@
 use super::*;
 use crate::catalogue::{self, NAME_NAMESPACE};
 use crate::index::fields;
-use crate::test_env::{EnvVarGuard, env_lock};
+use crate::test_env::{EnvVarGuard, env_lock, xdg_dirs_in};
 use std::path::{Path, PathBuf};
 
 fn backfill_env(base: &Path, batch: &str, cooldown_secs: &str) -> [EnvVarGuard; 5] {
+    let [data, config] = xdg_dirs_in(base);
     [
-        EnvVarGuard::set("XDG_DATA_HOME", base.join("data").to_str().unwrap()),
-        EnvVarGuard::set("XDG_CONFIG_HOME", base.join("config").to_str().unwrap()),
+        data,
+        config,
         EnvVarGuard::set("BIG_SEARCH_DAEMON_CONTENT_BATCH", batch),
         EnvVarGuard::set("BIG_SEARCH_CONTENT_COOLDOWN_SECS", cooldown_secs),
         EnvVarGuard::unset("BIG_SEARCH_NAMES_ONLY"),
@@ -281,6 +282,7 @@ fn too_many_unread_retries_whole_catalogue() {
     let mut backfill = ContentBackfill::new(Arc::default());
     let mut writer = None;
     assert!(!run_content_backfill_batch(&index, &mut writer, &f, &mut backfill).unwrap());
+    assert!(backfill.pass.is_some(), "one batch held every file");
     while backfill.pass.is_some() {
         assert!(!run_content_backfill_batch(&index, &mut writer, &f, &mut backfill).unwrap());
     }

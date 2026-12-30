@@ -50,6 +50,13 @@ impl Drop for EnvVarGuard {
     }
 }
 
+/// The program's data and configuration folders below `base`. Hold [`env_lock`] for as
+/// long as this is alive.
+pub fn xdg_dirs_in(base: &std::path::Path) -> [EnvVarGuard; 2] {
+    [("XDG_DATA_HOME", "data"), ("XDG_CONFIG_HOME", "config")]
+        .map(|(name, folder)| EnvVarGuard::set(name, base.join(folder).to_str().unwrap()))
+}
+
 /// Scripts standing in for the programs that read documents, first on `PATH` and with a
 /// time limit of 1 s for as long as this is alive. It holds [`env_lock`].
 pub struct FakePrograms {
