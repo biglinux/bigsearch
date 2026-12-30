@@ -244,10 +244,14 @@ No priority helps two threads that share one core, where a program lost 42 to
 works 80 % of the time on a calm machine and 50 % or 20 % as the disk, the
 memory or shared cores get busy, 20 % on battery, and rests 30 s when no core is
 free or memory is short. Work is counted in CPU time, since waiting for a busy
-CPU harms nobody. Disk pressure counts only while the disks move 64 KiB a second
-that the indexer did not read, because on a hard disk its own reads raise it. The
-limit is an amount and not a share, because a program that waits for small reads
-beside large ones moves few bytes.
+CPU harms nobody.
+
+The kernel's disk pressure is judged twice. Before each file, the indexer waits
+a moment under high pressure if the disks move 32 KiB a second that it did not
+read, since on a hard disk its own reads raise that pressure. After each batch,
+its own stall and the one other programs cause each have a limit, the others'
+lower. The 32 KiB are an amount and not a share, because a program that waits
+for small reads beside large ones moves few bytes.
 
 The idle I/O class counts only on a disk that the kernel schedules with BFQ, and
 the clock's ceiling only under the `schedutil` governor.
