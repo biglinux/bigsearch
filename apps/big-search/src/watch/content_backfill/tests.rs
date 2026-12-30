@@ -153,6 +153,25 @@ fn catalogue_pass_counts_files_ahead() {
 }
 
 #[test]
+fn only_quick_batches_grow() {
+    let _lock = env_lock();
+    let base = crate::test_env::scratch_dir("bs-backfill-fit");
+    let _env = backfill_env(&base, "250", "0");
+    let mut backfill = ContentBackfill::new(Arc::default());
+    let mut limit_after = |ahead, millis| {
+        backfill.pass_ahead = ahead;
+        backfill.fit_batch(Duration::from_millis(millis));
+        backfill.batch_limit
+    };
+    assert_eq!(limit_after(5000, 200), 500);
+    assert_eq!(limit_after(5000, 1500), 500);
+    assert_eq!(limit_after(5000, 200), 1000);
+    assert_eq!(limit_after(5000, 200), 1000);
+    assert_eq!(limit_after(5000, 2500), 250, "a slow batch");
+    assert_eq!(limit_after(1000, 200), 250, "a short pass");
+}
+
+#[test]
 fn early_deferral_keeps_pass_pending() {
     let _lock = env_lock();
     let base = crate::test_env::scratch_dir("bs-backfill-deferred");

@@ -226,6 +226,18 @@ impl ContentBackfill {
         self.is_pending = false;
     }
 
+    /// A long pass commits less often in larger batches, but a new name waits for the one
+    /// under way: they grow only while that takes less than a second.
+    fn fit_batch(&mut self, work: Duration) {
+        let least = content::daemon_batch_limit();
+        let most = least * 4;
+        if self.pass_ahead <= most || work > Duration::from_secs(2) {
+            self.batch_limit = least;
+        } else if work < Duration::from_secs(1) {
+            self.batch_limit = (self.batch_limit * 2).min(most);
+        }
+    }
+
     fn reset_pass(&mut self) -> Option<Pass> {
         self.cursor = None;
         self.bypass_cooldown = false;
@@ -336,6 +348,7 @@ pub(super) fn run_content_backfill_batch(
     };
     content_backfill.publish_unread();
     let work = started.elapsed();
+    content_backfill.fit_batch(work);
     // Mid-pass the writer stays open: closing it would wait for every merge the
     // pass has started.
     let pace = batch.has_more.then(|| crate::throttle::backfill_pace(work));
