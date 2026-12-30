@@ -12,7 +12,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::sync::{Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Paths a batch holds before they collapse into their folders: a recursive copy
 /// must not hold its whole tree in memory.
@@ -25,6 +25,9 @@ const MAX_HISTORY_EVENTS: usize = 16_384;
 /// Changed files one batch looks up the origin of; past it, none is.
 const MAX_ORIGIN_PATHS: usize = 256;
 const MAX_DEPARTURES: usize = 16_384;
+/// How long the writes to a file still open wait for its close or another event: a log
+/// or a download in progress would have its row written at every [`super::DEBOUNCE`].
+const OPEN_FILE_WAIT: Duration = Duration::from_secs(10);
 
 /// Filled by the inotify thread and taken whole by the watcher loop.
 pub(super) struct Heard {
@@ -38,6 +41,8 @@ pub(super) struct Heard {
 struct Waiting {
     /// `None` once taken: the next event wakes the loop again.
     batch: Option<WatchBatch>,
+    /// When `batch` is due, while all it heard is writes to files still open.
+    open_files_due: Option<Instant>,
     /// The cookie of the last rename whose source name was heard, until the pair
     /// is. A batch may be taken in between.
     renaming: Option<usize>,
@@ -53,7 +58,10 @@ impl Heard {
     }
 
     pub(super) fn hear(&self, watcher_result: notify::Result<notify::Event>) {
-        self.add(|batch, renaming| match watcher_result {
+        let still_open = watcher_result
+            .as_ref()
+            .is_ok_and(|event| matches!(event.kind, EventKind::Modify(ModifyKind::Data(_))));
+        self.add(still_open, |batch, renaming| match watcher_result {
             Ok(event) => batch.ingest(event, &self.roots, renaming),
             // A failed read of the kernel's queue loses what it held.
             Err(error) => {
@@ -65,29 +73,46 @@ impl Heard {
 
     /// The versions worker had no place for a file: have the catalogue offered again.
     pub(super) fn offer_history_again(&self) {
-        self.add(|batch, _| batch.history_overflow = true);
+        self.add(false, |batch, _| batch.history_overflow = true);
     }
 
-    fn add(&self, change: impl FnOnce(&mut WatchBatch, &mut Option<usize>)) {
-        let first = {
+    fn add(&self, still_open: bool, change: impl FnOnce(&mut WatchBatch, &mut Option<usize>)) {
+        let wakes = {
             let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
-            let Waiting { batch, renaming } = &mut *waiting;
+            let Waiting {
+                batch,
+                open_files_due,
+                renaming,
+            } = &mut *waiting;
             let first = batch.is_none();
             change(batch.get_or_insert_with(WatchBatch::new), renaming);
-            first
+            if still_open {
+                if first {
+                    *open_files_due = Some(Instant::now() + OPEN_FILE_WAIT);
+                }
+                first
+            } else {
+                first | open_files_due.take().is_some()
+            }
         };
-        if first {
+        if wakes {
             // Fails only once the loop is gone, and the process with it.
             let _ = self.wake.send(WatchMessage::Heard);
         }
     }
 
+    /// How long the batch may wait: `None` when it is empty or due at once.
+    pub(super) fn open_files_wait(&self) -> Option<Duration> {
+        let waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        waiting
+            .open_files_due
+            .map(|due| due.saturating_duration_since(Instant::now()))
+    }
+
     pub(super) fn take(&self) -> Option<WatchBatch> {
-        self.waiting
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .batch
-            .take()
+        let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        waiting.open_files_due = None;
+        waiting.batch.take()
     }
 }
 

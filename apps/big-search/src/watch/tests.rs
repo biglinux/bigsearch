@@ -169,6 +169,55 @@ fn parted_rename_told_by_pair() {
     }
 }
 
+/// A log or a download in progress is written many times a second.
+#[test]
+fn writes_wait_for_the_close() {
+    let (wake, woken) = std::sync::mpsc::channel();
+    let heard = Heard::new(vec![PathBuf::from("/d")], wake);
+    let event = |kind| notify::Event::new(kind).add_path(PathBuf::from("/d/app.log"));
+    let written = EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Any));
+    let closed = EventKind::Access(notify::event::AccessKind::Close(
+        notify::event::AccessMode::Write,
+    ));
+    for _ in 0..3 {
+        heard.hear(Ok(event(written)));
+    }
+    let wait = heard.open_files_wait().unwrap();
+    assert!(wait > DEBOUNCE * 4, "due in {wait:?}");
+    assert_eq!(woken.try_iter().count(), 1);
+
+    heard.hear(Ok(event(closed)));
+    heard.hear(Ok(event(written)));
+    assert_eq!(heard.open_files_wait(), None);
+    assert_eq!(woken.try_iter().count(), 1);
+    assert_eq!(heard.take().unwrap().paths.len(), 1);
+
+    heard.hear(Ok(event(written)));
+    assert!(heard.open_files_wait().is_some());
+}
+
+#[test]
+fn open_file_leaves_the_loop_asleep() {
+    let _lock = env_lock();
+    let base = scratch_dir("bs-watch-open-file");
+    let _xdg = xdg_dirs_in(&base);
+    let roots = [base.join("docs")];
+    let (mut watch_loop, tx, _history_rx) = stopping_loop(&base, &roots);
+    let written = EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Any));
+    let event = notify::Event::new(written).add_path(roots[0].join("app.log"));
+    watch_loop.heard.hear(Ok(event));
+    let stop = std::thread::spawn(move || {
+        std::thread::sleep(DEBOUNCE);
+        tx.send(WatchMessage::Stop(0)).unwrap();
+    });
+    assert!(matches!(
+        watch_loop.next_message().unwrap(),
+        WatchMessage::Stop(0)
+    ));
+    stop.join().unwrap();
+    assert!(watch_loop.heard.take().is_some());
+}
+
 fn history_told(batch: &WatchBatch) -> Vec<String> {
     batch
         .history_events

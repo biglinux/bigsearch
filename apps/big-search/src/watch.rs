@@ -412,6 +412,10 @@ impl WatchLoop<'_> {
     fn next_message(&mut self) -> Result<WatchMessage> {
         loop {
             self.settle_origins();
+            let open_files_wait = self.heard.open_files_wait();
+            if open_files_wait == Some(Duration::ZERO) {
+                return Ok(WatchMessage::Heard);
+            }
             // The versions pass also runs with no indexing left, or none before a
             // cooldown ends: a document must not wait for that to get its first version.
             let history_page = !self.history_pass_done && !self.status.is_paused();
@@ -429,12 +433,16 @@ impl WatchLoop<'_> {
             let settle_wait = self
                 .origin_departures
                 .wait()
+                .into_iter()
+                .chain(open_files_wait)
+                .min()
                 .filter(|wait| idle_wait.is_none_or(|idle_wait| *wait < idle_wait));
             let received = match settle_wait.or(idle_wait) {
                 Some(wait) => self.rx.recv_timeout(wait),
                 None => self.rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
             match received {
+                Ok(WatchMessage::Heard) if self.heard.open_files_wait().is_some() => {}
                 Ok(message) => return Ok(message),
                 Err(RecvTimeoutError::Disconnected) => {
                     anyhow::bail!("every sender of the watcher's messages is gone")
