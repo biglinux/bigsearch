@@ -453,6 +453,51 @@ fn moved_folder_brings_its_hidden_source() {
     assert!(settles(|| sandbox.name_hits("agenda") == 1));
 }
 
+/// The folder that holds the source is not there at the start.
+#[test]
+fn rescan_keeps_late_hidden_source() {
+    let sandbox = Sandbox::new("bs-hidden-source-late");
+    let project = sandbox.base.join("project");
+    let brought = sandbox.home.join("project");
+    let notes = brought.join(".config/notes");
+    std::fs::create_dir_all(project.join(".config/notes")).unwrap();
+    std::fs::write(project.join(".config/notes/minutes.md"), "x").unwrap();
+    sandbox.configure(&format!(
+        "[[source]]\npath = \"{}\"\n[[source]]\npath = \"{}\"\n",
+        sandbox.home.display(),
+        notes.display()
+    ));
+    let _daemon = sandbox.start();
+    sandbox.await_docs_watched();
+    std::fs::rename(&project, &brought).unwrap();
+    assert!(settles(|| sandbox.name_hits("minutes") == 1));
+
+    assert!(command_accepted(&sandbox.sock, "rescan"));
+    std::fs::write(sandbox.docs.join("marker"), "x").unwrap();
+    assert!(settles(|| sandbox.name_hits("marker") == 1));
+    assert_eq!(sandbox.name_hits("minutes"), 1);
+    std::fs::write(notes.join("agenda.md"), "x").unwrap();
+    assert!(settles(|| sandbox.name_hits("agenda") == 1));
+}
+
+#[test]
+fn empty_source_is_watched() {
+    let sandbox = Sandbox::new("bs-empty-source");
+    let scans = sandbox.base.join("scans");
+    std::fs::create_dir(&scans).unwrap();
+    sandbox.configure(&format!("[[source]]\npath = \"{}\"\n", scans.display()));
+    let _daemon = sandbox.start();
+    assert!(sandbox.await_idle());
+    std::fs::write(scans.join("receipt.txt"), "x").unwrap();
+    assert!(settles(|| query_paths(
+        &sandbox.sock,
+        "name",
+        "receipt",
+        &scans
+    )
+    .0 == 1));
+}
+
 /// Both renames fit in one batch, after which the folder reads as it was.
 #[test]
 fn folder_moved_back_is_watched() {

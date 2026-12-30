@@ -814,7 +814,15 @@ impl WatchLoop<'_> {
     ) -> Result<SystemTime> {
         let started = SystemTime::now();
         self.watches.walk_begins()?;
-        let roots = self.roots;
+        let mut roots = self.roots.to_vec();
+        for root in self.roots {
+            // One inside a folder moved in was not there at the start.
+            for source in crate::sources::configured().below(root) {
+                if !roots.contains(&source.path) && source.is_available() {
+                    roots.push(source.path.clone());
+                }
+            }
+        }
         let walked = self
             .watches
             .relist(roots.iter().map(PathBuf::as_path), |watches| {
@@ -822,7 +830,7 @@ impl WatchLoop<'_> {
                     active_index_writer(&mut self.writer),
                     &self.f,
                     &mut self.state,
-                    roots,
+                    &roots,
                     unrecorded,
                     &mut |dir| {
                         watches.watch(dir);

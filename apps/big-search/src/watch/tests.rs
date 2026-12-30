@@ -495,6 +495,39 @@ fn failed_index_passes_saves_on() {
     assert_eq!(kept, [during, after]);
 }
 
+/// A disk mounted on a source while the service was stopped brings its old times.
+#[test]
+fn start_reads_another_source_folder() {
+    let _lock = env_lock();
+    let base = scratch_dir("bs-watch-mounted-source");
+    let _xdg = xdg_dirs_in(&base);
+    let roots = [base.join("disk")];
+    let note = roots[0].join("note.txt");
+    std::fs::create_dir_all(&roots[0]).unwrap();
+    std::fs::write(&note, "x").unwrap();
+    let inode = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&roots[0]).unwrap());
+    let unchanged_since = SystemTime::now() + Duration::from_secs(60 * 60);
+    for (saved_inode, is_read) in [(inode, false), (inode + 1, true)] {
+        let (mut watch_loop, _tx, _history_rx) = stopping_loop(&base, &roots);
+        let catch_up = watch_initial_dirs(
+            &mut watch_loop.watches,
+            &roots,
+            StartDirs::Saved(vec![(roots[0].clone(), saved_inode)], unchanged_since),
+            SystemTime::now(),
+        );
+        catch_up_at_start(
+            &mut watch_loop.writer,
+            &watch_loop.f,
+            &mut watch_loop.watches,
+            &mut watch_loop.state,
+            &watch_loop.path_scope,
+            catch_up,
+        )
+        .unwrap();
+        assert_eq!(watch_loop.state.contains(&note).unwrap(), is_read);
+    }
+}
+
 /// Has the state database refuse every change of the run record.
 const FILL_DISK: &str = "
     CREATE TRIGGER full_for_insert BEFORE INSERT ON meta

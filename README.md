@@ -140,7 +140,8 @@ again.
 
 Without a `[[source]]` in that file, BigSearch indexes your home folder. Add
 one for each other disk or folder; one marked `removable` or `network` stays in
-the search while it is unplugged.
+the search while it is unplugged. For a folder created after the service started,
+run `systemctl --user restart big-search`.
 
 To leave out more folders, write them in `~/.config/big-search/ignore`, in
 gitignore syntax. A line starting with `!` brings back something BigSearch skips

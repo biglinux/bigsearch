@@ -174,7 +174,8 @@ impl<'a> ReconcilePass<'a> {
             )?;
             if !evicted {
                 // Somebody may put files in the folder left there.
-                watches.watch(path);
+                let subtree_outcome = self.walk_folder(watches, state, path)?;
+                self.outcome.absorb(subtree_outcome);
                 return Ok(());
             }
             self.outcome.removed();
@@ -197,19 +198,14 @@ impl<'a> ReconcilePass<'a> {
         if metadata.is_dir() && !own_pass {
             let subtree_outcome = self.walk_folder(watches, state, path)?;
             self.outcome.absorb(subtree_outcome);
-            if !self.forced {
-                // The rules that leave a hidden folder out also hide a source inside it.
-                for source in crate::sources::configured().below(path) {
-                    self.path(watches, state, &source.path)?;
-                }
-            }
         }
         Ok(())
     }
 
     /// Walk a new or moved-in folder. Each folder is watched before it is read, so an
     /// entry created during the walk is either read or reported. A forced walk unlists
-    /// the folders it does not reach.
+    /// the folders it does not reach. The sources inside are walked too, those in a hidden
+    /// folder included.
     fn walk_folder(
         &mut self,
         watches: &mut Watches,
@@ -223,8 +219,23 @@ impl<'a> ReconcilePass<'a> {
                 })
             });
         }
-        watches.watch(path);
-        scan::reconcile_subtree_inline(self.writer, self.f, state, self.scope, path, &mut |dir| {
+        let mut outcome = self.walk_whole(watches, state, path)?;
+        for source in crate::sources::configured().below(path) {
+            if !watches.dirs.contains(&source.path)? && source.is_available() {
+                outcome.absorb(self.walk_whole(watches, state, &source.path)?);
+            }
+        }
+        Ok(outcome)
+    }
+
+    fn walk_whole(
+        &self,
+        watches: &mut Watches,
+        state: &mut State,
+        folder: &Path,
+    ) -> Result<scan::ReconcileOutcome> {
+        watches.watch(folder);
+        scan::reconcile_subtree_inline(self.writer, self.f, state, self.scope, folder, &mut |dir| {
             watches.watch(dir);
         })
     }

@@ -27,10 +27,11 @@ impl Source {
         self.removable || self.network
     }
 
-    /// Whether its folder exists and is not empty. An unplugged disk or an unmounted
-    /// share reads as gone or empty, and its rows are kept.
+    /// Whether its folder can be read. An unplugged disk or an unmounted share may leave
+    /// its folder empty, and its rows are kept.
     pub(crate) fn is_available(&self) -> bool {
-        std::fs::read_dir(&self.path).is_ok_and(|mut entries| entries.next().is_some())
+        std::fs::read_dir(&self.path)
+            .is_ok_and(|mut entries| !self.retained_when_unavailable() || entries.next().is_some())
     }
 
     /// Whether files may change in it unseen by this machine: marked removable or

@@ -133,6 +133,8 @@ created in between is lost. Changes are judged by what exists: a present path is
 updated, a missing one leaves with everything below it. A batch past 16,384
 paths collapses into their folders, and past 256 folders, or when the kernel's
 queue overflows, every source is walked again.
+A source inside a hidden folder has no watch above it, so one moved away and back
+waits for `big-search rescan`.
 
 **Starting.** A start watches the folders saved by the last run and reads only
 those modified since that run began. It walks everything when no record vouches
