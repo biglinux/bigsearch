@@ -10,6 +10,7 @@
 //! every 500 ms, on a thread per index.
 use notify::event::{EventKind, ModifyKind, RenameMode};
 use notify::{Config, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
+use std::fs::TryLockError;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -36,6 +37,18 @@ impl Write for UnsyncedFile {
 impl TerminatingWrite for UnsyncedFile {
     fn terminate_ref(&mut self, _: AntiCallToken) -> std::io::Result<()> {
         self.0.flush()
+    }
+}
+
+/// Unlocks on drop. Closing the file is not enough: an extractor being started holds a
+/// copy of the descriptor until its `exec`, and the next writer would find the index busy.
+struct HeldLock(std::fs::File);
+
+impl Drop for HeldLock {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.unlock() {
+            log::warn!("index lock not released: {error}");
+        }
     }
 }
 
@@ -181,10 +194,23 @@ impl Directory for NoFsyncDirectory {
         Ok(())
     }
 
-    /// `MmapDirectory` locks with `flock`, which the service's single writer depends
-    /// on. The trait's default tests for the file's existence instead.
+    /// The same `flock` as `MmapDirectory`, reimplemented for how [`HeldLock`] ends it.
     fn acquire_lock(&self, lock: &Lock) -> Result<DirectoryLock, LockError> {
-        self.inner.acquire_lock(lock)
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.root.join(&lock.filepath))
+            .map_err(LockError::wrap_io_error)?;
+        if lock.is_blocking {
+            file.lock().map_err(LockError::wrap_io_error)?;
+        } else {
+            file.try_lock().map_err(|error| match error {
+                TryLockError::WouldBlock => LockError::LockBusy,
+                TryLockError::Error(error) => LockError::wrap_io_error(error),
+            })?;
+        }
+        Ok(DirectoryLock::from(Box::new(HeldLock(file))))
     }
 
     fn watch(&self, watch_callback: WatchCallback) -> tantivy::Result<WatchHandle> {
@@ -237,6 +263,35 @@ mod tests {
             leftovers.is_empty(),
             "temp files left behind: {leftovers:?}"
         );
+    }
+
+    /// The copy stands for the one a child process holds between `fork` and `exec`.
+    #[test]
+    fn copied_descriptor_frees_the_lock() {
+        use std::os::fd::BorrowedFd;
+        let dir = crate::test_env::scratch_dir("bs-nosync-lock");
+        let directory = NoFsyncDirectory::open(&dir).unwrap();
+        let writer = &*tantivy::directory::INDEX_WRITER_LOCK;
+        let held = directory.acquire_lock(writer).unwrap();
+        assert!(matches!(
+            directory.acquire_lock(writer),
+            Err(LockError::LockBusy)
+        ));
+
+        let lock_file = dir.join(&writer.filepath).canonicalize().unwrap();
+        let fd = std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .flatten()
+            .find(|entry| std::fs::read_link(entry.path()).is_ok_and(|target| target == lock_file))
+            .and_then(|entry| entry.file_name().to_str()?.parse().ok())
+            .unwrap();
+        // SAFETY: `held` keeps this descriptor open until the drop below.
+        let copy = unsafe { BorrowedFd::borrow_raw(fd) }
+            .try_clone_to_owned()
+            .unwrap();
+        drop(held);
+        assert!(directory.acquire_lock(writer).is_ok());
+        drop(copy);
     }
 
     /// A reload reads `meta.json`: a read counted as a commit would reload forever.
