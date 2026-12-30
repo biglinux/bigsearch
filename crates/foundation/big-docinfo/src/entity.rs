@@ -185,10 +185,10 @@ pub fn main_entity(text: &str, kind: Option<&str>) -> Option<String> {
         }
     }
     for line in lines.iter().take(HEADER_LINES) {
-        // Without its apostrophes "it's a" is not the "S.A." of a company.
+        // Joined, the end of "it's a" is not the "S.A." of a company.
         let named = || {
-            INSTITUTION.is_match(&norm(&line.replace(['\'', '’'], "")))
-                || MICROENTERPRISE.is_match(line)
+            let joined = line.to_lowercase().replace("'s", "s").replace("’s", "s");
+            INSTITUTION.is_match(&norm(&joined)) || MICROENTERPRISE.is_match(line)
         };
         if line.chars().count() <= 80 && named() {
             return Some(line.trim_matches([' ', '-', '—', ':']).to_owned());
@@ -669,6 +669,7 @@ mod tests {
             "Please let me know when you arrive.",
             "It's a long way home from here",
             "It’s a long way home from here",
+            "IT'S A LONG WAY HOME",
         ] {
             assert_eq!(main_entity(line, None), None, "{line}");
         }
@@ -676,6 +677,8 @@ mod tests {
             "Padaria do Zé ME",
             "Vinhos do Sul S.A.",
             "Oficina Souza Ltda",
+            "L'Association des parents",
+            "L’Association des parents",
         ] {
             assert_eq!(main_entity(company, None).as_deref(), Some(company));
         }
