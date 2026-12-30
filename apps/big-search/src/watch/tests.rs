@@ -492,6 +492,16 @@ fn unchanged_names_leave_the_merge() {
     std::fs::write(&named, "text").unwrap();
     apply_created(&mut watch_loop, &named);
     assert!(watch_loop.names.open.is_none() && !watch_loop.names.merging);
+
+    watch_loop.names.compact().unwrap();
+    assert!(watch_loop.names.open.is_some() && watch_loop.names.merging);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while watch_loop.names.open.is_some() {
+        assert!(Instant::now() < deadline, "the writer outlived its merge");
+        std::thread::sleep(Duration::from_millis(20));
+        watch_loop.names.compact().unwrap();
+    }
+    assert!(!watch_loop.names.merging);
 }
 
 /// An open writer holds threads and memory while nothing changes.

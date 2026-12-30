@@ -470,10 +470,8 @@ impl WatchLoop<'_> {
             // Nothing left to read: time to merge segments, unless on battery.
             Ok(true) if !crate::throttle::on_battery() => {
                 self.content_backfill.failures = 0;
-                let names = &mut self.names;
-                match compact_when_worth_it(&names.index, &mut names.open, "name") {
-                    Ok(started) => names.merging |= started,
-                    Err(e) => log::warn!("name index not compacted: {e:#}"),
+                if let Err(e) = self.names.compact() {
+                    log::warn!("name index not compacted: {e:#}");
                 }
                 let content_writer = &mut self.content_writer;
                 if let Err(e) =
@@ -864,7 +862,7 @@ impl WatchLoop<'_> {
                 .commit()
                 .context("commit incremental")?;
         }
-        // Closing the writer waits for its merge, which a batch without a new name does not need.
+        // Closing the writer waits for its merge: a batch without name changes leaves it open.
         if outcome.index_changed || !self.names.merging {
             close_index_writer(&mut self.names.open)?;
             self.names.merging = false;
@@ -889,7 +887,7 @@ impl WatchLoop<'_> {
 
 /// The name index and its writer, which is open from the first change to its commit because
 /// an open one holds three threads and a queue of 2.4 MB. One opened for a merge stays until
-/// the next change of a name.
+/// the index changes or a later pass finds the merge done.
 struct NameIndex {
     index: Index,
     open: Option<IndexWriter>,
@@ -908,6 +906,15 @@ impl From<Index> for NameIndex {
 }
 
 impl NameIndex {
+    fn compact(&mut self) -> Result<()> {
+        if compact_when_worth_it(&self.index, &mut self.open, "name")? {
+            self.merging = true;
+        } else if std::mem::take(&mut self.merging) {
+            close_index_writer(&mut self.open)?;
+        }
+        Ok(())
+    }
+
     fn writer(&mut self) -> Result<&mut IndexWriter> {
         open_index_writer(&self.index, &mut self.open)
     }
