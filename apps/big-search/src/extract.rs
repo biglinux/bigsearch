@@ -22,7 +22,7 @@ use html::{decode_entities, html_element};
 pub use mail::mail_text;
 pub use office::{office_text_from_reader, xml_text_lines};
 pub use rtf::rtf_text;
-use std::io::Read;
+use std::io::{Read, Seek as _};
 use std::path::Path;
 
 pub(crate) fn max_extract_bytes() -> usize {
@@ -72,7 +72,7 @@ enum Reader {
 }
 
 /// As far as poppler looks for a PDF's header.
-const OPENING_BYTES: u64 = 1024;
+const OPENING_BYTES: usize = 1024;
 
 impl Reader {
     fn of_ext(ext: &str) -> Option<Self> {
@@ -118,15 +118,17 @@ impl Reader {
 fn read_document<T>(
     path: &Path,
     ext: Option<&str>,
-    read: impl Fn(Reader) -> Option<T>,
+    read: impl Fn(Reader, &mut OpenedFile) -> Option<T>,
 ) -> Option<T> {
     let by_ext = match ext {
         Some(ext) => Some(Reader::of_ext(ext)?),
         None => None,
     };
-    let mut opening = Vec::new();
-    regular_file::open(path)?
-        .take(OPENING_BYTES)
+    let mut file = regular_file::open(path)?;
+    // Sized up front: an empty `Vec` costs several more reads for each file.
+    let mut opening = Vec::with_capacity(OPENING_BYTES);
+    file.by_ref()
+        .take(OPENING_BYTES as u64)
         .read_to_end(&mut opening)
         .ok()?;
     let declared = Reader::of_opening(&opening)
@@ -153,21 +155,27 @@ fn read_document<T>(
         (None, None | Some(Reader::Word)) => Reader::Text,
         (None, Some(by_ext)) => by_ext,
     };
-    read(reader).or_else(|| {
+    read(reader, &mut file).or_else(|| {
         let may_be_text =
             (declared.is_none() || by_ext == Some(Reader::Text)) && !looks_binary(&opening);
-        (may_be_text && reader != Reader::Text)
-            .then(|| read(Reader::Text))
-            .flatten()
+        if !may_be_text || reader == Reader::Text {
+            return None;
+        }
+        // Opened again: a program that found nothing may have lost the disk under it.
+        read(Reader::Text, &mut regular_file::open(path)?)
     })
 }
 
-/// The document's text and the title it declares.
-fn read_titled(path: &Path, reader: Reader) -> Option<(String, Option<String>)> {
+/// The document's text and the title it declares; `file` is `path`, open.
+fn read_titled(
+    path: &Path,
+    file: &mut OpenedFile,
+    reader: Reader,
+) -> Option<(String, Option<String>)> {
     match reader {
         Reader::Epub => epub::read_epub(path),
-        Reader::Mail => mail_text(&read_capped_bytes(path)?),
-        Reader::Rtf => rtf_text(&read_capped_bytes(path)?),
+        Reader::Mail => mail_text(&read_capped_bytes(file)?),
+        Reader::Rtf => rtf_text(&read_capped_bytes(file)?),
         Reader::Word if !exceeds_cap(path, office_max_input_bytes()) => {
             read_word(path).map(|text| (text, None))
         }
@@ -193,13 +201,14 @@ fn within_cap(mut text: String) -> Option<String> {
     (!text.trim().is_empty()).then_some(text)
 }
 
-/// Up to the extraction cap; `None` when the file is over the text input cap.
-fn read_capped_bytes(path: &Path) -> Option<Vec<u8>> {
-    let file = regular_file::open(path)?;
-    let size = text_input_size(&file)?;
+/// The file from its start up to the extraction cap; `None` when it is over the text
+/// input cap.
+fn read_capped_bytes(file: &mut OpenedFile) -> Option<Vec<u8>> {
+    let size = text_input_size(file)?;
     let cap = max_extract_bytes();
     // Sized up front, since growing the buffer copies it.
     let mut buf = Vec::with_capacity(size.min(cap as u64) as usize);
+    file.rewind().ok()?;
     file.take(cap as u64).read_to_end(&mut buf).ok()?;
     Some(buf)
 }
@@ -212,13 +221,13 @@ pub(crate) fn ext_of(path: &Path) -> Option<String> {
 /// The text of `path`; `None` when no reader takes its extension or it holds none.
 pub fn content(path: &Path) -> Option<String> {
     let ext = ext_of(path);
-    read_document(path, ext.as_deref(), |reader| match reader {
-        Reader::Text => read_text(path),
-        Reader::Html => read_text(path).map(|html| html_text(&html)),
+    read_document(path, ext.as_deref(), |reader, file| match reader {
+        Reader::Text => read_text(file),
+        Reader::Html => read_text(file).map(|html| html_text(&html)),
         Reader::Pdf => pdf::read(path),
         Reader::Office => office::read_office(path, ext.as_deref()?),
         Reader::Epub | Reader::Mail | Reader::Rtf | Reader::Word => {
-            read_titled(path, reader).map(|(text, _)| text)
+            read_titled(path, file, reader).map(|(text, _)| text)
         }
     })
 }
@@ -235,10 +244,10 @@ pub struct Described {
 /// closing pages only.
 pub fn described(path: &Path) -> Option<Described> {
     let ext = ext_of(path)?;
-    read_document(path, Some(&ext), |reader| {
+    read_document(path, Some(&ext), |reader, file| {
         let (text, declared_title, prominent) = match reader {
             Reader::Text => {
-                let text = read_text(path)?;
+                let text = read_text(file)?;
                 let headings = match ext.as_str() {
                     "md" | "markdown" => markdown_headings(&text),
                     _ => Vec::new(),
@@ -246,7 +255,7 @@ pub fn described(path: &Path) -> Option<Described> {
                 (text, None, headings)
             }
             Reader::Html => {
-                let html = read_text(path)?;
+                let html = read_text(file)?;
                 (
                     html_text(&html),
                     html_element(&html, "title"),
@@ -267,7 +276,7 @@ pub fn described(path: &Path) -> Option<Described> {
                 )
             }
             Reader::Epub | Reader::Mail | Reader::Rtf | Reader::Word => {
-                let (text, title) = read_titled(path, reader)?;
+                let (text, title) = read_titled(path, file, reader)?;
                 (text, title, Vec::new())
             }
         };
@@ -293,8 +302,8 @@ fn markdown_headings(text: &str) -> Vec<String> {
     level(1).chain(level(2)).collect()
 }
 
-fn read_text(path: &Path) -> Option<String> {
-    text_from_bytes(read_capped_bytes(path)?).map(|mut text| {
+fn read_text(file: &mut OpenedFile) -> Option<String> {
+    text_from_bytes(read_capped_bytes(file)?).map(|mut text| {
         text.truncate(text.floor_char_boundary(max_extract_bytes()));
         text
     })
