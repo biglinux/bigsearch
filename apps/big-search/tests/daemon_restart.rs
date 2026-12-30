@@ -834,6 +834,7 @@ fn unopenable_catalogue_keeps_names() {
 }
 
 #[test]
+#[cfg(debug_assertions)] // release builds ignore the shortened wait
 fn damaged_catalogue_rebuilds_names() {
     use std::os::unix::fs::FileExt;
     let sandbox = Sandbox::new("bs-restart-damaged");

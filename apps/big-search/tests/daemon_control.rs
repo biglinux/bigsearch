@@ -168,7 +168,8 @@ fn set_tags(file: &Path, arguments: &[&str]) -> bool {
         .args(arguments)
         .arg(file)
         .status()
-        .is_ok_and(|status| status.success())
+        .expect("setfattr is installed")
+        .success()
 }
 
 /// A tag shows in neither the size nor the time of the file.

@@ -82,7 +82,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends \
-            antiword btrfs-progs gettext libsqlite3-dev pkg-config poppler-utils shared-mime-info
+            antiword attr btrfs-progs gettext libsqlite3-dev pkg-config poppler-utils shared-mime-info
 
       - name: Mount a disk that shares blocks
         run: |

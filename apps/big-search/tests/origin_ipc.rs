@@ -50,6 +50,7 @@ fn register_created_then_query_origin() {
     std::fs::hard_link(&note, sandbox.base.join("elsewhere/twin.txt")).unwrap();
     let twin = sandbox.base.join("elsewhere/twin.txt");
     let reply = ask(&sandbox.sock, &path_cmd("origin", &twin));
+    assert_eq!(reply["kind"], "origin", "{reply}");
     assert_eq!(reply["origin"], serde_json::Value::Null, "{reply}");
     let reply = ask(&sandbox.sock, &path_cmd("origin", &climbing));
     assert_eq!(reply["code"], "outside_sources", "{reply}");
@@ -58,6 +59,9 @@ fn register_created_then_query_origin() {
     std::fs::write(&arrived, "another file").unwrap();
     let moved = serde_json::json!({"v": 2, "cmd": "register_move", "src": twin, "dst": arrived});
     assert_eq!(ask(&sandbox.sock, &moved)["kind"], "ok");
+    let reply = ask(&sandbox.sock, &path_cmd("origin", &arrived));
+    assert_eq!(reply["kind"], "origin", "{reply}");
+    assert_ne!(reply["origin"]["kind"], "app_created", "{reply}");
 
     let origin = format!(r#"{{"v":2,"cmd":"origin","path":"{}"}}"#, note_path);
     let origin_reply = send_daemon_request(&sandbox.sock, &origin);
