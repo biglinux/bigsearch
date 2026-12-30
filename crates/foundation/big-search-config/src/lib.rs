@@ -59,7 +59,8 @@ pub struct Defaults {
     pub names_only: bool,
     /// How much detail the content index keeps per word.
     pub content_index_mode: ContentIndexMode,
-    /// Most text kept per file, in MiB; 0 follows the memory the service may use.
+    /// Most text kept per file, in MiB, up to 128; 0 follows the memory the service may
+    /// use.
     pub extract_max_mb: u64,
     /// Largest plain-text file read, in MiB; 0 reads any size.
     pub text_max_mb: u64,
@@ -125,7 +126,8 @@ pub struct FileHistory {
     /// Keep earlier versions, where the filesystem supports it.
     pub enabled: bool,
     /// Most versions kept of a document, at most half of them for the last day. The
-    /// thinning by age usually keeps fewer.
+    /// thinning by age usually keeps fewer. Kept beyond it: the one before the last
+    /// save, the first ever and the undo of a restore.
     pub keep_versions: u32,
     /// Days a version is kept after a newer one replaced it.
     pub keep_days: u32,

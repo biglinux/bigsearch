@@ -109,10 +109,7 @@ fn at_key(
 
 /// Whether nothing is at `path`. A file that cannot be asked about is not gone.
 fn is_gone(path: &Path) -> bool {
-    match path.try_exists() {
-        Ok(exists) => !exists,
-        Err(error) => error.kind() == std::io::ErrorKind::NotADirectory,
-    }
+    std::fs::metadata(path).is_err_and(|error| crate::paths::is_absent(error.kind()))
 }
 
 /// Whether a folder on the way to `path` is a link, one leading nowhere

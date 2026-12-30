@@ -40,6 +40,40 @@ pub(super) fn prepare_store(objects: &Path) -> Result<()> {
     Ok(())
 }
 
+/// An error when `objects` holds copies and the database that says whose they are is
+/// gone. A new database would have the sweep remove every one of them.
+pub(super) fn refuse_lost_rows(db: &Path, objects: &Path) -> Result<()> {
+    let rows_exist = match std::fs::metadata(db) {
+        Ok(metadata) => metadata.len() > 0,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error).with_context(|| format!("read {}", db.display())),
+    };
+    anyhow::ensure!(
+        rows_exist
+            || !holds_copies(objects).with_context(|| format!("list {}", objects.display()))?,
+        "{} is missing or empty, and it says which document each copy in {} is of; \
+         move that folder away to start again",
+        db.display(),
+        objects.display()
+    );
+    Ok(())
+}
+
+/// Whether a shard of `objects` has a file: a shard stays when its last copy goes.
+fn holds_copies(objects: &Path) -> std::io::Result<bool> {
+    let shards = match std::fs::read_dir(objects) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        shards => shards?,
+    };
+    for shard in shards {
+        let shard = shard?;
+        if shard.file_type()?.is_dir() && std::fs::read_dir(shard.path())?.next().is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The columns of `files`. `fs`, `ino` and `born` are the document's identity
 /// (`super::identity`); `parked_from` is the key a parked row was taken from.
 const FILES_COLUMNS: &str = "(

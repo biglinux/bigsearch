@@ -80,8 +80,8 @@ Everything is in `~/.local/share/big-search`, mode 0700.
 | `index/` | one document per visible path: name grams, ancestor folders, extension, type, day | recreated, then every source is walked | recreated |
 | `content-index/` | the words of each document, no text | recreated, every document read again | recreated |
 | `state.sqlite` | path, time and size per file (`name`), what was read (`content`), the folders watched (`watch`) | set aside as `*.damaged`, then as above | opened as it is |
-| `history.sqlite`, `history/` | versions: their rows and the cloned files | versions stop, with the reason in the log | left untouched, versions off |
-| `origin.sqlite` | where files came from | origins stop, with the reason in the log | left untouched, origins off |
+| `history.sqlite`, `history/` | versions: their rows and the cloned files | versions stop, with the reason in the log; a missing database is made anew only when no clone is left | left untouched, versions off |
+| `origin.sqlite` | where files came from | made anew when missing; damaged, origins stop, with the reason in the log | left untouched, origins off |
 | `effective.ignore` | the built-in ignore rules and the user's | written at each start | written at each start |
 
 The first three are a cache of the filesystem. The next two are not: no walk
@@ -264,9 +264,9 @@ from the save that replaced a version: the text of a letter untouched for a year
 is its only way back once somebody saves over it.
 
 Together they use a twentieth of the disk, at most 10 GiB, and one document at
-most a tenth of that. They stop while the disk has less than 2 GiB free, or less
-than 10 times what they cost, and the oldest are dropped until free space is a
-quarter above that.
+most a tenth of that: past it only its three newest stay. They stop while the
+disk has less than 2 GiB free, or less than 10 times what they cost, and the
+oldest are dropped until free space is a quarter above that.
 
 A document's versions belong to a row keyed by its path, and the row follows the
 document only through what the watcher hears, in the order it hears it:

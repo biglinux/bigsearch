@@ -85,7 +85,7 @@ impl SharedHistory {
                 }
                 Err(_) => return Ok(SaveOutcome::NotKept),
             };
-            let refusal = self.lock().refusal(&metadata, reason);
+            let refusal = self.lock().refusal(&metadata);
             if let Some(why) = refusal {
                 return if before_restore {
                     Err(not_kept_error(why))
@@ -147,14 +147,7 @@ impl SharedHistory {
                 spelled.display(),
                 resolved.display()
             ),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                Ok(())
-            }
+            Err(error) if crate::paths::is_absent(error.kind()) => Ok(()),
             Err(error) => Err(error).with_context(|| format!("read {}", resolved.display())),
         }
     }

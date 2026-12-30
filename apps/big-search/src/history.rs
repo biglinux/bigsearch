@@ -46,13 +46,11 @@ use disk::{FileIdentity, born, disk_capacity};
 use eligibility::work_tree;
 use store::{
     Kept, file_id_for_path, first_stored, is_live_session, kept_at, object_name, open_store, park,
-    parked_from, prepare_store, rows_of_file,
+    parked_from, prepare_store, refuse_lost_rows, rows_of_file,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
-    /// The state a document was in before the service watched it.
-    Baseline,
     Saved,
     /// The state a restore is about to overwrite.
     BeforeRestore,
@@ -61,7 +59,6 @@ pub enum Reason {
 impl Reason {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Baseline => "baseline",
             Self::Saved => "saved",
             Self::BeforeRestore => "before_restore",
         }
@@ -69,7 +66,6 @@ impl Reason {
 
     fn parse(value: &str) -> Self {
         match value {
-            "baseline" => Self::Baseline,
             "before_restore" => Self::BeforeRestore,
             _ => Self::Saved,
         }
@@ -223,11 +219,11 @@ impl History {
         if is_live_session() {
             return disabled(Unavailable::LiveSession);
         }
-        if let Err(error) = prepare_store(&objects) {
-            log::warn!("file history disabled: {error:#}");
-            return disabled(Unavailable::StoreFailed);
-        }
-        let conn = match open_store(&crate::paths::history_db_path()) {
+        let db = crate::paths::history_db_path();
+        let opened = prepare_store(&objects)
+            .and_then(|()| refuse_lost_rows(&db, &objects))
+            .and_then(|()| open_store(&db));
+        let conn = match opened {
             Ok(conn) => conn,
             Err(error) => {
                 log::warn!("file history disabled: {error:#}");
@@ -318,6 +314,7 @@ impl History {
             Some(conn) => conn,
             None => {
                 let db = crate::paths::history_db_path();
+                refuse_lost_rows(&db, &self.objects)?;
                 if !db.exists() {
                     return Ok(());
                 }
@@ -406,16 +403,14 @@ impl History {
     }
 
     /// Why no version of this file can be kept now, whatever it holds.
-    fn refusal(&self, metadata: &std::fs::Metadata, reason: Reason) -> Option<&'static str> {
+    fn refusal(&self, metadata: &std::fs::Metadata) -> Option<&'static str> {
         if self.conn.is_none() {
             return Some("versions are turned off");
         }
         if self.unavailable_for(Some(metadata)).is_some() {
             return Some("this disk cannot share blocks");
         }
-        // A baseline shares the live file's blocks, so it is kept even when space
-        // is short.
-        (reason != Reason::Baseline && self.paused_for_space)
+        self.paused_for_space
             .then_some("the disk is short of space")
     }
 

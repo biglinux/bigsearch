@@ -349,7 +349,7 @@ pub struct FileVersion {
     pub saved_at: i64,
     /// Its size in bytes.
     pub size: u64,
-    /// `baseline`, `saved` or `before_restore`.
+    /// `saved`, or `before_restore` for the state a restore was about to overwrite.
     pub reason: String,
     /// The file this version can be read from. A client must not write to it.
     pub object: String,

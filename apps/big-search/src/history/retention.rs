@@ -23,8 +23,7 @@ const NOT_THE_NEWEST: &str = "v.id <> (SELECT id FROM versions
 impl History {
     /// Thin one document's versions by time, then by count: one per clock hour for the
     /// last day, one per day for the last week, then one per week. The hours take at most
-    /// half of the count, or a day of work would push out the days before it. The newest
-    /// version is the live file's: it counts, but leaves its hour to the one before it.
+    /// half of the count, or a day of work would push out the days before it.
     pub(super) fn prune_file(&self, file_id: i64, now: i64) -> Result<()> {
         let Some(conn) = &self.conn else {
             return Ok(());
@@ -50,10 +49,11 @@ impl History {
         let mut replaced_at = now;
 
         for (index, (id, saved_at, object, reason)) in rows.into_iter().enumerate() {
+            // The live file's: it counts, but leaves its hour to the one before it.
             let newest = index == 0;
+            let undoes_the_last_save = index == 1;
             // The oldest row is the only copy of what the person started from, so
-            // only age retires it. A document created while the service runs has
-            // a `Saved` row there, not a `Baseline`.
+            // only age retires it.
             let first_ever = index == oldest_index;
             // The restore dialog promises that this state can be put back.
             let is_the_undo = Reason::parse(&reason) == Reason::BeforeRestore;
@@ -72,7 +72,8 @@ impl History {
                 || (is_an_hour && kept_hours >= self.keep_versions.div_ceil(2));
             if newest
                 || (!too_old
-                    && (first_ever
+                    && (undoes_the_last_save
+                        || first_ever
                         || is_the_undo
                         || (!too_many && !seen_buckets.contains(&bucket))))
             {
@@ -374,7 +375,6 @@ mod tests {
     fn copy_before_last_save_kept() {
         let saves = ["10:00", "10:10", "10:20", "10:30"];
         let (_dir, mut store) = store_with_versions("bs-history-same-hour", &saves);
-        store.keep_versions = 10;
         let ten = 500_000 * 60 * 60;
         let conn = store.conn.as_ref().unwrap();
         for (minutes, object) in (0..).step_by(10).zip(saves) {
@@ -384,8 +384,12 @@ mod tests {
             )
             .unwrap();
         }
-        store.prune_file(1, ten + 30 * 60).unwrap();
-        assert_eq!(kept_objects(&store), ["10:00", "10:20", "10:30"]);
+        // However few are asked for.
+        for count in [10, 2, 1] {
+            store.keep_versions = count;
+            store.prune_file(1, ten + 30 * 60).unwrap();
+            assert_eq!(kept_objects(&store), ["10:00", "10:20", "10:30"], "{count}");
+        }
     }
 
     /// Five days in a row, saved from 09:00 to 17:00.
