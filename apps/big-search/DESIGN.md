@@ -110,7 +110,10 @@ Rules:
   file, so its event marks the content row stale and the content pass reads the
   file again. One made while the service is stopped or paused waits until the
   file is saved, or for `big-search rebuild`.
-- A content row without a document means "nothing to read there". Code that
+- A batch writes the row of each new document first, marked stale, then commits
+  the documents, then writes the real rows: a service killed in between leaves no
+  text that a deletion could not find.
+- Any other content row without a document means "nothing to read there". Code that
   drops a document's text must write the row, and code that empties the content
   index must first drop its rows.
 

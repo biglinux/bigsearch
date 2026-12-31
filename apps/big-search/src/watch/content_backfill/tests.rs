@@ -465,7 +465,7 @@ fn deletion_without_text_commits_nothing() {
     assert_eq!(index.load_metas().unwrap().opstamp, before);
 }
 
-/// A batch that failed after its commit left the document and no row.
+/// A power cut can lose the row of a committed document.
 #[test]
 fn document_without_a_row_is_dropped() {
     let _lock = env_lock();
@@ -533,8 +533,8 @@ fn rowless_document_outlasts_large_deletion() {
     );
 }
 
-/// A daemon killed between a batch's documents and its rows reads the files again, but
-/// one may be deleted before the pass reaches it.
+/// After a power cut lost a batch's rows its files are read again, but one may be deleted
+/// before the pass reaches it.
 #[test]
 fn deletion_ahead_of_repair_is_dropped() {
     let _lock = env_lock();

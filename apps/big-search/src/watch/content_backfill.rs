@@ -482,8 +482,8 @@ fn prune_listed(
         if orphans.len() > MAX_LISTED {
             return Ok(false);
         }
-        // Rows alone do not tell: a stop between a document's commit and its row leaves the
-        // document without one, and the row of a file with no text has no document.
+        // Rows alone do not tell: a power cut or an older release may have left a document
+        // without one, and the row of a file with no text has no document.
         for path in crate::index::indexed_tree(&searcher, f.path, path)? {
             if !names.contains(Path::new(&path))? {
                 documents.insert(path);

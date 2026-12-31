@@ -397,15 +397,21 @@ fn write_content_results(
     rx: mpsc::Receiver<ContentResult>,
     content_state: &mut catalogue::State,
 ) -> Result<u64> {
-    // The caller persists the rows after this commit: a row persisted first would mark
-    // as done a file that a crash leaves unindexed.
+    // A crash must leave no document without the row the prune finds it by, nor mark as
+    // done a file it leaves unindexed: a new document's row is persisted before the
+    // commit, marked stale, and the caller persists the real rows after it.
     let mut indexed = 0u64;
     let mut uncommitted = false;
+    let mut read = Vec::new();
     // The index as this call found it, opened for the first file without text.
     let mut found: Option<tantivy::Searcher> = None;
     for result in rx {
         if let Some(body) = result.body {
             upsert_with_body(writer, f, &result.path, &body)?;
+            if !content_state.contains(&result.path)? {
+                let (mtime, size) = STALE_CONTENT;
+                content_state.set(&result.path, mtime, size);
+            }
             indexed += 1;
             uncommitted = true;
         } else if !result.forbidden {
@@ -421,10 +427,14 @@ fn write_content_results(
             }
             writer.delete_term(term);
         }
-        content_state.set(&result.path, result.mtime, result.size);
+        read.push((result.path, result.mtime, result.size));
     }
     if uncommitted {
+        content_state.persist()?;
         writer.commit().context("commit content")?;
+    }
+    for (path, mtime, size) in read {
+        content_state.set(&path, mtime, size);
     }
     Ok(indexed)
 }

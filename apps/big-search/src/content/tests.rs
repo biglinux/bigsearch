@@ -135,6 +135,53 @@ fn unopenable_catalogue_sweeps_nothing() {
     assert_eq!(crate::index::document_count(&index.reader().unwrap()), 1);
 }
 
+/// The service may be killed around the commit, before the caller writes the real rows.
+#[test]
+fn unfinished_batch_leaves_no_lost_text() {
+    let _lock = env_lock();
+    let base = scratch_dir("lsearch-unfinished-batch");
+    let _xdg = xdg_dirs_in(&base);
+    let index = crate::index::open_content_or_create(&crate::paths::content_index_dir()).unwrap();
+    let fields = content_fields(&index).unwrap();
+    let path = base.join("a.txt");
+    let db_path = crate::paths::state_db_path();
+    let open_rows =
+        || catalogue::State::open(&db_path, crate::catalogue::CONTENT_NAMESPACE).unwrap();
+    let write = || {
+        let mut writer = crate::index::background_writer(&index).unwrap();
+        let (sent, results) = mpsc::sync_channel(1);
+        sent.send(ContentResult {
+            path: path.clone(),
+            mtime: 1,
+            size: 5,
+            body: Some("zebra".to_owned()),
+            forbidden: false,
+        })
+        .unwrap();
+        drop(sent);
+        write_content_results(&mut writer, &fields, results, &mut open_rows())
+    };
+    let documents = || crate::index::document_count(&index.reader().unwrap());
+
+    drop(open_rows());
+    let db = crate::sqlite::open_as_found(&db_path, Duration::from_secs(1)).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER full BEFORE INSERT ON file_state
+         BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+    )
+    .unwrap();
+    assert!(write().is_err());
+    assert_eq!(documents(), 0, "no text without its row");
+    db.execute_batch("DROP TRIGGER full").unwrap();
+
+    write().unwrap();
+    assert_eq!(documents(), 1);
+    let row = open_rows().recorded(&path).unwrap();
+    assert_eq!(row, Some(STALE_CONTENT), "read again");
+    assert_eq!(prune_orphaned_content(&index, 10).unwrap(), (1, false));
+    assert_eq!(documents(), 0);
+}
+
 #[test]
 fn clearing_state_rearms_unreferenced_sweep() {
     let _lock = env_lock();
@@ -452,7 +499,7 @@ fn few_descriptors_leave_files_busy() {
     assert_eq!(busy(), 0);
 }
 
-/// The service can stop between the commit of a document and its row.
+/// A power cut can lose the row of a committed document.
 #[test]
 fn emptied_file_without_row_stops_answering() {
     let _lock = env_lock();
