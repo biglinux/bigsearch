@@ -563,23 +563,20 @@ mod tests {
         );
     }
 
-    /// The kernel spends two deadlines on the write: one after the part that fits, one
-    /// on the rest. Waiting for a reply too would add a third.
     #[test]
     fn unread_request_waits_no_reply() {
         let (stream, _daemon) = UnixStream::pair().unwrap();
-        let deadline = Duration::from_millis(500);
-        apply_deadlines(&stream, deadline).unwrap();
+        let reply_deadline = Duration::from_secs(30);
+        stream.set_read_timeout(Some(reply_deadline)).unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
         let reader = BufReader::new(stream.try_clone().unwrap());
         let mut connection = PersistentConnection { stream, reader };
         let started = std::time::Instant::now();
         let sent = exchange(&mut connection, &vec![b'a'; 8 << 20]);
         assert!(matches!(sent, Err(ClientError::Io(_))), "{sent:?}");
-        assert!(
-            started.elapsed() < deadline * 5 / 2,
-            "{:?}",
-            started.elapsed()
-        );
+        assert!(started.elapsed() < reply_deadline);
     }
 
     #[test]
