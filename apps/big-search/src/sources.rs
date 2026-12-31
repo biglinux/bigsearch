@@ -57,32 +57,34 @@ impl Sources {
             config_file.sources.clone()
         };
 
-        let (mut configured, mut linked) = (Vec::new(), Vec::new());
-        for entry in raw {
-            let folder = crate::scan_roots::resolved(&entry.path);
-            for root in expand_source_configuration(entry, &config_file.defaults, default_follow) {
-                let source = resolve(root, &config_file.defaults);
-                if source.path == folder {
-                    configured.push(source);
-                } else {
-                    linked.push(source);
-                }
-            }
-        }
-        Self::merged(configured, linked)
+        Self::from_entries(raw, &config_file.defaults, |entry| {
+            expand_source_configuration(entry, &config_file.defaults, default_follow)
+        })
     }
 
-    /// A folder a link leads to is left out inside a `configured` one, which indexes it
-    /// under its own settings.
-    fn merged(configured: Vec<Source>, mut linked: Vec<Source>) -> Self {
-        let mut seen: HashSet<PathBuf> = HashSet::new();
-        linked.retain(|source| {
-            !configured
-                .iter()
-                .any(|folder| source.path.starts_with(&folder.path))
-        });
-        let mut list = configured;
-        list.append(&mut linked);
+    /// The configured folders, and those that `expand` finds through their links outside
+    /// all of them: what a configured folder asks for, or leaves out, holds in all of it.
+    fn from_entries(
+        entries: Vec<SourceConfiguration>,
+        defaults: &Defaults,
+        expand: impl Fn(SourceConfiguration) -> Vec<SourceConfiguration>,
+    ) -> Self {
+        let mut list: Vec<Source> = entries
+            .iter()
+            .map(|entry| resolve(entry.clone(), defaults))
+            .collect();
+        let linked: Vec<Source> = entries
+            .into_iter()
+            .flat_map(expand)
+            .map(|root| resolve(root, defaults))
+            .filter(|root| {
+                !list
+                    .iter()
+                    .any(|folder| root.path.starts_with(&folder.path))
+            })
+            .collect();
+        list.extend(linked);
+        let mut seen = HashSet::new();
         list.retain(|source| seen.insert(source.path.clone()));
         list.sort_by_key(|s| std::cmp::Reverse(s.path.as_os_str().len()));
         Self { list }
@@ -495,25 +497,47 @@ mod tests {
         }
     }
 
+    /// The unread folder links to its parent, which takes its place among its own roots.
     #[test]
     fn configured_folder_outranks_a_link() {
-        let sources = Sources::merged(
-            vec![src("/home/u", true), src("/data", false)],
-            vec![
-                src("/data", true),
-                src("/data/docs", true),
-                src("/other", true),
-            ],
+        let scratch = crate::test_env::scratch_dir("bs-sources-linked");
+        let base = std::fs::canonicalize(&scratch).unwrap();
+        let (home, data, other) = (base.join("home"), base.join("data"), base.join("other"));
+        let private = data.join("private");
+        let mut unread = SourceConfiguration::new(private.clone());
+        unread.content = Some(false);
+        let expand = |entry: SourceConfiguration| {
+            let roots = if entry.path == home {
+                vec![
+                    home.clone(),
+                    private.clone(),
+                    private.join("docs"),
+                    other.clone(),
+                ]
+            } else {
+                vec![data.clone()]
+            };
+            roots
+                .into_iter()
+                .map(|path| SourceConfiguration {
+                    path,
+                    ..entry.clone()
+                })
+                .collect()
+        };
+        let sources = Sources::from_entries(
+            vec![SourceConfiguration::new(home.clone()), unread],
+            &Defaults::default(),
+            expand,
         );
-        for (file, folder, read) in [
-            ("/home/u/a.txt", "/home/u", true),
-            ("/data/a.txt", "/data", false),
-            ("/data/docs/a.txt", "/data", false),
-            ("/other/a.txt", "/other", true),
+        for (folder, inside, read) in [
+            (&home, "a.txt", true),
+            (&private, "a.txt", false),
+            (&private, "docs/a.txt", false),
+            (&other, "a.txt", true),
         ] {
-            let source = sources.owner(Path::new(file)).unwrap();
-            assert_eq!(source.path, Path::new(folder), "{file}");
-            assert_eq!(source.content, read, "{file}");
+            let source = sources.owner(&folder.join(inside)).unwrap();
+            assert_eq!((&source.path, source.content), (folder, read), "{inside}");
         }
     }
 

@@ -125,7 +125,8 @@ an ignore file above it does not reach inside. The ignore files of one folder,
 those above it included, count up to 256 KiB together. The `src/` and `pkg/`
 folders beside a `PKGBUILD` are left out unless a rule brings them back. The
 walk follows no symlink; with `follow_symlinks`, a link at the top of a source
-becomes a source of its own if `symlink_policy` admits its target.
+becomes a source of its own if `symlink_policy` admits its target and no
+configured source holds it: what that source leaves out stays out.
 
 **Watching.** Every visible folder has an inotify watch, at about 1 KB of
 kernel memory each. A new folder is watched first and read after, so nothing
