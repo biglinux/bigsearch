@@ -1,6 +1,7 @@
 //! Bytes to text when the file does not say its encoding, or says one older than
 //! Unicode. Of those only Windows-1252 is read: it holds ISO 8859-1 and the letters of
 //! Western Europe.
+use std::string::FromUtf8Error;
 
 /// Bytes 0x80 to 0x9F, which ISO 8859-1 leaves to controls.
 const FROM_0X80: [char; 32] = [
@@ -35,11 +36,19 @@ pub(super) fn utf16(bytes: &[u8]) -> Option<String> {
 pub(super) fn undeclared(bytes: Vec<u8>) -> String {
     match String::from_utf8(bytes) {
         Ok(text) => text,
+        Err(error) if ends_inside_a_character(&error) => error.into_utf8_lossy(),
         Err(error) if reads_as_western(error.as_bytes()) => {
             error.as_bytes().iter().copied().map(windows_1252).collect()
         }
         Err(error) => error.into_utf8_lossy(),
     }
+}
+
+/// Whether the text is UTF-8 up to its last character, which a size limit cut. Only an
+/// earlier character outside ASCII tells it from a Windows-1252 text ending in a letter.
+fn ends_inside_a_character(error: &FromUtf8Error) -> bool {
+    let error_at = error.utf8_error();
+    error_at.error_len().is_none() && !error.as_bytes()[..error_at.valid_up_to()].is_ascii()
 }
 
 /// Whether text that is not UTF-8 looks like a language of Western Europe, whose accented

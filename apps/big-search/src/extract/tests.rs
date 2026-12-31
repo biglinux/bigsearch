@@ -191,6 +191,7 @@ fn old_encodings_of_plain_text() {
             b"Jos\xc3\xa9 Ant\xc3\xb4nio gest\xc3",
             "José Antônio gest\u{fffd}",
         ),
+        (b"caf\xc3\xa9 com p\xc3", "café com p\u{fffd}"),
     ] {
         assert_eq!(read(bytes), text);
     }
