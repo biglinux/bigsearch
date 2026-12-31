@@ -45,14 +45,16 @@ pub(super) fn run_capped(
     let (bytes, was_cut) = read.ok()?;
     let status = status.ok()?;
     // A failure may be a damaged document, a limit or a failing disk: `regular_file`
-    // notes the disk's error when the file is opened and read here. Past a limit, which
-    // ends the program by a signal, reading it could wait on the same stalled disk.
+    // notes the disk's error when the file is opened and read here.
     if !was_cut
         && !status.success()
         && let Some(document) = regular_file::open(path)
-        && status.code().is_some()
     {
-        let _ = io::copy(&mut document.take(MAX_REREAD_BYTES), &mut io::sink());
+        // A limit ends the program by a signal, without a code: reading the file could
+        // then wait on the same stalled disk.
+        if status.code().is_some() {
+            let _ = io::copy(&mut document.take(MAX_REREAD_BYTES), &mut io::sink());
+        }
     }
     if bytes.is_empty() && !was_cut && !status.success() {
         return None;
