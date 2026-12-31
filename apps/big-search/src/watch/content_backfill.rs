@@ -428,9 +428,13 @@ fn prune_orphans_after_deletion(
         return Ok(());
     }
     if !content_backfill.gone.is_empty() {
-        content_backfill.deletion_seen |=
-            !prune_listed(content_index, writer, f, content_backfill)?;
-        content_backfill.gone.clear();
+        if prune_listed(content_index, writer, f, content_backfill)? {
+            content_backfill.gone.clear();
+        } else {
+            // The comparison below drops only documents with a row, so the list stays
+            // for the next pass to find the others.
+            content_backfill.deletion_seen = true;
+        }
     }
     // This costs a scan of every content row.
     if content_backfill.take_deletion_seen() {

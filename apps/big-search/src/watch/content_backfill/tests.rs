@@ -494,6 +494,45 @@ fn document_without_a_row_is_dropped() {
     assert_eq!(content_hits(&index, "vanished"), 0);
 }
 
+/// More rows than a listed prune takes leave first, by the comparison of all rows.
+#[test]
+fn rowless_document_outlasts_large_deletion() {
+    let _lock = env_lock();
+    let base = crate::test_env::scratch_dir("bs-backfill-gone-many");
+    let _env = backfill_env(&base, "250", "0");
+    let gone = base.join("gone.md");
+    std::fs::write(&gone, b"vanished body").unwrap();
+    catalogue_files(std::slice::from_ref(&gone));
+    let index = crate::index::open_content_or_create(&crate::paths::content_index_dir()).unwrap();
+    let f = crate::index::content_fields(&index).unwrap();
+    let mut backfill = ContentBackfill::new(Arc::default());
+    let mut writer = None;
+    run_until_done(&index, &mut writer, &f, &mut backfill);
+    let folder = base.join("folder");
+    let mut names = name_state();
+    let mut rows =
+        catalogue::State::open(&crate::paths::state_db_path(), CONTENT_NAMESPACE).unwrap();
+    rows.remove(&gone);
+    for n in 0..=MAX_LISTED {
+        rows.set(&folder.join(format!("{n}.txt")), 1, 1);
+    }
+    rows.persist().unwrap();
+
+    std::fs::remove_file(&gone).unwrap();
+    names.remove(&gone);
+    names.persist().unwrap();
+    backfill.note_changes(names.take_changes());
+    backfill.gone.insert(folder.to_str().unwrap().to_owned());
+    run_until_done(&index, &mut writer, &f, &mut backfill);
+
+    assert_eq!(content_hits(&index, "vanished"), 0);
+    assert!(
+        rows.tree_missing_from(NAME_NAMESPACE, folder.to_str().unwrap(), 1)
+            .unwrap()
+            .is_empty()
+    );
+}
+
 /// A daemon killed between a batch's documents and its rows reads the files again, but
 /// one may be deleted before the pass reaches it.
 #[test]
