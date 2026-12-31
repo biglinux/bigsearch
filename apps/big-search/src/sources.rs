@@ -57,17 +57,33 @@ impl Sources {
             config_file.sources.clone()
         };
 
-        let mut list: Vec<Source> = Vec::new();
-        let mut seen: HashSet<PathBuf> = HashSet::new();
-        for source in raw
-            .into_iter()
-            .flat_map(|s| expand_source_configuration(s, &config_file.defaults, default_follow))
-            .map(|s| resolve(s, &config_file.defaults))
-        {
-            if seen.insert(source.path.clone()) {
-                list.push(source);
+        let (mut configured, mut linked) = (Vec::new(), Vec::new());
+        for entry in raw {
+            let folder = crate::scan_roots::resolved(&entry.path);
+            for root in expand_source_configuration(entry, &config_file.defaults, default_follow) {
+                let source = resolve(root, &config_file.defaults);
+                if source.path == folder {
+                    configured.push(source);
+                } else {
+                    linked.push(source);
+                }
             }
         }
+        Self::merged(configured, linked)
+    }
+
+    /// A folder a link leads to is left out inside a `configured` one, which indexes it
+    /// under its own settings.
+    fn merged(configured: Vec<Source>, mut linked: Vec<Source>) -> Self {
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        linked.retain(|source| {
+            !configured
+                .iter()
+                .any(|folder| source.path.starts_with(&folder.path))
+        });
+        let mut list = configured;
+        list.append(&mut linked);
+        list.retain(|source| seen.insert(source.path.clone()));
         list.sort_by_key(|s| std::cmp::Reverse(s.path.as_os_str().len()));
         Self { list }
     }
@@ -476,6 +492,28 @@ mod tests {
                 key,
                 "{asked}"
             );
+        }
+    }
+
+    #[test]
+    fn configured_folder_outranks_a_link() {
+        let sources = Sources::merged(
+            vec![src("/home/u", true), src("/data", false)],
+            vec![
+                src("/data", true),
+                src("/data/docs", true),
+                src("/other", true),
+            ],
+        );
+        for (file, folder, read) in [
+            ("/home/u/a.txt", "/home/u", true),
+            ("/data/a.txt", "/data", false),
+            ("/data/docs/a.txt", "/data", false),
+            ("/other/a.txt", "/other", true),
+        ] {
+            let source = sources.owner(Path::new(file)).unwrap();
+            assert_eq!(source.path, Path::new(folder), "{file}");
+            assert_eq!(source.content, read, "{file}");
         }
     }
 
