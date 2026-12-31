@@ -363,11 +363,11 @@ mv "$disk" "$disk.away"
         let _xdg = xdg_dirs_in(&base);
         let document = base.join("disk/a.pdf");
         std::fs::create_dir(base.join("disk")).unwrap();
-        std::fs::write(&document, "%PDF first").unwrap();
+        std::fs::write(&document, "%PDF-1.7 first").unwrap();
         let index = crate::index::open_content_or_create(&base.join("idx")).unwrap();
         assert_eq!(index_files(&index, vec![document.clone()]).unwrap(), 1);
 
-        std::fs::write(&document, "%PDF second, longer").unwrap();
+        std::fs::write(&document, "%PDF-1.7 second, longer").unwrap();
         let (mtime, size) = catalogue::meta(&document).unwrap();
         std::fs::write(base.join("disk.pulled"), "").unwrap();
         let read = index_files(&index, vec![document.clone()]).unwrap();
