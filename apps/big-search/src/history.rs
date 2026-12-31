@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 mod departures;
 mod disk;
@@ -37,7 +37,7 @@ mod worker;
 pub(crate) use disk::{Refusal, identity};
 pub(crate) use eligibility::may_be_a_document;
 pub use missing::check_kept_paths;
-pub use shared_history::SharedHistory;
+pub use shared_history::{SharedHistory, VersionBatch};
 pub use worker::{HistoryEvent, run_worker};
 
 use crate::epoch::{epoch_nanos, now_secs};
@@ -78,7 +78,8 @@ pub enum SaveOutcome {
     Kept,
     /// It earns no version, or the filesystem refused the copy.
     NotKept,
-    /// Another program holds the file: a later try may keep it.
+    /// Another program holds the file, or the version could not be recorded: a later
+    /// try may keep it.
     Busy,
 }
 
@@ -119,6 +120,12 @@ struct VersionToCopy {
     /// Compared with the time of a restore during the copy.
     judged_at: Instant,
     saved_at: i64,
+}
+
+struct Recorded {
+    outcome: SaveOutcome,
+    /// The row whose older versions are due for thinning.
+    thin: Option<i64>,
 }
 
 /// Delete a copy. The error keeps its row, so a later forget can try again.
@@ -184,7 +191,7 @@ pub struct History {
     /// kept there: an editor may delete the original before it saves.
     gone: HashMap<i64, Departure>,
     restored: HashMap<i64, Instant>,
-    /// The row each copy under way was judged for, by the copy's name. A forget
+    /// The row each copy not recorded yet was judged for, by the copy's name. A forget
     /// that erases the row removes the entry, since SQLite may reuse its id.
     copying: HashMap<String, i64>,
 }
@@ -457,8 +464,9 @@ impl History {
         version: VersionToCopy,
         copied: std::result::Result<(), Refusal>,
     ) -> Result<SaveOutcome> {
-        let judged_for = self.copying.remove(&version.name);
+        let before_restore = version.reason == Reason::BeforeRestore;
         if let Err(refusal) = copied {
+            self.discard_copy(&version);
             let (outcome, why) = match refusal {
                 Refusal::Busy => (SaveOutcome::Busy, "it is busy, try again later"),
                 Refusal::Store(_) | Refusal::Device | Refusal::File | Refusal::OutOfSpace => {
@@ -466,63 +474,129 @@ impl History {
                 }
             };
             self.note_refusal(&version.metadata, refusal);
-            return if version.reason == Reason::BeforeRestore {
+            return if before_restore {
                 Err(not_kept_error(why))
             } else {
                 Ok(outcome)
             };
         }
-        let recorded = match judged_for {
-            Some(judged_for) => self.record_copy(&version, judged_for),
-            None => Ok(false),
-        };
-        if !matches!(recorded, Ok(true)) {
-            // No row leads to the copy, so no forget would reach it.
-            let _ = std::fs::remove_file(&version.object);
+        let mut copies = vec![version];
+        let recorded = self.record_copies(&mut copies);
+        for unrecorded in &copies {
+            self.discard_copy(unrecorded);
         }
-        if recorded? {
-            Ok(SaveOutcome::Kept)
-        } else if version.reason == Reason::BeforeRestore {
-            Err(not_kept_error(
+        let outcome = recorded?.remove(0)?;
+        if before_restore && outcome != SaveOutcome::Kept {
+            return Err(not_kept_error(
                 "its versions were forgotten during the copy",
-            ))
-        } else {
-            Ok(SaveOutcome::NotKept)
+            ));
         }
+        Ok(outcome)
     }
 
-    /// Record a copy under the row its path has now, if that is the row it was
-    /// `judged_for` or records the copied file: during the copy a restore may have
-    /// put a newer file in the row, or another document may have taken the path.
-    fn record_copy(&mut self, version: &VersionToCopy, judged_for: i64) -> Result<bool> {
+    /// No row leads to the copy, so no forget would reach it.
+    fn discard_copy(&mut self, version: &VersionToCopy) {
+        self.copying.remove(&version.name);
+        let _ = std::fs::remove_file(&version.object);
+    }
+
+    /// Record `copies` in one transaction, because a version alone writes about three
+    /// pages to the log and the next one changes them again. A copy that gets no row
+    /// is removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the transaction fails, and then `copies` still holds
+    /// them all, unrecorded.
+    fn record_copies(
+        &mut self,
+        copies: &mut Vec<VersionToCopy>,
+    ) -> Result<Vec<Result<SaveOutcome>>> {
+        let recorded = self.commit_copies(copies)?;
+        let copies = std::mem::take(copies);
+        for (version, recorded) in copies.iter().zip(&recorded) {
+            if matches!(recorded, Ok(recorded) if recorded.outcome == SaveOutcome::Kept) {
+                self.copying.remove(&version.name);
+                self.budget_unchecked = true;
+            } else {
+                self.discard_copy(version);
+            }
+        }
+        // Once the rows are committed, because this deletes files, and before the lock
+        // is free, because a restore may be about to read one of them.
+        for (version, recorded) in copies.iter().zip(&recorded) {
+            if let Ok(Recorded {
+                thin: Some(file_id),
+                ..
+            }) = recorded
+                && let Err(error) = self.prune_file(*file_id, now_secs())
+            {
+                log::warn!(
+                    "kept a version of {}, but could not thin its older ones: {error:#}",
+                    version.path.display()
+                );
+                // Each try deletes a file first and may wait for a locked database:
+                // the next save thins the others.
+                break;
+            }
+        }
+        Ok(recorded
+            .into_iter()
+            .map(|recorded| recorded.map(|recorded| recorded.outcome))
+            .collect())
+    }
+
+    fn commit_copies(&self, copies: &[VersionToCopy]) -> Result<Vec<Result<Recorded>>> {
         let conn = self.conn.as_ref().expect("checked by the caller");
+        // The write lock first: SQLite refuses to write after a read that another
+        // process has written over since.
+        let transaction = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        let mut recorded = Vec::with_capacity(copies.len());
+        for version in copies {
+            match self.record_copy(version) {
+                // SQLite rolled everything back by itself, as on a full disk. Any
+                // other error undoes its own statement alone.
+                Err(error) if transaction.is_autocommit() => return Err(error),
+                row => recorded.push(row),
+            }
+        }
+        transaction.commit()?;
+        Ok(recorded)
+    }
+
+    /// Record a copy under the row its path has now, if that is the row it was judged
+    /// for or records the copied file: during the copy a restore may have put a
+    /// newer file in the row, or another document may have taken the path.
+    fn record_copy(&self, version: &VersionToCopy) -> Result<Recorded> {
+        let conn = self.conn.as_ref().expect("checked by the caller");
+        let nowhere = Recorded {
+            outcome: SaveOutcome::NotKept,
+            thin: None,
+        };
+        let Some(&judged_for) = self.copying.get(&version.name) else {
+            return Ok(nowhere);
+        };
         let Some(file_id) = kept_at(conn, &version.path)?
             .filter(|kept| kept.id == judged_for || kept.records(&version.metadata))
             .map(|kept| kept.id)
         else {
-            return Ok(false);
+            return Ok(nowhere);
         };
         let before_restore = version.reason == Reason::BeforeRestore;
         let overtaken = !before_restore && self.restored_since(file_id, version.judged_at);
         if overtaken && self.matches_newest_version(file_id, &version.metadata)? {
-            return Ok(false);
+            return Ok(nowhere);
         }
         // The undo of that restore holds a later state: the copy is dated before.
         let saved_at = version.saved_at - i64::from(overtaken);
         self.record_version(file_id, version, saved_at)?;
-        self.budget_unchecked = true;
-        // A restore is about to read one of the older versions: the next save
-        // thins them.
-        if !before_restore
-            && !overtaken
-            && let Err(error) = self.prune_file(file_id, now_secs())
-        {
-            log::warn!(
-                "kept a version of {}, but could not thin its older ones: {error:#}",
-                version.path.display()
-            );
-        }
-        Ok(true)
+        // A restore is about to read one of the older versions: the next save thins
+        // them.
+        let thin = !before_restore && !overtaken;
+        Ok(Recorded {
+            outcome: SaveOutcome::Kept,
+            thin: thin.then_some(file_id),
+        })
     }
 
     fn mark_newest_as_the_undo(&self, file_id: i64) -> Result<()> {

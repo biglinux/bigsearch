@@ -3,8 +3,8 @@
 //!
 //! [`run_worker`] holds each changed document in [`Pending`] until it has been
 //! quiet, saves its version, and between saves keeps the store inside its budget
-//! and gives space back. It takes the store's lock per step, so a request over
-//! the socket never waits behind a batch.
+//! and gives space back. It copies documents without the store's lock, so a
+//! request over the socket never waits for a copy.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,7 +14,7 @@ use anyhow::Result;
 use super::disk::{disk_capacity, low_disk_threshold, recovered_disk_target, shortfall};
 use super::missing::check_kept_paths;
 use super::pending::{Due, Pending, QUIET_PERIOD};
-use super::{Reason, SaveOutcome, SharedHistory};
+use super::{SaveOutcome, SharedHistory, VersionBatch};
 
 pub enum HistoryEvent {
     Changed(PathBuf),
@@ -42,12 +42,12 @@ const BACKLOG_PAUSE: std::time::Duration = std::time::Duration::from_millis(400)
 /// it: one fragmented document can cost more to clone than ten small ones.
 const WORK_BUDGET: std::time::Duration = std::time::Duration::from_millis(200);
 
-/// Versions dropped per hold of the store's lock: a request over the socket
-/// waits for one batch of this idle-priority thread at most.
-const DROP_BATCH: usize = 16;
+/// Documents recorded, or versions dropped for room, per hold of the store's lock: a
+/// request over the socket waits for one batch of this idle-priority thread at most.
+const STORE_BATCH: usize = 16;
 
 fn drop_in_batches(history: &SharedHistory, versions: &[(i64, String)]) -> Result<()> {
-    for batch in versions.chunks(DROP_BATCH) {
+    for batch in versions.chunks(STORE_BATCH) {
         history.lock().drop_versions(batch)?;
     }
     Ok(())
@@ -174,8 +174,8 @@ pub fn run_worker(
 }
 
 /// Run one step of the worker. A panic costs that step alone: the store's lock
-/// outlives it ([`SharedHistory::lock`]), and a document leaves [`Pending`]
-/// before its save begins, so it is not tried again.
+/// outlives it ([`SharedHistory::lock`]), and the documents of its batch have
+/// left [`Pending`], so those not recorded yet are not tried again.
 fn run_step(step: impl FnOnce()) {
     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(step)).is_err() {
         log::error!("a step of the versions worker panicked; the worker carries on");
@@ -269,22 +269,33 @@ fn save_versions(
     let mut again = Vec::new();
     let until = std::time::Instant::now() + WORK_BUDGET;
     while std::time::Instant::now() < until {
-        let Some(document) = documents.next() else {
-            break;
-        };
-        if document.has_left() {
-            again.push(document);
-            continue;
-        }
-        let path = &document.path;
-        match history.save_version(path, Reason::Saved) {
-            Ok(SaveOutcome::Kept) => {
-                log::debug!("kept a version of {}", path.display());
-                kept_any = true;
+        let mut batch = VersionBatch::new(history);
+        let mut copied = Vec::new();
+        while copied.len() < STORE_BATCH && std::time::Instant::now() < until {
+            let Some(document) = documents.next() else {
+                break;
+            };
+            if document.has_left() {
+                again.push(document);
+                continue;
             }
-            Ok(SaveOutcome::NotKept) => {}
-            Ok(SaveOutcome::Busy) => again.push(document),
-            Err(error) => log::warn!("no version of {}: {error:#}", path.display()),
+            match batch.copy(&document.path) {
+                Ok(None) => copied.push(document),
+                Ok(Some(SaveOutcome::Busy)) => again.push(document),
+                Ok(Some(_)) => {}
+                Err(error) => log::warn!("no version of {}: {error:#}", document.path.display()),
+            }
+        }
+        if copied.is_empty() {
+            break;
+        }
+        for (document, outcome) in copied.into_iter().zip(batch.record()) {
+            match outcome {
+                Ok(SaveOutcome::Kept) => kept_any = true,
+                Ok(SaveOutcome::NotKept) => {}
+                Ok(SaveOutcome::Busy) => again.push(document),
+                Err(error) => log::warn!("no version of {}: {error:#}", document.path.display()),
+            }
         }
     }
     (kept_any, again)
@@ -314,6 +325,7 @@ fn sweep_missing(history: &SharedHistory) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::history::Reason;
     use crate::history::pending::tests::{due_paths, end_wait};
     use crate::history::store::open_store;
     use crate::history::tests::store_with;

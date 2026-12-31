@@ -29,6 +29,9 @@ use big_search::history::{
 )]
 mod test_env;
 
+#[path = "history_store/batches.rs"]
+mod batches;
+
 /// A home inside the build folder: `/tmp` is usually tmpfs, which shares no blocks.
 /// Its path holds no hidden folder, or the documents would be out of scope.
 fn scratch_home() -> test_env::scratch::ScratchDir {
@@ -78,6 +81,13 @@ fn versions_survive_replacing_saves() {
     leased_document_kept_once_released(&history, &home);
     due_save_follows_its_folder(&history, &home);
     due_save_waits_for_rename(&history, &home);
+    batches::refused_version_spares_its_batch(&history, &home);
+    batches::unrecorded_batch_leaves_no_copy(&history, &home);
+    batches::forget_during_a_batch(&history, &home);
+    batches::restore_during_a_batch(&history, &home);
+    batches::locked_store_refuses_the_batch(&history, &home);
+    batches::failed_thinning_stops(&history, &home);
+    batches::refused_undo_says_why(&history, &home);
 }
 
 /// The service started again: it checks the paths it keeps before it hears anything.

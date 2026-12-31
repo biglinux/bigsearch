@@ -101,7 +101,7 @@ impl Pending {
     pub(super) fn retry(&mut self, document: Due) {
         let Some(retries) = document.retries.checked_sub(1) else {
             log::warn!(
-                "no version of {}: it stayed busy or away",
+                "no version of {} after {BUSY_RETRIES} more tries",
                 document.path.display()
             );
             return;

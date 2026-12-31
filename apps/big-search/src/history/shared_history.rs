@@ -17,14 +17,29 @@ use anyhow::{Context, Result};
 use super::disk::{FileIdentity, clone_file, identity};
 use super::eligibility::eligible_metadata;
 use super::missing::is_below_link;
-use super::store::BEHIND_LINK;
-use super::{History, Reason, SaveOutcome, Version, not_kept_error, state_of};
+use super::store::{BEHIND_LINK, Kept};
+use super::{History, Reason, SaveOutcome, Version, VersionToCopy, not_kept_error, state_of};
 
 /// The one versions store of the process. Whether this disk can share blocks
 /// and whether space ran out are learned by writing a version, so a second
 /// store would know neither.
 #[derive(Clone)]
 pub struct SharedHistory(pub(super) Arc<Mutex<History>>);
+
+/// A document as the filesystem showed it while the store's lock was free.
+struct Judged {
+    /// The row at its path, read before the filesystem was asked.
+    kept: Option<Kept>,
+    metadata: std::fs::Metadata,
+    file: FileIdentity,
+}
+
+/// Why no version of a document can be kept now.
+enum Refused {
+    /// The file earns none.
+    File(&'static str),
+    Store(&'static str),
+}
 
 impl SharedHistory {
     pub fn new(history: History) -> Self {
@@ -66,62 +81,73 @@ impl SharedHistory {
     ///
     /// # Errors
     ///
-    /// Returns an error when the versions database or store cannot be written,
-    /// and before a restore when the current state exists but cannot be kept.
+    /// Returns an error when the versions database or store cannot be written, unless
+    /// a save's copy waits for another try ([`SaveOutcome::Busy`]), and before a
+    /// restore when the current state exists but cannot be kept.
     pub fn save_version(&self, path: &Path, reason: Reason) -> Result<SaveOutcome> {
-        let before_restore = reason == Reason::BeforeRestore;
-        // A restore keeps its undo whatever the settings say: this store already
-        // holds the version being put back.
-        let git = self.lock().git;
-        if !before_restore && git.keeps_history_of(path) {
-            return Ok(SaveOutcome::NotKept);
+        if reason == Reason::BeforeRestore {
+            return self.save_undo(path);
         }
-        loop {
-            let kept = self.lock().row_at(path)?;
-            let metadata = match eligible_metadata(path) {
-                Ok(metadata) => metadata,
-                Err(why) if before_restore && holds_something(path) => {
-                    return Err(not_kept_error(why));
-                }
-                Err(_) => return Ok(SaveOutcome::NotKept),
-            };
-            let refusal = self.lock().refusal(&metadata);
-            if let Some(why) = refusal {
-                return if before_restore {
-                    Err(not_kept_error(why))
-                } else {
-                    Ok(SaveOutcome::NotKept)
-                };
-            }
-            let file =
-                identity(path, &metadata).with_context(|| format!("read {}", path.display()))?;
+        let mut batch = VersionBatch::new(self);
+        match batch.copy(path)? {
+            Some(outcome) => Ok(outcome),
+            None => batch.record().remove(0),
+        }
+    }
 
+    /// A restore keeps its undo whatever the settings say about git: this store
+    /// already holds the version being put back.
+    fn save_undo(&self, path: &Path) -> Result<SaveOutcome> {
+        loop {
+            let judged = match self.judge(path)? {
+                Ok(judged) => judged,
+                Err(Refused::File(_)) if !holds_something(path) => return Ok(SaveOutcome::NotKept),
+                Err(Refused::File(why) | Refused::Store(why)) => return Err(not_kept_error(why)),
+            };
+            let metadata = judged.metadata.clone();
             let mut store = self.lock();
-            if store.row_at(path)? != kept {
+            if store.row_at(path)? != judged.kept {
                 continue;
             }
-            let Some(version) =
-                store.prepare_version(path, kept, metadata.clone(), file, reason)?
+            let Some(version) = store.prepare_version(
+                path,
+                judged.kept,
+                judged.metadata,
+                judged.file,
+                Reason::BeforeRestore,
+            )?
             else {
                 drop(store);
-                return if before_restore && changed_since(path, &metadata) {
+                return if changed_since(path, &metadata) {
                     Err(not_kept_error("it was saved again meanwhile"))
                 } else {
                     Ok(SaveOutcome::NotKept)
                 };
             };
-            if before_restore {
-                // Under the lock: the worker's sweep at a start deletes objects
-                // without a row, which this undo is until it is recorded.
-                let copied = clone_file(path, &version.metadata, &version.object);
-                return store.finish_version(version, copied);
-            }
-            // At idle priority the copy can wait a long time, and a file manager's
-            // request must not wait with it.
-            drop(store);
+            // Under the lock: the worker's sweep at a start deletes objects
+            // without a row, which this undo is until it is recorded.
             let copied = clone_file(path, &version.metadata, &version.object);
-            return self.lock().finish_version(version, copied);
+            return store.finish_version(version, copied);
         }
+    }
+
+    /// What `path` holds beside the row it has, or why no version of it can be kept.
+    fn judge(&self, path: &Path) -> Result<std::result::Result<Judged, Refused>> {
+        let kept = self.lock().row_at(path)?;
+        let metadata = match eligible_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(why) => return Ok(Err(Refused::File(why))),
+        };
+        let refusal = self.lock().refusal(&metadata);
+        if let Some(why) = refusal {
+            return Ok(Err(Refused::Store(why)));
+        }
+        let file = identity(path, &metadata).with_context(|| format!("read {}", path.display()))?;
+        Ok(Ok(Judged {
+            kept,
+            metadata,
+            file,
+        }))
     }
 
     /// Refuse a restore through `spelled`, which leads to `resolved` now, when the
@@ -219,6 +245,108 @@ impl SharedHistory {
                 store.gone.remove(&kept.id);
                 return store.settle_row(&kept, file);
             }
+        }
+    }
+}
+
+/// Saved documents copied one by one, whose versions are recorded together. The
+/// finished copies not recorded are removed when it is dropped, also by a panic.
+pub struct VersionBatch<'store> {
+    history: &'store SharedHistory,
+    copies: Vec<VersionToCopy>,
+}
+
+impl<'store> VersionBatch<'store> {
+    pub fn new(history: &'store SharedHistory) -> Self {
+        Self {
+            history,
+            copies: Vec::new(),
+        }
+    }
+
+    /// Copy the state `path` is in now, or say why [`Self::record`] has nothing to
+    /// record for it. A batch takes each path once: a second copy of the same state
+    /// would become a second version.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the document cannot be read, or the versions database
+    /// cannot be read or written.
+    pub fn copy(&mut self, path: &Path) -> Result<Option<SaveOutcome>> {
+        let git = self.history.lock().git;
+        if git.keeps_history_of(path) {
+            return Ok(Some(SaveOutcome::NotKept));
+        }
+        loop {
+            let Ok(judged) = self.history.judge(path)? else {
+                return Ok(Some(SaveOutcome::NotKept));
+            };
+            let mut store = self.history.lock();
+            if store.row_at(path)? != judged.kept {
+                continue;
+            }
+            let Some(version) = store.prepare_version(
+                path,
+                judged.kept,
+                judged.metadata,
+                judged.file,
+                Reason::Saved,
+            )?
+            else {
+                return Ok(Some(SaveOutcome::NotKept));
+            };
+            // At idle priority the copy can wait a long time, and a file manager's
+            // request must not wait with it.
+            drop(store);
+            let copied = clone_file(path, &version.metadata, &version.object);
+            if copied.is_ok() {
+                self.copies.push(version);
+                return Ok(None);
+            }
+            return self
+                .history
+                .lock()
+                .finish_version(version, copied)
+                .map(Some);
+        }
+    }
+
+    /// Record the copies, with one outcome for each in the order they were made. When
+    /// the versions database cannot be written, each is [`SaveOutcome::Busy`], or
+    /// [`SaveOutcome::NotKept`] if its document was forgotten meanwhile.
+    pub fn record(mut self) -> Vec<Result<SaveOutcome>> {
+        if self.copies.is_empty() {
+            return Vec::new();
+        }
+        let mut store = self.history.lock();
+        store
+            .record_copies(&mut self.copies)
+            .unwrap_or_else(|error| {
+                log::warn!("could not record {} versions: {error:#}", self.copies.len());
+                self.copies
+                    .drain(..)
+                    .map(|version| {
+                        let forgotten = !store.copying.contains_key(&version.name);
+                        store.discard_copy(&version);
+                        Ok(if forgotten {
+                            SaveOutcome::NotKept
+                        } else {
+                            SaveOutcome::Busy
+                        })
+                    })
+                    .collect()
+            })
+    }
+}
+
+impl Drop for VersionBatch<'_> {
+    fn drop(&mut self) {
+        if self.copies.is_empty() {
+            return;
+        }
+        let mut store = self.history.lock();
+        for version in &self.copies {
+            store.discard_copy(version);
         }
     }
 }
