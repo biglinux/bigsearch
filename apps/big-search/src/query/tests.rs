@@ -727,5 +727,9 @@ fn long_query_ends_at_a_word() {
     );
     let one_word = "á".repeat(300);
     assert_eq!(searched_words(&one_word), "á".repeat(MAX_QUERY_CHARS));
+    assert_eq!(
+        searched_words(&format!(" {one_word}")),
+        "á".repeat(MAX_QUERY_CHARS)
+    );
     assert_eq!(searched_words("nota fiscal"), "nota fiscal");
 }

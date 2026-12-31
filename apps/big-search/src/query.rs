@@ -63,6 +63,7 @@ fn catalogue_page(
 /// The part of `q` that is searched for: whole words within [`MAX_QUERY_CHARS`], since
 /// a word cut in two would be found nowhere. A single longer word is cut.
 fn searched_words(q: &str) -> &str {
+    let q = q.trim_start();
     let Some((end, next)) = q.char_indices().nth(MAX_QUERY_CHARS) else {
         return q;
     };
