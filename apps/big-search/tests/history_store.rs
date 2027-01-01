@@ -86,6 +86,7 @@ fn versions_survive_replacing_saves() {
     batches::forget_during_a_batch(&history, &home);
     batches::restore_during_a_batch(&history, &home);
     batches::locked_store_refuses_the_batch(&history, &home);
+    batches::worker_tries_unrecorded_again(&history, &home);
     batches::failed_thinning_stops(&history, &home);
     batches::refused_undo_says_why(&history, &home);
 }

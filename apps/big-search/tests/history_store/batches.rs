@@ -1,12 +1,16 @@
-//! Versions recorded together, with something happening between a copy and its record.
+//! Versions recorded together, when a record is refused or the document changes before it.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use big_search::history::{Reason, SaveOutcome, SharedHistory, VersionBatch};
+use big_search::history::{HistoryEvent, Reason, SaveOutcome, SharedHistory, VersionBatch};
 use rusqlite::Connection;
 
-use super::{heard_save, is_kept, listed_objects, write_by_replacing};
+use super::{heard_save, is_kept, listed_objects, wait_until, with_worker, write_by_replacing};
+
+/// The store undoes the whole transaction, as on a full disk.
+const ROLL_BACK_RECORDS: &str = "CREATE TRIGGER refuse BEFORE INSERT ON versions
+    BEGIN SELECT RAISE(ROLLBACK, 'disk failure'); END";
 
 /// The copies in the store, by their path under `objects`.
 fn stored_copies(home: &Path) -> Vec<PathBuf> {
@@ -169,6 +173,42 @@ pub(super) fn locked_store_refuses_the_batch(history: &SharedHistory, home: &Pat
     assert!(paths.iter().all(|path| heard_save(history, path)));
 }
 
+/// More documents than one batch takes.
+pub(super) fn worker_tries_unrecorded_again(history: &SharedHistory, home: &Path) {
+    let documents: Vec<PathBuf> = (0..18)
+        .map(|n| home.join(format!("Documentos/pendente-{n}.odt")))
+        .collect();
+    let before = stored_copies(home);
+    let store = store_of(home);
+    store
+        .execute_batch(ROLL_BACK_RECORDS)
+        .expect("refuse versions");
+    let prepared = || {
+        let count = "SELECT count(*) FROM files WHERE current_path LIKE '%/pendente-%'";
+        let rows = store.query_row(count, [], |row| row.get::<_, i64>(0));
+        rows.expect("count")
+    };
+    with_worker(history, |events| {
+        for document in &documents {
+            std::fs::write(document, "pendente").expect("write");
+            events
+                .send(HistoryEvent::Changed(document.clone()))
+                .expect("the worker listens");
+        }
+        wait_until("the first tries", || {
+            prepared() == 18 && stored_copies(home) == before
+        });
+        assert!(!documents.iter().any(|document| is_kept(history, document)));
+        store
+            .execute_batch("DROP TRIGGER refuse")
+            .expect("accept versions again");
+        wait_until("the versions", || {
+            documents.iter().all(|document| is_kept(history, document))
+        });
+    });
+    assert_eq!(stored_copies(home).len(), before.len() + documents.len());
+}
+
 /// Thinning deletes a file before its row, so a store that refuses one row would
 /// refuse the others too.
 pub(super) fn failed_thinning_stops(history: &SharedHistory, home: &Path) {
@@ -207,10 +247,7 @@ pub(super) fn refused_undo_says_why(history: &SharedHistory, home: &Path) {
     let before = stored_copies(home);
     let store = store_of(home);
     store
-        .execute_batch(
-            "CREATE TRIGGER refuse BEFORE INSERT ON versions
-             BEGIN SELECT RAISE(ROLLBACK, 'disk failure'); END",
-        )
+        .execute_batch(ROLL_BACK_RECORDS)
         .expect("refuse versions");
     let refused = history
         .save_version(&document, Reason::BeforeRestore)

@@ -12,9 +12,10 @@ use crate::paths;
 /// Quiet time before a version is written, so the repeated writes of an autosave
 /// make one.
 pub(super) const QUIET_PERIOD: std::time::Duration = std::time::Duration::from_secs(3);
-/// Further tries for a document found busy or gone unheard, a quiet period
-/// apart. Together they last a minute, past the 45 seconds a program may keep a
-/// lease the kernel asks back (`/proc/sys/fs/lease-break-time`).
+/// Further tries for a document found busy or gone unheard, or whose version could
+/// not be recorded, a quiet period apart. Together they last a minute, past the 45
+/// seconds a program may keep a lease the kernel asks back
+/// (`/proc/sys/fs/lease-break-time`).
 const BUSY_RETRIES: u32 = 20;
 
 pub(super) struct Due {

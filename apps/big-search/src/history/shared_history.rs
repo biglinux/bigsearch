@@ -82,8 +82,8 @@ impl SharedHistory {
     /// # Errors
     ///
     /// Returns an error when the versions database or store cannot be written, unless
-    /// a save's copy waits for another try ([`SaveOutcome::Busy`]), and before a
-    /// restore when the current state exists but cannot be kept.
+    /// only the record of a save failed ([`SaveOutcome::Busy`]), and before a restore
+    /// when the current state exists but cannot be kept.
     pub fn save_version(&self, path: &Path, reason: Reason) -> Result<SaveOutcome> {
         if reason == Reason::BeforeRestore {
             return self.save_undo(path);
@@ -313,7 +313,8 @@ impl<'store> VersionBatch<'store> {
 
     /// Record the copies, with one outcome for each in the order they were made. When
     /// the versions database cannot be written, each is [`SaveOutcome::Busy`], or
-    /// [`SaveOutcome::NotKept`] if its document was forgotten meanwhile.
+    /// [`SaveOutcome::NotKept`] if its document was forgotten meanwhile. An error is
+    /// the refusal of that version alone.
     pub fn record(mut self) -> Vec<Result<SaveOutcome>> {
         if self.copies.is_empty() {
             return Vec::new();

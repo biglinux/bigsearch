@@ -93,7 +93,8 @@ impl History {
     }
 }
 
-/// What the folder of copies and the rows do not share. A copy under way is in neither.
+/// What the folder of copies and the rows do not share. A copy not
+/// recorded yet is in neither.
 struct Unmatched {
     objects: Vec<(String, std::fs::Metadata)>,
     rows: HashSet<String>,
