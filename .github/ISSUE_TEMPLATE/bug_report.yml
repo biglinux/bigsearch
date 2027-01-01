@@ -13,9 +13,9 @@ body:
     id: environment
     attributes:
       label: Environment
-      description: BigSearch version or commit, distribution, filesystem of the indexed folders, and RAM.
+      description: The output of `big-search --version`, distribution, filesystem of the indexed folders, and RAM.
       placeholder: |
-        big-search 0.1.0 (commit abc1234)
+        big-search 26.12.30
         BigLinux 2026-09, Btrfs, 4 GB RAM
     validations:
       required: true

@@ -1,11 +1,12 @@
 //! Who a document belongs to, and its title.
 //!
-//! The entity comes from the first evidence found, in this order: a labeled
-//! party ("Razão social:", "Paciente:", "Contratante:"…), an e-mail sender
-//! ("De: Nome <…>"), a first-person declaration ("Eu, Fulana de Tal,"), the name
-//! heading a résumé, and finally an institution named in the header lines.
-//! The title is the e-mail subject, or the first line that names a kind of
-//! document ("CONTRATO DE LOCAÇÃO RESIDENCIAL").
+//! The entity is the first evidence found, in this order: a labeled party ("Razão
+//! social:", "Paciente:") or an e-mail sender, a first-person declaration ("Eu, Fulana
+//! de Tal,"), the name heading a résumé, an institution named in the header lines.
+//!
+//! The title is the e-mail subject, else the first line that names a kind of document
+//! ("CONTRATO DE LOCAÇÃO RESIDENCIAL"), else the largest type that reads as a title,
+//! else the heading.
 
 use std::sync::LazyLock;
 
@@ -47,13 +48,16 @@ static PERSON_NAME: LazyLock<Regex> = LazyLock::new(|| {
 static INSTITUTION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         concat!(
-            r"\b(prefeitura|camara|secretaria|ministerio|universidade|instituto|associacao|condominio|fundacao|tribunal|governo|companhia|cooperativa|banco|hospital|escola|agencia|conselho|assembleia|ltda|s a|eireli|me",
+            r"\b(prefeitura|camara|secretaria|ministerio|universidade|instituto|associacao|condominio|fundacao|tribunal|governo|companhia|cooperativa|banco|hospital|escola|agencia|conselho|assembleia|ltda|s a|eireli",
             r"|ayuntamiento|municipalidad|universidad|asociacion|gobierno|compania|escuela|consejo|junta|diputacion|s l",
             r"|city of|county|department|ministry|university|institute|association|foundation|court|government|company|bank|school|agency|council|inc|llc|ltd|corp|corporation)\b"
         ),
     )
     .expect("valid")
 });
+/// The suffix of a Brazilian microenterprise ("Padaria do Zé ME"), which only its
+/// capitals tell from the pronoun of "let me know".
+static MICROENTERPRISE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bME\b").expect("valid"));
 static SUBJECT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^(?:assunto|asunto|subject):\s*(.+)").expect("valid"));
 
@@ -66,11 +70,8 @@ const FALLBACK_TITLE_LINES: usize = 8;
 const OPENING_LINES: usize = 30;
 /// How much of the text must bear out a declared title: its first page or so.
 const DECLARED_TITLE_CHARS: usize = 8_000;
-/// Up to three words and a colon open a field rather than a title ("CPF:179…",
-/// "Local de pagamento: …"; "Compressão zstd em Btrfs: impacto…" is a title).
-/// A sentence that ends inside or at the end of the line is running text
-/// ("…ao todo. Alguém lembrou…", "…disseram na época."); "S.A." at the end is
-/// still a name.
+/// A sentence that ends inside or at the end of the line is running text ("…disseram na
+/// época."); "S.A." at the end is still a name.
 static TWO_SENTENCES: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[.!?] [A-ZÀ-Ý]|[a-zà-ÿ]\.$").expect("valid"));
 /// A reference to a journal issue: "2021; 66:e025", "2018 mar;39(2):134",
@@ -91,14 +92,14 @@ static COPYRIGHT: LazyLock<Regex> = LazyLock::new(|| {
 /// ("2.1 O que são diretórios" heads a chapter file and stays a title.)
 static SECTION_NUMBER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?:[A-Z]\d?|[IVX]+)\s*[-–.)]\s").expect("valid"));
-/// An author's affiliation: "From the Department of Laboratory Medicine…".
 static AFFILIATION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(?:from the )?(?:department|division) of\b|^(?:departamento|divis[aã]o) de\b")
         .expect("valid")
 });
 /// A filing or billing code ("6730–02–P", "1–13–25"): number, dash, number, dash.
 static CODE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d+[-–]\d+[-–]\w").expect("valid"));
-/// A label of up to three words and its value: "Nome: Maria", "Médico :JOANA".
+/// A label of up to three words and its value: "Nome: Maria", "Médico :JOANA";
+/// "Compressão zstd em Btrfs: impacto…" is a title.
 static FIELD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(\S+\s+){0,2}\S+\s*:\s*\S").expect("valid"));
 /// The opening of a letterhead, normalized: "GOVERNO DO DISTRITO FEDERAL",
@@ -111,10 +112,9 @@ static LETTERHEAD: LazyLock<Regex> = LazyLock::new(|| {
     ))
     .expect("valid")
 });
-/// The type of article a journal prints above its title, in the original or
-/// translated: "Original Article", "Relatório especial", "Carta al editor".
-/// Alone on its line, or glued to the next word by the extraction
-/// ("revisãoAcesso aberto").
+/// The type of article a journal prints above its title, in the original or translated
+/// ("Original Article", "Relatório especial"): alone on its line, or glued to the next
+/// word by the extraction ("revisãoAcesso aberto").
 static ARTICLE_TYPE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)^(?:(?:original|regular|review|research|special|accepted|supplement) article",
@@ -142,7 +142,6 @@ static ARTICLE_TYPE: LazyLock<Regex> = LazyLock::new(|| {
     ))
     .expect("valid")
 });
-/// Whether `line` is the type of article a journal prints above its title.
 pub(crate) fn is_article_type(line: &str) -> bool {
     ARTICLE_TYPE.is_match(line)
 }
@@ -158,22 +157,15 @@ static TRANSLATION_BANNER: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid")
 });
 
-/// Only the opening of a document is read for its entity and title.
 const HEAD_CHARS: usize = 20_000;
 
 pub fn main_entity(text: &str, kind: Option<&str>) -> Option<String> {
     let text = first_chars(text, HEAD_CHARS);
     let lines = content_lines(text);
     for line in lines.iter().take(PARTY_LINES) {
-        if let Some(c) = COMPANY_NAME.captures(line) {
-            return Some(c[1].trim_matches([' ', '.', ',', ';']).to_owned());
-        }
-        if let Some(c) = PARTY.captures(line) {
-            let name = first_chars(&c[1], 81); // at most 80 after the capital
-            return Some(name.trim_matches([' ', '.', ',', ';']).to_owned());
-        }
-        if let Some(c) = SENDER.captures(line) {
-            return Some(c[1].trim().to_owned());
+        // A label may have no value, and a sender only an address.
+        if let Some(name) = labeled_party(line).filter(|name| !name.is_empty()) {
+            return Some(name.to_owned());
         }
     }
     if let Some(name) = FIRST_PERSON
@@ -193,22 +185,35 @@ pub fn main_entity(text: &str, kind: Option<&str>) -> Option<String> {
         }
     }
     for line in lines.iter().take(HEADER_LINES) {
-        if line.chars().count() <= 80 && INSTITUTION.is_match(&norm(line)) {
+        // Joined, the end of "it's a" is not the "S.A." of a company.
+        let named = || {
+            let joined = line.to_lowercase().replace("'s", "s").replace("’s", "s");
+            INSTITUTION.is_match(&norm(&joined)) || MICROENTERPRISE.is_match(line)
+        };
+        if line.chars().count() <= 80 && named() {
             return Some(line.trim_matches([' ', '-', '—', ':']).to_owned());
         }
     }
     None
 }
 
-/// The title a file declares in its metadata, when the opening of its text
-/// bears it out: most of its words are there. That leaves out what tools write
-/// in that field ("Microsoft Word - doc1.docx", "untitled", a file name) and the
-/// original title of a translated copy.
+fn labeled_party(line: &str) -> Option<&str> {
+    let value = |label: &Regex| Some(label.captures(line)?.get(1)?.as_str());
+    let ends = [' ', '.', ',', ';'];
+    value(&COMPANY_NAME)
+        .map(|name| name.trim_matches(ends))
+        // at most 80 after the capital
+        .or_else(|| value(&PARTY).map(|name| first_chars(name, 81).trim_matches(ends)))
+        .or_else(|| value(&SENDER).map(str::trim))
+}
+
+/// The title a file declares in its metadata, when the opening of its text holds most
+/// of its words. That leaves out what tools write there ("Microsoft Word - doc1.docx",
+/// "untitled") and the original title of a translated copy.
 pub fn declared_title(declared: &str, text: &str) -> Option<String> {
     let declared = declared.trim();
-    // A page saved from the web: "Recommendations for Women | NBDF",
-    // "Shader Debugger Setup — Nsight Graphics"; a file
-    // name kept by the tool that made the PDF: "Microsoft Word - Ata.docx".
+    // A page saved from the web ("Recommendations for Women | NBDF"), or a file name
+    // kept by the tool that made the PDF ("Microsoft Word - Ata.docx").
     let declared = [" | ", " — ", " – "]
         .iter()
         .find_map(|bar| declared.rsplit_once(bar))
@@ -272,10 +277,9 @@ pub fn title(text: &str, prominent: &[String]) -> Option<String> {
     if let Some(at) = kind_line.filter(|&at| !in_passing(lines, at)) {
         return Some(lines[at].to_owned());
     }
-    // The largest words on the page are the title a reader sees, when they
-    // read as one. Past a decorative initial ("C") or a journal's label, name or
-    // banner set larger, the next size; past anything else, smaller type is
-    // section headings and authors.
+    // The largest words on the page are the title a reader sees, when they read as one.
+    // Past a decorative initial or a journal's label, name or banner set larger, the
+    // next size; past anything else, smaller type is section headings and authors.
     if let Some(line) = prominent_title(prominent) {
         return Some(line.to_owned());
     }
@@ -294,16 +298,14 @@ pub fn title(text: &str, prominent: &[String]) -> Option<String> {
     Some(title)
 }
 
-/// The first line set in large type past labels and banners, when it reads as
-/// a title.
 fn prominent_title(prominent: &[String]) -> Option<&str> {
     prominent
         .iter()
         // a section label set as large as the title, on the same line
         .map(|line| without_article_type(line))
-        // Past what a journal or a translator sets above an article's title; a
-        // letterhead or a poster's section headings set largest mean the title
-        // is not the largest type, and position decides.
+        // Past what a journal or a translator sets above an article's title. A
+        // letterhead or a poster's section headings set largest mean that the title is
+        // not the largest type, and position decides.
         .find(|line| {
             line.chars().filter(|c| c.is_alphabetic()).count() >= 2
                 && !ARTICLE_TYPE.is_match(line)
@@ -360,7 +362,6 @@ fn continuation<'a>(lines: &[&'a str], at: usize) -> Option<&'a str> {
         .then_some(*next)
 }
 
-/// The sections of a paper or poster, in the languages read here.
 const SECTION_WORDS: &[&str] = &[
     "population",
     "patients",
@@ -419,11 +420,9 @@ fn is_letter_spaced(line: &str) -> bool {
     words >= 3 && line.chars().filter(|c| c.is_alphabetic()).count() < words * 2
 }
 
-/// The heading among the opening lines: a text that is not a known kind of
-/// document usually opens with its title (an article, a chapter, a review).
-/// What a journal prints above the title, and a lone capitalized word
-/// ("TRANSPLANTATION"), are never the title. Only lines of words count toward
-/// the opening: "-", "2.12.008" and a bare link do not push the title out of it.
+/// The heading among the opening lines: a text that is not a known kind of document
+/// usually opens with its title. Only lines of words count toward the opening: "-",
+/// "2.12.008" and a bare link do not push the title out of it.
 fn heading(lines: &[&str]) -> Option<usize> {
     let mut seen = 0;
     let mut letterhead = None;
@@ -436,7 +435,7 @@ fn heading(lines: &[&str]) -> Option<usize> {
         }
         let at_top = seen < 3;
         seen += 1;
-        // …nor does the rest of a journal's name: "Revista Internacional de" /
+        // The rest of a journal's name is no title: "Revista Internacional de" /
         // "Dermatologia e Venereologia".
         let continues_label =
             at > 0 && is_above_title(lines[at - 1]) && continuation(lines, at - 1).is_some();
@@ -477,7 +476,7 @@ fn heading(lines: &[&str]) -> Option<usize> {
 /// em direção…" → "Avançando em direção…".
 fn without_article_type(line: &str) -> &str {
     // A label set in spaced letters first ("Edi t or i a l Advanced therapy…"):
-    // fragments of a few letters, three or more of them single letters.
+    // fragments of up to three letters, three or more of them single.
     let (mut end, mut fragments, mut single) = (0, 0, 0);
     for word in line.split_whitespace() {
         if word.chars().count() > 3 {
@@ -505,9 +504,8 @@ fn without_article_type(line: &str) -> &str {
         .map_or(line, |(at, _)| line[at..].trim_start())
 }
 
-/// What a journal prints above a title (its section, its name), a lone
-/// capitalized word ("TRANSPLANTATION"), and a poster's section headings set
-/// side by side ("Introduction Results", "Population and Methods").
+/// A paper's section, or a poster's set side by side ("Introduction Results",
+/// "Population and Methods").
 fn is_section_heading(line: &str) -> bool {
     line.split_whitespace().all(|word| {
         SECTION_WORDS
@@ -515,6 +513,8 @@ fn is_section_heading(line: &str) -> bool {
     })
 }
 
+/// What stands above a title and is none: an issuer's letterhead, a journal's
+/// section or name, a lone word in capitals ("TRANSPLANTATION").
 fn is_above_title(line: &str) -> bool {
     // A letterhead, in capitals or short, names the issuer, not the document.
     let cased_lower = line
@@ -532,13 +532,13 @@ fn is_above_title(line: &str) -> bool {
         || is_letter_spaced(line)
 }
 
-/// Authors with their affiliation numbers: "Manoj Verma1Swati Pandey2, Bina Gidwani3".
+/// Authors with their affiliation numbers: "Ana Souza1Rui Lima2, Eva Reis3".
 fn is_author_line(line: &str) -> bool {
     line.split_whitespace()
         .filter(|word| {
             let mut chars = word.chars();
             chars.next().is_some_and(char::is_uppercase) && {
-                // "Verma1Swati", "Dargaud,1,2": a name, then its affiliation number.
+                // "Souza1Rui", "Souza,1,2": a name, then its affiliation number.
                 let rest: String = chars.collect();
                 let rest = rest.replacen(',', "", 1);
                 rest.find(|c: char| c.is_ascii_digit())
@@ -566,10 +566,9 @@ fn has_glued_words(line: &str) -> bool {
     })
 }
 
-/// Whether line `at` of a document's opening `lines` names a kind only in
-/// passing: running prose below a heading ("…compiled from the annual Network
-/// Threat Report and the"), not a line that opens with the kind as wrapped
-/// titles do ("Real Decreto 105/2025, de 18 de febrero, por el que se").
+/// Whether line `at` names a kind only in passing, in running prose below a heading
+/// ("…compiled from the annual Network Threat Report and the"). A line that opens with
+/// the kind, as wrapped titles do, is not.
 pub(crate) fn in_passing(lines: &[&str], at: usize) -> bool {
     is_wrapped_prose(lines[at])
         && !opens_with_kind(&norm(lines[at]))
@@ -592,12 +591,11 @@ fn looks_like_title(line: &str, at_top: bool) -> bool {
         && line.chars().count() <= if at_top { 200 } else { 120 }
         && letters * 2 >= visible.len()
         && !line.ends_with([',', ';', ':'])
-        // ":BRUNO…" is the value of a field whose label is the line above
+        // ":ANA…" is the value of a field whose label is the line above
         && !line.starts_with(['[', '(', '{', '<', '.', '…', '•', '▪', '◦', '-', '–', '*', ':'])
         && !line.contains(" = ")
         && !COPYRIGHT.is_match(line)
         && !is_author_line(line)
-        // a long line has to read as a title from its first letter
         && (word_count(line) <= 15 || line.starts_with(char::is_uppercase))
         // "Nome: Maria" is a field; "Consultative hematology 1: perioperative
         // management concepts" a title and its subtitle.
@@ -615,7 +613,6 @@ fn looks_like_title(line: &str, at_top: bool) -> bool {
         && !TRANSLATION_BANNER.is_match(line)
 }
 
-/// A long line cut mid-sentence: many words and no closing punctuation.
 fn is_wrapped_prose(line: &str) -> bool {
     word_count(line) >= 10 && line.ends_with(char::is_lowercase)
 }
@@ -648,6 +645,44 @@ fn is_cjk(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_party_leaves_the_next_line() {
+        for empty in [
+            "From: <ana@example.org>",
+            "Razão social: .",
+            "De: <ana@example.org>",
+        ] {
+            let text = format!("{empty}\nCliente: Rafaela Quintino\n");
+            assert_eq!(
+                main_entity(&text, None).as_deref(),
+                Some("Rafaela Quintino"),
+                "{empty}"
+            );
+            assert_eq!(main_entity(empty, None), None);
+        }
+    }
+
+    #[test]
+    fn short_words_name_no_company() {
+        for line in [
+            "Please let me know when you arrive.",
+            "It's a long way home from here",
+            "It’s a long way home from here",
+            "IT'S A LONG WAY HOME",
+        ] {
+            assert_eq!(main_entity(line, None), None, "{line}");
+        }
+        for company in [
+            "Padaria do Zé ME",
+            "Vinhos do Sul S.A.",
+            "Oficina Souza Ltda",
+            "L'Association des parents",
+            "L’Association des parents",
+        ] {
+            assert_eq!(main_entity(company, None).as_deref(), Some(company));
+        }
+    }
 
     const ARTICLE: &str = "Special Report\nMoving toward disease modification in polycythemia vera\nJ. P. Bewersdorf, J. How\nPolycythemia vera belongs to the myeloproliferative neoplasms.";
 

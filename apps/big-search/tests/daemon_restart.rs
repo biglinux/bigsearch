@@ -1,5 +1,5 @@
-//! A daemon that starts again: the saved folder list watched instead of a
-//! walk, and what changed while it was stopped caught up.
+//! A daemon that starts again: it watches the saved folders without a walk, and
+//! catches up with what changed while it was stopped.
 #![cfg(not(miri))]
 #![expect(
     clippy::unwrap_used,
@@ -18,9 +18,7 @@ use daemon::*;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// A restart watches the saved folders without walking: a file rewritten in
-/// place while the daemon was stopped changes no folder and waits for
-/// `rescan`.
+/// A file rewritten in place changes no folder, so it waits for `rescan`.
 #[test]
 fn restart_watches_without_walking() {
     let sandbox = Sandbox::new("bs-restart");
@@ -48,10 +46,8 @@ fn restart_watches_without_walking() {
         settles(|| sandbox.catalogued_size(&first) == Some(8)),
         "rescan did not read the file rewritten while stopped"
     );
-    let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
-/// A folder created while the daemon was stopped is watched after a restart.
 #[test]
 fn folder_made_while_stopped_is_watched() {
     let sandbox = Sandbox::new("bs-new-folder");
@@ -66,12 +62,9 @@ fn folder_made_while_stopped_is_watched() {
         settles(|| sandbox.name_hits("inside") == 1),
         "the folder made while stopped is not watched"
     );
-    let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
-/// A file added while the daemon was stopped is found at the restart even
-/// when its folder's modification time was set back, as `cp -a` and
-/// `rsync -a` do.
+/// `cp -a` and `rsync -a` set the folder's modification time back.
 #[test]
 fn folder_time_set_back_caught_up() {
     let sandbox = Sandbox::new("bs-time-set-back");
@@ -87,11 +80,9 @@ fn folder_time_set_back_caught_up() {
     let _daemon = sandbox.start();
     sandbox.await_docs_watched();
     assert_eq!(sandbox.name_hits("restored"), 1);
-    let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
-/// A saved folder replaced by a symlink is not watched through it, nor are the
-/// saved folders below it, and what the catalogue held under it leaves.
+/// inotify follows a link; the walk never does.
 #[test]
 fn symlinked_folder_left_alone() {
     let sandbox = Sandbox::new("bs-symlinked-folder");
@@ -119,11 +110,8 @@ fn symlinked_folder_left_alone() {
         query_paths(&sandbox.sock, "name", "stale", &sandbox.docs.join("linked")).0,
         0
     );
-    let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
-/// A folder this user cannot read does not keep the next start walking, and
-/// once made readable it is indexed by the next start.
 #[test]
 fn unreadable_folder_keeps_the_record() {
     if scratch::runs_as_root() {
@@ -147,11 +135,9 @@ fn unreadable_folder_keeps_the_record() {
     let _daemon = sandbox.start();
     sandbox.await_docs_watched();
     assert_eq!(sandbox.catalogued_size(&inside), Some(5));
-    let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
-/// A content index left empty at start, as a new analyzer leaves it, is filled
-/// again on a start that watches the saved folders.
+/// A new analyzer leaves the content index empty at a start.
 #[test]
 fn emptied_content_index_refilled() {
     let sandbox = Sandbox::new("bs-content-refilled");
@@ -183,11 +169,9 @@ fn emptied_content_index_refilled() {
         found("note.md"),
         "the emptied content index was not filled again"
     );
-    let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
-/// A folder renamed over a listed one with the same time and size (two empty
-/// folders) is watched and listed with its own inode.
+/// Two empty folders can have the same time and size, so the inode tells them apart.
 #[test]
 fn renamed_over_folder_relisted() {
     use std::os::unix::fs::MetadataExt;
@@ -225,11 +209,9 @@ fn renamed_over_folder_relisted() {
         settles(|| sandbox.name_hits("plan") == 1),
         "the folder renamed into place is not watched"
     );
-    let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
-/// A saved folder that cannot be read keeps its entries, at the next start and
-/// through a rescan: a failed lookup is no evidence that its files are gone.
+/// A failed lookup does not show that the files are gone.
 #[test]
 fn unreadable_saved_folder_keeps_entries() {
     if scratch::runs_as_root() {
@@ -255,8 +237,8 @@ fn unreadable_saved_folder_keeps_entries() {
     let daemon = sandbox.start();
     assert!(sandbox.await_idle(), "the start never finished");
     let recorded_while_unread = sandbox.run_recorded();
-    // A rescan cannot read it either: what it held stays, and a folder only
-    // this user cannot read does not keep the run from being recorded.
+    // A folder only this user cannot read does not keep the rescan's run from
+    // being recorded.
     assert!(command_accepted(&sandbox.sock, "rescan"));
     sandbox.await_docs_watched();
     let kept = sandbox.catalogued_size(&inside);
@@ -275,7 +257,6 @@ fn unreadable_saved_folder_keeps_entries() {
     );
     assert!(recorded_after_rescan, "the rescan did not record its run");
 
-    // Readable again: the folders below it are still watched.
     let _daemon = sandbox.start();
     assert!(sandbox.await_idle(), "the start never finished");
     std::fs::write(deep.join("arrived.txt"), "beta").unwrap();
@@ -283,7 +264,6 @@ fn unreadable_saved_folder_keeps_entries() {
         settles(|| sandbox.name_hits("arrived") == 1),
         "a folder below the unreadable one lost its watch"
     );
-    let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
 /// Gives a folder its mode back however the test ends, so it can be removed.
@@ -296,7 +276,6 @@ impl Drop for Readable<'_> {
     }
 }
 
-/// A folder made readable while the daemon runs is watched and indexed.
 #[test]
 fn folder_made_readable_is_indexed() {
     if scratch::runs_as_root() {
@@ -321,25 +300,17 @@ fn folder_made_readable_is_indexed() {
         settles(|| sandbox.name_hits("later") == 1),
         "the folder made readable is not watched"
     );
-    let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
-/// A removable source is walked at every start: it may have changed on
-/// another machine without moving its folder times.
+/// Another machine may have changed it without moving its folder times.
 #[test]
 fn removable_source_walks_at_start() {
     let sandbox = Sandbox::new("bs-removable");
     sandbox.age_folders();
-    let config = sandbox.data.join("cfg/big-search/config.toml");
-    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
-    std::fs::write(
-        &config,
-        format!(
-            "[[source]]\npath = \"{}\"\nremovable = true\n",
-            sandbox.home.display()
-        ),
-    )
-    .unwrap();
+    sandbox.configure(&format!(
+        "[[source]]\npath = \"{}\"\nremovable = true\n",
+        sandbox.home.display()
+    ));
     let first = sandbox.docs.join("first.txt");
     let daemon = sandbox.start();
     assert!(
@@ -354,11 +325,9 @@ fn removable_source_walks_at_start() {
         settles(|| sandbox.catalogued_size(&first) == Some(8)),
         "the removable source was not walked at start"
     );
-    let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
-/// Guards: persisted data: a rebuild keeps what is recorded of an unplugged
-/// source, which no walk can read again until it is back.
+/// No walk can read the unplugged source until it is back.
 #[test]
 fn rebuild_keeps_unplugged_source() {
     let sandbox = Sandbox::new("bs-rebuild-unplugged");
@@ -369,17 +338,11 @@ fn rebuild_keeps_unplugged_source() {
     std::fs::create_dir_all(&neighbor).unwrap();
     std::fs::write(disk.join("sub/onusb.txt"), "zebra").unwrap();
     std::fs::write(neighbor.join("stale.txt"), "giraffe").unwrap();
-    let config = sandbox.data.join("cfg/big-search/config.toml");
-    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
-    std::fs::write(
-        &config,
-        format!(
+    sandbox.configure(&format!(
             "[defaults]\ncontent_cooldown_secs = 0\n\n[[source]]\npath = \"{}\"\n\n[[source]]\npath = \"{}\"\nremovable = true\n",
             sandbox.home.display(),
             disk.display()
-        ),
-    )
-    .unwrap();
+        ));
     let content_hits = |word: &str| query_paths(&sandbox.sock, "content", word, &sandbox.home).0;
     let daemon = sandbox.start();
     assert!(
@@ -409,8 +372,186 @@ fn rebuild_keeps_unplugged_source() {
     assert_eq!(content_hits("zebra"), 1);
 }
 
-/// A source removed from the settings leaves the index and the saved folder
-/// list at the next start.
+/// Unmounting leaves the empty folder the disk was mounted on.
+#[test]
+fn unmounted_disk_stays_in_search() {
+    let sandbox = Sandbox::new("bs-unmounted-live");
+    let parent = sandbox.home.join("disks");
+    let disk = parent.join("disk");
+    let plugged = parent.join("plugged-disk");
+    std::fs::create_dir_all(disk.join("sub")).unwrap();
+    std::fs::create_dir(&plugged).unwrap();
+    std::fs::write(disk.join("sub/onusb.txt"), "zebra").unwrap();
+    std::fs::write(plugged.join("steady.txt"), "x").unwrap();
+    std::fs::write(parent.join("beside.txt"), "giraffe").unwrap();
+    let removable = |dir: &Path| {
+        format!(
+            "[[source]]\npath = \"{}\"\nremovable = true\n",
+            dir.display()
+        )
+    };
+    sandbox.configure(&format!(
+        "[[source]]\npath = \"{}\"\n{}{}",
+        sandbox.home.display(),
+        removable(&disk),
+        removable(&plugged)
+    ));
+    let _daemon = sandbox.start();
+    sandbox.await_docs_watched();
+    assert!(settles(|| sandbox.name_hits("onusb") == 1));
+
+    let stays_after = |step: &str| {
+        std::fs::write(sandbox.docs.join(step), "x").unwrap();
+        assert!(settles(|| sandbox.name_hits(step) == 1), "{step}");
+        assert_eq!(sandbox.name_hits("onusb"), 1, "{step}");
+        let on_disk = disk.join("sub/onusb.txt");
+        assert_eq!(sandbox.catalogued_size(&on_disk), Some(5), "{step}");
+    };
+    std::fs::rename(disk.join("sub"), sandbox.base.join("unmounted")).unwrap();
+    stays_after("emptied");
+
+    let replacement = sandbox.base.join("replacement");
+    std::fs::create_dir_all(replacement.join("disk")).unwrap();
+    std::fs::rename(&plugged, replacement.join("plugged-disk")).unwrap();
+    std::fs::rename(&parent, sandbox.base.join("replaced")).unwrap();
+    std::fs::rename(&replacement, &parent).unwrap();
+    stays_after("parent");
+    assert_eq!(sandbox.name_hits("beside"), 0);
+    assert_eq!(sandbox.name_hits("steady"), 1);
+
+    std::fs::rename(&disk, sandbox.base.join("mounted")).unwrap();
+    std::fs::create_dir(&disk).unwrap();
+    stays_after("mountpoint");
+    std::fs::write(disk.join("copied.txt"), "x").unwrap();
+    assert!(
+        settles(|| sandbox.name_hits("copied") == 1),
+        "the folder left at the mount point is not watched"
+    );
+}
+
+/// The rules hide `.config`, not the source inside it.
+#[test]
+fn moved_folder_brings_its_hidden_source() {
+    let sandbox = Sandbox::new("bs-hidden-source-moved");
+    let project = sandbox.home.join("project");
+    let notes = project.join(".config/notes");
+    std::fs::create_dir_all(&notes).unwrap();
+    std::fs::write(notes.join("minutes.md"), "x").unwrap();
+    sandbox.configure(&format!(
+        "[[source]]\npath = \"{}\"\n[[source]]\npath = \"{}\"\n",
+        sandbox.home.display(),
+        notes.display()
+    ));
+    let _daemon = sandbox.start();
+    sandbox.await_docs_watched();
+    assert!(settles(|| sandbox.name_hits("minutes") == 1));
+
+    let away = sandbox.home.join("away");
+    std::fs::rename(&project, &away).unwrap();
+    assert!(settles(|| sandbox.name_hits("minutes") == 0));
+    std::fs::rename(&away, &project).unwrap();
+    assert!(settles(|| sandbox.name_hits("minutes") == 1));
+    std::fs::write(notes.join("agenda.md"), "x").unwrap();
+    assert!(settles(|| sandbox.name_hits("agenda") == 1));
+}
+
+/// Neither source is in a folder that is watched.
+#[test]
+fn replaced_source_renews_the_one_inside() {
+    let sandbox = Sandbox::new("bs-source-replaced");
+    let project = sandbox.base.join("project");
+    let replacement = sandbox.base.join("replacement");
+    let notes = project.join(".config/notes");
+    for (folder, name) in [(&project, "early"), (&replacement, "late")] {
+        std::fs::create_dir_all(folder.join(".config/notes")).unwrap();
+        std::fs::write(folder.join(format!(".config/notes/{name}.md")), "x").unwrap();
+        std::fs::write(folder.join(format!("{name}.txt")), "x").unwrap();
+    }
+    sandbox.configure(&format!(
+        "[[source]]\npath = \"{}\"\n[[source]]\npath = \"{}\"\n",
+        project.display(),
+        notes.display()
+    ));
+    let found = |name: &str| query_paths(&sandbox.sock, "name", name, &sandbox.base).0;
+    let _daemon = sandbox.start();
+    assert!(settles(|| found("early") == 2));
+
+    std::fs::rename(&project, sandbox.base.join("replaced")).unwrap();
+    std::fs::rename(&replacement, &project).unwrap();
+    assert!(settles(|| found("late") == 2 && found("early") == 0));
+    std::fs::write(notes.join("agenda.md"), "x").unwrap();
+    assert!(settles(|| found("agenda") == 1));
+}
+
+/// The folder that holds the source is not there at the start.
+#[test]
+fn rescan_keeps_late_hidden_source() {
+    let sandbox = Sandbox::new("bs-hidden-source-late");
+    let project = sandbox.base.join("project");
+    let brought = sandbox.home.join("project");
+    let notes = brought.join(".config/notes");
+    std::fs::create_dir_all(project.join(".config/notes")).unwrap();
+    std::fs::write(project.join(".config/notes/minutes.md"), "x").unwrap();
+    sandbox.configure(&format!(
+        "[[source]]\npath = \"{}\"\n[[source]]\npath = \"{}\"\n",
+        sandbox.home.display(),
+        notes.display()
+    ));
+    let _daemon = sandbox.start();
+    sandbox.await_docs_watched();
+    std::fs::rename(&project, &brought).unwrap();
+    assert!(settles(|| sandbox.name_hits("minutes") == 1));
+
+    assert!(command_accepted(&sandbox.sock, "rescan"));
+    std::fs::write(sandbox.docs.join("marker"), "x").unwrap();
+    assert!(settles(|| sandbox.name_hits("marker") == 1));
+    assert_eq!(sandbox.name_hits("minutes"), 1);
+    std::fs::write(notes.join("agenda.md"), "x").unwrap();
+    assert!(settles(|| sandbox.name_hits("agenda") == 1));
+}
+
+#[test]
+fn empty_source_is_watched() {
+    let sandbox = Sandbox::new("bs-empty-source");
+    let scans = sandbox.base.join("scans");
+    std::fs::create_dir(&scans).unwrap();
+    sandbox.configure(&format!("[[source]]\npath = \"{}\"\n", scans.display()));
+    let _daemon = sandbox.start();
+    assert!(sandbox.await_idle());
+    std::fs::write(scans.join("receipt.txt"), "x").unwrap();
+    assert!(settles(|| query_paths(
+        &sandbox.sock,
+        "name",
+        "receipt",
+        &scans
+    )
+    .0 == 1));
+}
+
+/// Both renames fit in one batch, after which the folder reads as it was.
+#[test]
+fn folder_moved_back_is_watched() {
+    let sandbox = Sandbox::new("bs-moved-back");
+    let folder = sandbox.docs.join("folder");
+    let away = sandbox.docs.join("away");
+    std::fs::create_dir_all(folder.join("sub")).unwrap();
+    std::fs::write(folder.join("sub/early.txt"), "x").unwrap();
+    let _daemon = sandbox.start();
+    sandbox.await_docs_watched();
+    assert!(settles(|| sandbox.name_hits("early") == 1));
+
+    std::fs::rename(&folder, &away).unwrap();
+    std::fs::rename(&away, &folder).unwrap();
+    std::fs::write(sandbox.docs.join("marker"), "x").unwrap();
+    assert!(settles(|| sandbox.name_hits("marker") == 1));
+    assert_eq!(sandbox.name_hits("early"), 1);
+
+    std::fs::write(folder.join("top.txt"), "x").unwrap();
+    std::fs::write(folder.join("sub/deep.txt"), "x").unwrap();
+    assert!(settles(|| sandbox.name_hits("top") == 1), "folder");
+    assert!(settles(|| sandbox.name_hits("deep") == 1), "folder/sub");
+}
+
 #[test]
 fn removed_source_leaves_on_restart() {
     let sandbox = Sandbox::new("bs-removed-source");
@@ -420,10 +561,8 @@ fn removed_source_leaves_on_restart() {
     std::fs::create_dir_all(dropped.join("sub")).unwrap();
     std::fs::write(kept.join("kept.txt"), "alpha").unwrap();
     std::fs::write(dropped.join("sub/gone.txt"), "beta").unwrap();
-    let config = sandbox.data.join("cfg/big-search/config.toml");
-    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
     let source = |dir: &Path| format!("[[source]]\npath = \"{}\"\n", dir.display());
-    std::fs::write(&config, source(&kept) + &source(&dropped)).unwrap();
+    sandbox.configure(&(source(&kept) + &source(&dropped)));
 
     let daemon = sandbox.start();
     assert!(
@@ -433,7 +572,7 @@ fn removed_source_leaves_on_restart() {
     sandbox.stop(daemon);
     assert!(catalogue_rows(&sandbox.data, "watch", &dropped) > 0);
 
-    std::fs::write(&config, source(&kept)).unwrap();
+    sandbox.configure(&source(&kept));
     let _daemon = sandbox.start();
     assert!(
         settles(|| sandbox.name_hits("gone") == 0),
@@ -443,11 +582,9 @@ fn removed_source_leaves_on_restart() {
         settles(|| catalogue_rows(&sandbox.data, "watch", &dropped) == 0),
         "the removed source is still in the saved folder list"
     );
-    let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
-/// The catch-up compares the direct entries of a changed folder; a watched
-/// folder among them is not walked, since it has a pass of its own.
+/// A watched folder has a pass of its own, so its parent's does not walk it.
 #[test]
 fn catch_up_skips_watched_subtrees() {
     let sandbox = Sandbox::new("bs-catch-up-depth");
@@ -471,19 +608,15 @@ fn catch_up_skips_watched_subtrees() {
     sandbox.await_docs_watched();
     assert_eq!(sandbox.name_hits("added"), 1);
     assert_eq!(sandbox.catalogued_size(&inner), Some(5));
-    let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
-/// A folder another one took the place of while the daemon was stopped leaves
-/// no entry of the old one behind.
 #[test]
 fn swapped_folder_leaves_no_ghosts() {
     let sandbox = Sandbox::new("bs-swapped-folder");
     let proj = sandbox.docs.join("proj");
     std::fs::create_dir_all(proj.join("sub")).unwrap();
     std::fs::write(proj.join("sub/ghost.txt"), "alpha").unwrap();
-    // Older than the first start, like a restored tree: only the renamed
-    // folder's own time moves.
+    // Older than the first start: only the renamed folder's own time moves.
     let fresh = sandbox.docs.join("proj.new");
     std::fs::create_dir_all(fresh.join("sub")).unwrap();
     std::fs::write(fresh.join("sub/fresh.txt"), "beta").unwrap();
@@ -505,11 +638,9 @@ fn swapped_folder_leaves_no_ghosts() {
             .catalogued_size(&proj.join("sub/fresh.txt"))
             .is_some()
     );
-    let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
-/// A source inside a dot-folder keeps its files across a restart: only what
-/// is hidden below the source is out of scope.
+/// Only what is hidden below the source is out of scope.
 #[test]
 fn hidden_source_keeps_its_files() {
     let sandbox = Sandbox::new("bs-hidden-source");
@@ -517,13 +648,7 @@ fn hidden_source_keeps_its_files() {
     std::fs::create_dir_all(&notes).unwrap();
     let kept = notes.join("kept.txt");
     std::fs::write(&kept, "alpha").unwrap();
-    let config = sandbox.data.join("cfg/big-search/config.toml");
-    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
-    std::fs::write(
-        &config,
-        format!("[[source]]\npath = \"{}\"\n", notes.display()),
-    )
-    .unwrap();
+    sandbox.configure(&format!("[[source]]\npath = \"{}\"\n", notes.display()));
     let daemon = sandbox.start();
     sandbox.stop(daemon);
 
@@ -534,11 +659,8 @@ fn hidden_source_keeps_its_files() {
         "the file added while stopped was not found"
     );
     assert_eq!(sandbox.catalogued_size(&kept), Some(5));
-    let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
-/// A change to the global git ignore file makes the next start walk, and the
-/// start's catch-up honors it as the walk does.
 #[test]
 fn global_git_ignore_change_walks() {
     let sandbox = Sandbox::new("bs-git-excludes");
@@ -563,11 +685,8 @@ fn global_git_ignore_change_walks() {
         None,
         "the newly ignored file is still catalogued"
     );
-    let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
-/// A saved folder replaced by a file while the daemon was stopped leaves with
-/// what it held, and the file is indexed.
 #[test]
 fn folder_turned_file_leaves_no_ghosts() {
     let sandbox = Sandbox::new("bs-folder-to-file");
@@ -592,11 +711,9 @@ fn folder_turned_file_leaves_no_ghosts() {
         0
     );
     assert_eq!(sandbox.catalogued_size(&sub), Some(1));
-    let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
-/// A source folder made anew while the daemon was stopped is walked: nothing
-/// of the old one stays, and the root itself is never a catalogue entry.
+/// The root itself is never a catalogue entry.
 #[test]
 fn recreated_root_leaves_no_ghosts() {
     let sandbox = Sandbox::new("bs-recreated-root");
@@ -617,11 +734,9 @@ fn recreated_root_leaves_no_ghosts() {
     assert_eq!(sandbox.catalogued_size(&first), None);
     assert!(sandbox.catalogued_size(&fresh).is_some());
     assert_eq!(sandbox.catalogued_size(&sandbox.home), None);
-    let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
-/// A folder listed but not catalogued, as a kill between the two saves leaves
-/// it, is walked whole by the next start's catch-up.
+/// A kill between the two saves leaves a folder listed but not catalogued.
 #[test]
 fn listed_uncataloged_folder_is_walked() {
     let sandbox = Sandbox::new("bs-listed-only");
@@ -644,11 +759,8 @@ fn listed_uncataloged_folder_is_walked() {
     let _daemon = sandbox.start();
     sandbox.await_docs_watched();
     assert_eq!(sandbox.catalogued_size(&inner), Some(5));
-    let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
-/// Guards: privacy refusal: a start reads the browsers' download lists only
-/// once `[origin] browser_history` is on in the configuration file.
 #[test]
 fn browser_downloads_read_when_allowed() {
     let sandbox = Sandbox::new("bs-browser-history");
@@ -680,26 +792,21 @@ fn browser_downloads_read_when_allowed() {
         )
         .unwrap();
     drop(history);
-    let config = sandbox.data.join("cfg/big-search/config.toml");
-    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
     let origin = || ask(&sandbox.sock, &path_cmd("origin", &download))["origin"].clone();
 
-    std::fs::write(&config, "[origin]\nbrowser_history = false\n").unwrap();
+    sandbox.configure("[origin]\nbrowser_history = false\n");
     let daemon = sandbox.start();
     assert!(sandbox.await_idle(), "the first start never finished");
     assert!(origin().is_null(), "read while off: {}", origin());
     sandbox.stop(daemon);
 
-    std::fs::write(&config, "[origin]\nbrowser_history = true\n").unwrap();
+    sandbox.configure("[origin]\nbrowser_history = true\n");
     let _daemon = sandbox.start();
     assert!(sandbox.await_idle(), "the second start never finished");
     assert_eq!(origin()["source_domain"], "files.example.org");
-    let _ = std::fs::remove_dir_all(&sandbox.base);
 }
 
-/// Guards: recovery: a state database that cannot be opened, as on a full disk,
-/// costs the start and not the name index, which would answer nothing until a
-/// walk filled it again.
+/// A database that cannot be opened, as on a full disk, must not cost the names.
 #[test]
 fn unopenable_catalogue_keeps_names() {
     let sandbox = Sandbox::new("bs-restart-unopenable");
@@ -726,25 +833,125 @@ fn unopenable_catalogue_keeps_names() {
     assert_eq!(sandbox.name_hits("first"), 1);
 }
 
-/// Guards: recovery: a damaged state database does not keep the service from
-/// starting: the names are read from the disk again.
 #[test]
+#[cfg(debug_assertions)] // release builds ignore the shortened wait
 fn damaged_catalogue_rebuilds_names() {
+    use std::os::unix::fs::FileExt;
     let sandbox = Sandbox::new("bs-restart-damaged");
+    let database = sandbox.data.join("big-search/state.sqlite");
     let daemon = sandbox.start();
     assert!(sandbox.await_idle());
     sandbox.stop(daemon);
-    std::fs::write(sandbox.docs.join("second.txt"), "beta").unwrap();
-    for end in ["-wal", "-shm"] {
-        let _ = std::fs::remove_file(sandbox.data.join(format!("big-search/state.sqlite{end}")));
+    for (damage, added) in [("header", "second"), ("rows", "third")] {
+        std::fs::write(sandbox.docs.join(format!("{added}.txt")), "beta").unwrap();
+        let connection = rusqlite::Connection::open(&database).unwrap();
+        let page_of_rows: u32 = connection
+            .query_row(
+                "SELECT rootpage FROM sqlite_schema WHERE name = 'file_state'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        // Closed last, a connection leaves no log behind.
+        connection.close().unwrap();
+        let page = if damage == "header" {
+            0
+        } else {
+            page_of_rows - 1
+        };
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&database)
+            .unwrap()
+            .write_all_at(&[b'x'; 4096], u64::from(page) * 4096)
+            .unwrap();
+        if damage == "rows" {
+            // The walk meets the damage and ends this run; the next start checks.
+            let failed = sandbox
+                .command(&["daemon"])
+                .env("BIG_SEARCH_FAILURE_WAIT_MS", "0")
+                .status()
+                .unwrap();
+            assert_eq!(failed.code(), Some(1));
+            let _ = std::fs::remove_file(&sandbox.sock);
+        }
+        let daemon = sandbox.start();
+        assert!(sandbox.await_idle(), "{damage}: the start never finished");
+        assert_eq!(sandbox.name_hits("first"), 1, "{damage}");
+        assert_eq!(sandbox.name_hits(added), 1, "{damage}");
+        assert!(database.with_added_extension("damaged").exists());
+        sandbox.stop(daemon);
+        std::fs::remove_file(database.with_added_extension("damaged")).unwrap();
     }
-    std::fs::write(
-        sandbox.data.join("big-search/state.sqlite"),
-        "x".repeat(8192),
-    )
-    .unwrap();
-    let _daemon = sandbox.start();
+}
+
+/// As a downgrade finds the stores of a later release.
+#[test]
+fn newer_stores_left_untouched() {
+    for journal in ["WAL", "DELETE"] {
+        newer_stores_untouched(journal);
+    }
+}
+
+fn write_later_store(store: &Path, schema: &str, journal: &str) {
+    let later = rusqlite::Connection::open(store).unwrap();
+    later.pragma_update(None, "journal_mode", journal).unwrap();
+    later.execute_batch("CREATE TABLE later (x)").unwrap();
+    later.execute_batch(schema).unwrap();
+    later.close().unwrap();
+}
+
+fn newer_stores_untouched(journal: &str) {
+    let sandbox = Sandbox::new("bs-restart-newer");
+    let data_dir = sandbox.data.join("big-search");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let stores = [
+        ("history.sqlite", "PRAGMA user_version = 99"),
+        (
+            "origin.sqlite",
+            "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO meta VALUES ('schema_version', '99')",
+        ),
+    ]
+    .map(|(name, schema)| {
+        let store = data_dir.join(name);
+        write_later_store(&store, schema, journal);
+        let bytes = std::fs::read(&store).unwrap();
+        (store, bytes)
+    });
+    let configured = sandbox
+        .command(&["config", "set", "origin", "true"])
+        .status()
+        .unwrap();
+    assert!(configured.success());
+    let daemon = sandbox.start();
     assert!(sandbox.await_idle());
-    assert_eq!(sandbox.name_hits("first"), 1);
-    assert_eq!(sandbox.name_hits("second"), 1);
+    let file = sandbox.docs.join("first.txt");
+    for command in ["versions", "origin"] {
+        let answer = sandbox
+            .command(&[command, file.to_str().unwrap()])
+            .output()
+            .unwrap();
+        let said = [answer.stdout, answer.stderr].concat();
+        let said = String::from_utf8_lossy(&said).into_owned();
+        // The service opens no store of versions where the root is an overlay.
+        let unopened = command == "versions"
+            && said.contains("live session")
+            && std::env::var_os("HISTORY_TESTS_REQUIRED").is_none();
+        assert!(
+            unopened || said.contains("version of big-search"),
+            "{command}: {said}"
+        );
+    }
+    sandbox.stop(daemon);
+    for (store, bytes) in stores {
+        assert!(
+            std::fs::read(&store).unwrap() == bytes,
+            "{journal}: {}",
+            store.display()
+        );
+        let mut log = store.into_os_string();
+        log.push("-wal");
+        assert!(std::fs::metadata(log).map_or(0, |log| log.len()) == 0);
+    }
 }

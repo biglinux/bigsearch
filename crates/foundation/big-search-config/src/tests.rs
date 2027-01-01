@@ -1,7 +1,6 @@
 use super::*;
 use crate::edit::*;
 
-/// The lines of the `[[source]]` block for `path`, if the file has one.
 fn find_source(lines: &[String], path: &Path) -> Option<std::ops::Range<usize>> {
     source_blocks(lines).ok()?.into_iter().find_map(|block| {
         block
@@ -10,7 +9,6 @@ fn find_source(lines: &[String], path: &Path) -> Option<std::ops::Range<usize>> 
     })
 }
 
-/// A machine nobody has configured shows the recommended amount of work.
 #[test]
 fn untouched_machine_is_balanced() {
     assert_eq!(preset_of(&Defaults::default()), Some(Preset::Balanced));
@@ -22,6 +20,29 @@ fn every_preset_recognizes_its_own_values() {
         let mut defaults = Defaults::default();
         apply_preset_in_memory(&mut defaults, preset);
         assert_eq!(preset_of(&defaults), Some(preset), "{}", preset.as_str());
+    }
+}
+
+#[test]
+fn preset_written_as_applied() {
+    let custom = Defaults {
+        extract_max_mb: 7,
+        text_max_mb: 7,
+        office_max_mb: 7,
+        pdf_max_mb: 7,
+        pdf_timeout_secs: 7,
+        ..Defaults::default()
+    };
+    let written = "[defaults]\nextract_max_mb = 7\ntext_max_mb = 7\noffice_max_mb = 7\n\
+                   pdf_max_mb = 7\npdf_timeout_secs = 7\n";
+    for preset in Preset::all() {
+        let mut lines: Vec<String> = written.lines().map(String::from).collect();
+        let values = preset_values(preset);
+        let pairs: Vec<(&str, &str)> = values.iter().map(|(key, v)| (*key, v.as_str())).collect();
+        set_table_values(&mut lines, "[defaults]", &pairs).unwrap();
+        let mut applied = custom.clone();
+        apply_preset_in_memory(&mut applied, preset);
+        assert_eq!(read_text(&lines.join("\n")).defaults, applied, "{preset:?}");
     }
 }
 
@@ -61,6 +82,20 @@ fn missing_key_joins_its_table() {
     let parsed = read_text(&text);
     assert!(parsed.origin.browser_history);
     assert!(parsed.defaults.content);
+}
+
+#[test]
+fn new_keys_keep_given_order() {
+    let mut lines = vec!["[history]".to_owned(), "[origin]".to_owned()];
+    let values = [("enabled", "true"), ("max_total_gib", "4")];
+    set_in_table(&mut lines, "[history]", &values);
+    let expected = [
+        "[history]",
+        "enabled = true",
+        "max_total_gib = 4",
+        "[origin]",
+    ];
+    assert_eq!(lines, expected);
 }
 
 #[test]
@@ -184,24 +219,57 @@ fn edits_follow_parsed_folders() {
 }
 
 #[test]
-fn unknown_choices_named() {
-    let text = "[defaults]\ncontent_index_mode = \"freq\"\nsymlink_policy = \"local-exact\"\n\n[[source]]\npath = \"/mnt/disk\"\nsymlink_policy = \"everywhere\"\n";
+fn faults_name_unknown_settings() {
+    let text = "[defaults]\ncontents = false\ncontent_index_mode = \"freq\"\n\
+                symlink_policy = \"local-exact\"\nextract_max_mb = 8\n\n\
+                [versions]\nenabled = false\n\n\
+                [[source]]\npath = \"/mnt/disk\"\nsymlink_policy = \"everywhere\"\n\
+                content_index_mode = \"basic\"\n";
+    let mut found = faults(text);
+    found.sort_unstable();
     assert_eq!(
-        unknown_choices(text),
+        found,
         [
-            "content_index_mode = \"freq\"",
-            "symlink_policy = \"everywhere\""
+            r#""content_index_mode" is not a setting of [[source]]"#,
+            r#""contents" is not a setting of [defaults]"#,
+            r#""versions" is not a table of this file"#,
+            r#"content_index_mode = "freq" is not a known value and reads as the default"#,
+            r#"symlink_policy = "everywhere" is not a known value and reads as the default"#,
         ]
     );
-    assert!(unknown_choices("[defaults]\ncontent_index_mode = \"basic\"\n").is_empty());
-    // A folder does not read this key, so its value is no choice the service
-    // took as the default.
-    let per_folder = "[[source]]\npath = \"/mnt/disk\"\ncontent_index_mode = \"freq\"\n";
-    assert!(unknown_choices(per_folder).is_empty());
+    let sound = "[origin]\nenabled = false\n\n[[source]]\npath = \"/mnt/disk\"\nname = \"Disk\"\n\
+                 content = true\nmetadata = true\nfollow_symlinks = true\n\
+                 symlink_policy = \"local-exact\"\nremovable = true\nnetwork = true\n";
+    assert_eq!(faults(sound), Vec::<String>::new());
 }
 
-/// A setting is changed where the service reads it or not at all; a header
-/// quoted inside a multi-line string is text.
+/// A dotfiles disk that is away leaves a link with no target: what the file says is
+/// unknown.
+#[test]
+fn dangling_link_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let link = dir.path().join("config.toml");
+    std::os::unix::fs::symlink(dir.path().join("away.toml"), &link).unwrap();
+    assert!(text_at(&link).is_err());
+    let edit = edit_file(&link, |lines| {
+        set_in_table(lines, "[defaults]", &[("content", "false")]);
+        Ok(())
+    });
+    assert!(edit.is_err());
+    seed(&link, "seeded").unwrap();
+    assert!(link.is_symlink() && !link.exists());
+}
+
+#[test]
+fn seed_keeps_existing_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("big-search/config.toml");
+    seed(&file, "template").unwrap();
+    seed(&file, "another").unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "template");
+}
+
+/// A header quoted inside a multi-line string is text.
 #[test]
 fn setting_edit_reads_as_asked() {
     let text = "[origin]\nnote = \"\"\"\n[\"defaults\"]\ncontent = true\n\"\"\"\n\n[defaults]\ncontent=true # keep\n";
@@ -224,7 +292,6 @@ fn setting_edit_reads_as_asked() {
     assert_eq!(same, set, "a value already set was rewritten");
 }
 
-/// A folder added with its own link settings keeps them over the defaults.
 #[test]
 fn added_folder_keeps_overrides() {
     let text = "[defaults]\nfollow_symlinks = true\n\n[[source]]\npath = \"/home/p\"\n";
@@ -254,8 +321,6 @@ fn last_folder_kept() {
     assert_eq!(lines, ["[[source]]", "path = \"/mnt/disk\""]);
 }
 
-/// Comments right above a header belong to its table: removing a folder
-/// takes its own and leaves the next table's.
 #[test]
 fn removal_keeps_neighbor_comments() {
     let text = "[[source]]\npath = \"/home/p\"\n\n# external disk\n[[source]]\npath = \"/mnt/disk\"\ncontent = false\n\n# where files came from\n[origin]\nenabled = true\n";
@@ -267,8 +332,7 @@ fn removal_keeps_neighbor_comments() {
     );
 }
 
-/// Comments are kept with what they describe: the file's own at its top, a
-/// setting commented out under its table, a folder's note above its block.
+/// The file's own comments at its top, and a setting commented out under its table.
 #[test]
 fn removal_keeps_other_comments() {
     let home = Path::new("/home/p");
@@ -306,13 +370,12 @@ fn removal_keeps_other_comments() {
 #[test]
 fn mixed_file_ending_in_crlf_edited() {
     let original = "[origin]\r\nnote = \"\"\"a\nb\"\"\"\r\n[[source]]\r\npath = \"/mnt/disk\"\r\ncontent = true # keep\r\n";
-    let (dir, file) = scratch_file("mixed-crlf", original);
+    let (_dir, file) = scratch_file(original);
     edit_file(&file, |lines| {
         set_content_in(lines, Path::new("/mnt/disk"), Path::new("/home/p"), false).map(|_| ())
     })
     .unwrap();
     let text = std::fs::read_to_string(&file).unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
     assert!(text.contains("content = false      # keep\r\n"), "{text:?}");
     assert!(text.contains("\"\"\"a\nb\"\"\"\r\n"), "{text:?}");
 }
@@ -320,17 +383,16 @@ fn mixed_file_ending_in_crlf_edited() {
 #[test]
 fn no_op_edit_keeps_file() {
     use std::os::unix::fs::MetadataExt;
-    let (dir, file) = scratch_file("unchanged", "[[source]]\npath = \"/mnt/disk\"\n");
+    let (dir, file) = scratch_file("[[source]]\npath = \"/mnt/disk\"\n");
     let before = std::fs::metadata(&file).unwrap().ino();
     edit_file(&file, |lines| {
         add_source_to(lines, &SourceEntry::new("/mnt/disk"), Path::new("/home/p"))
     })
     .unwrap();
     let after = std::fs::metadata(&file).unwrap().ino();
-    let absent = dir.join("absent.toml");
+    let absent = dir.path().join("absent.toml");
     edit_file(&absent, |_| Ok(())).unwrap();
     let created = absent.exists();
-    std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(before, after, "an unchanged file was replaced");
     assert!(!created, "a change that changed nothing created the file");
 }
@@ -338,13 +400,12 @@ fn no_op_edit_keeps_file() {
 #[test]
 fn mixed_line_endings_kept() {
     let original = "[origin]\r\nnote = \"\"\"a\nb\"\"\"\n[[source]]\npath = \"/mnt/disk\"\n";
-    let (dir, file) = scratch_file("mixed", original);
+    let (_dir, file) = scratch_file(original);
     edit_file(&file, |lines| {
         add_source_to(lines, &SourceEntry::new("/mnt/new"), Path::new("/home/p"))
     })
     .unwrap();
     let text = std::fs::read_to_string(&file).unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
     assert!(
         text.starts_with("[origin]\r\nnote = \"\"\"a\nb\"\"\"\n"),
         "{text:?}"
@@ -393,8 +454,6 @@ fn one_folder_stops_being_read_inside() {
     assert_eq!(parsed.sources[1].content, Some(false));
 }
 
-/// A file that is not TOML at all keeps the search running, with nothing
-/// recorded about the person.
 #[test]
 fn broken_file_disables_privacy() {
     let parsed = read_text("this is not = = toml [[[");
@@ -405,7 +464,6 @@ fn broken_file_disables_privacy() {
     assert!(!parsed.history.enabled);
 }
 
-/// One bad value loses its own table, not the rest of the file.
 #[test]
 fn bad_value_keeps_valid_tables() {
     let text = "[defaults]\ncontent = false\n\n[origin]\nenabled = true\n\n\
@@ -418,7 +476,6 @@ fn bad_value_keeps_valid_tables() {
     assert_eq!(parsed.sources, vec![SourceEntry::new("/mnt/data")]);
 }
 
-/// A header with a comment after it is still the same table.
 #[test]
 fn commented_headers_are_recognized() {
     let text = "[defaults]  # mine\ncontent = true\n\n[[source]] # usb\npath = \"/mnt/disk\"\n";
@@ -432,7 +489,6 @@ fn commented_headers_are_recognized() {
     assert!(find_source(&lines, Path::new("/mnt/disk")).is_some());
 }
 
-/// A path is matched by its value, however the file spells it.
 #[test]
 fn folder_found_by_path_value() {
     for (line, path) in [
@@ -451,31 +507,10 @@ fn folder_found_by_path_value() {
     assert_eq!(find_source(&lines, Path::new("/mnt/other")), None);
 }
 
-fn scratch(name: &str) -> PathBuf {
-    use std::os::unix::fs::DirBuilderExt;
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.subsec_nanos());
-    let dir = std::env::temp_dir().join(format!(
-        "big-search-config-{name}-{}-{nanos}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    // Created here and only here: a path someone else planted fails the test.
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&dir)
-        .expect("create a fresh scratch directory");
-    dir
-}
-
-/// A file that exists but cannot be read is never replaced.
 #[test]
 fn unreadable_file_stays_untouched() {
-    let dir = scratch("unreadable");
-    let file = dir.join("config.toml");
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.toml");
     let latin1 = b"[[source]]\npath = \"/mnt/M\xfasica\"\n";
     std::fs::write(&file, latin1).unwrap();
     let result = edit_file(&file, |lines| {
@@ -484,16 +519,14 @@ fn unreadable_file_stays_untouched() {
     });
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
     assert_eq!(std::fs::read(&file).unwrap(), latin1);
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// An edit keeps the file's mode and writes through a symbolic link.
 #[test]
 fn an_edit_keeps_mode_and_link() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = scratch("link");
-    let target = dir.join("dotfiles.toml");
-    let link = dir.join("config.toml");
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("dotfiles.toml");
+    let link = dir.path().join("config.toml");
     std::fs::write(&target, "[defaults]\ncontent = true\n").unwrap();
     std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
     std::os::unix::fs::symlink(&target, &link).unwrap();
@@ -515,11 +548,8 @@ fn an_edit_keeps_mode_and_link() {
             .defaults
             .content
     );
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// The disk budget fits the disk it is on, and a number written by hand
-/// wins.
 #[test]
 fn the_budget_fits_the_disk() {
     const GIB: u64 = 1 << 30;
@@ -529,8 +559,6 @@ fn the_budget_fits_the_disk() {
     assert_eq!(history_budget_bytes(0, 20 * GIB), GIB);
 }
 
-/// A choice another build added reads as the default, and leaves the rest of
-/// the file, its folders included, as written.
 #[test]
 fn unknown_choice_keeps_the_rest() {
     let config = parse(
@@ -557,7 +585,6 @@ fn unknown_choice_keeps_the_rest() {
     );
 }
 
-/// A folder whose name needs escaping in the file is still found.
 #[test]
 fn an_escaped_folder_path_is_found() {
     let path = Path::new("/mnt/a \"quoted\" \\ disk");
@@ -566,8 +593,6 @@ fn an_escaped_folder_path_is_found() {
     assert!(find_source(&lines, path).is_some(), "{lines:?}");
 }
 
-/// A line break or another control character in a folder name stays inside
-/// its one line of TOML.
 #[test]
 fn control_characters_stay_valid_toml() {
     let path = Path::new("/home/u/notes\nold\u{1}\u{7f}\ttab");
@@ -579,7 +604,6 @@ fn control_characters_stay_valid_toml() {
     assert!(find_source(&lines, path).is_some());
 }
 
-/// The home folder a file without folders stands for gets its own block.
 #[test]
 fn implicit_home_gets_written() {
     let mut lines = vec!["[defaults]".to_owned(), "content = true".to_owned()];
@@ -591,7 +615,6 @@ fn implicit_home_gets_written() {
     assert_eq!(parsed.sources[0].content, Some(false));
 }
 
-/// A folder the file does not list is not added back.
 #[test]
 fn unlisted_folder_is_refused() {
     let mut lines = vec!["[[source]]".to_owned(), "path = \"/mnt/disk\"".to_owned()];
@@ -600,7 +623,6 @@ fn unlisted_folder_is_refused() {
     assert_eq!(lines, before);
 }
 
-/// The first folder added brings the home folder with it, once.
 #[test]
 fn first_folder_keeps_home() {
     let home = Path::new("/home/p");
@@ -614,49 +636,45 @@ fn first_folder_keeps_home() {
     );
 }
 
-fn scratch_file(name: &str, text: &str) -> (PathBuf, PathBuf) {
-    let dir = scratch(name);
-    let file = dir.join("config.toml");
+fn scratch_file(text: &str) -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.toml");
     std::fs::write(&file, text).unwrap();
     (dir, file)
 }
 
-/// A file that does not parse is not edited: a folder added to it could land
-/// as a second block for one folder, or the rewrite could drop the rest.
+/// The folder could land as a second block, or the rewrite could drop the rest of the
+/// file.
 #[test]
 fn broken_file_refuses_new_folder() {
     let original = "[[source]]\npath = \"/home/p\"\ncontent = = true\n";
-    let (dir, file) = scratch_file("broken", original);
+    let (_dir, file) = scratch_file(original);
     let result = edit_file(&file, |lines| {
         add_source_to(lines, &SourceEntry::new("/mnt/new"), Path::new("/home/p"))
     });
     let left = std::fs::read_to_string(&file).unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
     assert_eq!(left, original);
 }
 
-/// A file somebody made read-only is not replaced by the rename.
 #[test]
 fn read_only_file_is_kept() {
     use std::os::unix::fs::PermissionsExt;
     let original = "[defaults]\ncontent = true\n";
-    let (dir, file) = scratch_file("read-only", original);
+    let (_dir, file) = scratch_file(original);
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
     let result = edit_file(&file, |lines| {
         set_in_table(lines, "[defaults]", &[("content", "false")]);
         Ok(())
     });
     let left = std::fs::read_to_string(&file).unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
     assert_eq!(left, original);
 }
 
-/// Two writers at once keep each other's changes.
 #[test]
 fn concurrent_writers_keep_both() {
-    let (dir, file) = scratch_file("concurrent", "[defaults]\n");
+    let (_dir, file) = scratch_file("[defaults]\n");
     let writers: Vec<_> = ["a", "b"]
         .into_iter()
         .map(|prefix| {
@@ -677,7 +695,6 @@ fn concurrent_writers_keep_both() {
         writer.join().unwrap();
     }
     let text = std::fs::read_to_string(&file).unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
     let table: toml::Table = toml::from_str(&text).unwrap();
     assert_eq!(table["defaults"].as_table().unwrap().len(), 80, "{text}");
 }
@@ -685,28 +702,25 @@ fn concurrent_writers_keep_both() {
 #[test]
 fn inline_table_edit_refused() {
     let original = "defaults = { content = true }\n";
-    let (dir, file) = scratch_file("inline", original);
+    let (_dir, file) = scratch_file(original);
     let refused = edit_file(&file, |lines| {
         set_in_table(lines, "[defaults]", &[("content", "false")]);
         Ok(())
     })
     .expect_err("a second [defaults] table is invalid TOML");
     let text = std::fs::read_to_string(&file).unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
     assert_eq!(text, original);
 }
 
-/// A file written with Windows line endings keeps them.
 #[test]
 fn crlf_file_stays_crlf() {
-    let (dir, file) = scratch_file("crlf", "# mine\r\n[defaults]\r\ncontent = true\r\n");
+    let (_dir, file) = scratch_file("# mine\r\n[defaults]\r\ncontent = true\r\n");
     edit_file(&file, |lines| {
         set_in_table(lines, "[defaults]", &[("content", "false")]);
         Ok(())
     })
     .unwrap();
     let text = std::fs::read_to_string(&file).unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(text, "# mine\r\n[defaults]\r\ncontent = false\r\n");
 }

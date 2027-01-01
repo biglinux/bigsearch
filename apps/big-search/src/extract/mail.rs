@@ -1,16 +1,13 @@
-//! An e-mail message saved as a file (`.eml`, RFC 5322 with MIME): its headers
-//! and the text of its body, decoded.
-//!
-//! The text keeps the headers a reader looks at (Subject, From, To, Date) as
-//! lines, then the body: the plain-text part when there is one, else the HTML
-//! part read as text. Base64 and quoted-printable bodies and RFC 2047 encoded
-//! headers (`=?UTF-8?B?…?=`) are decoded; attachments are left out. The subject
-//! is the message's own title.
+//! An e-mail message saved as a file (`.eml`, RFC 5322 with MIME). Its text is the
+//! Subject, From, To and Date headers as lines, then the plain-text part of the body,
+//! or the HTML part read as text. Attachments are left out.
+use super::decode::{undeclared, windows_1252};
+use super::lossy_utf8;
 
-/// Parts read from nested `multipart/*`, against a message built to recurse.
+/// Nested `multipart/*` levels read, against a message built to recurse.
 const MAX_DEPTH: usize = 6;
 
-/// The headers a message's text opens with, as written there and by name.
+/// The label written in the text, and the header it comes from.
 const INDEXED_HEADERS: [(&str, &str); 4] = [
     ("Subject", "subject"),
     ("From", "from"),
@@ -18,16 +15,15 @@ const INDEXED_HEADERS: [(&str, &str); 4] = [
     ("Date", "date"),
 ];
 
-/// The text of a message and its subject.
-///
-/// The message is read as Latin-1 (one character per byte, nothing lost) so it
-/// can be split into headers and parts before each body is decoded by its own
+/// The text of a message and its subject. The message is split as Latin-1, one
+/// character per byte with nothing lost, and each body is then decoded by its own
 /// charset.
-pub(crate) fn read_eml(bytes: &[u8]) -> Option<(String, Option<String>)> {
+pub fn mail_text(bytes: &[u8]) -> Option<(String, Option<String>)> {
     let message: String = bytes.iter().map(|&b| char::from(b)).collect();
     let message = message.replace("\r\n", "\n");
     let (headers, body) = split_message(&message);
-    let header = |name: &str| header_value(headers, name).map(|v| decode_words(&raw_text(&v)));
+    let header =
+        |name: &str| header_value(headers, name).map(|v| decode_words(&undeclared(bytes_of(&v))));
     let subject = header("subject").filter(|s| !s.trim().is_empty());
     let mut text = String::new();
     for (label, name) in INDEXED_HEADERS {
@@ -40,12 +36,11 @@ pub(crate) fn read_eml(bytes: &[u8]) -> Option<(String, Option<String>)> {
     (!text.trim().is_empty()).then_some((text, subject))
 }
 
-/// Headers and body: they part at the first empty line.
 fn split_message(message: &str) -> (&str, &str) {
     message.split_once("\n\n").unwrap_or((message, ""))
 }
 
-/// The value of header `name` (case-insensitive), folded lines joined.
+/// Folded lines are joined with a space.
 fn header_value(headers: &str, name: &str) -> Option<String> {
     let mut value: Option<String> = None;
     for line in headers.lines() {
@@ -68,7 +63,7 @@ fn header_value(headers: &str, name: &str) -> Option<String> {
     value
 }
 
-/// A parameter of a header value: `boundary` of `multipart/mixed; boundary="x"`.
+/// `boundary` of `multipart/mixed; boundary="x"`.
 fn parameter(value: &str, name: &str) -> Option<String> {
     value.split(';').skip(1).find_map(|part| {
         let (key, v) = part.split_once('=')?;
@@ -78,7 +73,6 @@ fn parameter(value: &str, name: &str) -> Option<String> {
     })
 }
 
-/// The readable text of a body: a plain-text part first, else an HTML one.
 fn body_text(headers: &str, body: &str, depth: usize) -> Option<String> {
     let content_type = header_value(headers, "content-type").unwrap_or_else(|| "text/plain".into());
     let kind = content_type
@@ -109,16 +103,18 @@ fn body_text(headers: &str, body: &str, depth: usize) -> Option<String> {
         "quoted-printable" => quoted_printable(&bytes_of(body)),
         _ => bytes_of(body),
     };
-    let text = decode_charset(&raw, parameter(&content_type, "charset").as_deref());
+    let text = decode_charset(
+        raw,
+        &parameter(&content_type, "charset").unwrap_or_default(),
+    );
     Some(if kind == "text/html" {
-        crate::extract::html_text(&text)
+        super::html_text(&text)
     } else {
         text
     })
 }
 
-/// The text of a multipart body: one part of an alternative, every readable
-/// part of any other kind.
+/// One part of a `multipart/alternative`, every readable part of any other kind.
 fn multipart_text(kind: &str, content_type: &str, body: &str, depth: usize) -> Option<String> {
     if depth == MAX_DEPTH {
         return None;
@@ -161,7 +157,6 @@ fn content_kind(headers: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// The bytes a Latin-1 reading stands for.
 fn bytes_of(latin1: &str) -> Vec<u8> {
     latin1
         .chars()
@@ -169,42 +164,51 @@ fn bytes_of(latin1: &str) -> Vec<u8> {
         .collect()
 }
 
-/// A header written raw in UTF-8, as many clients do, read back as UTF-8.
-fn raw_text(latin1: &str) -> String {
-    String::from_utf8(bytes_of(latin1)).unwrap_or_else(|_| latin1.to_owned())
-}
-
-/// Bytes in a charset as text: UTF-8 (lossy), else Latin-1 / Windows-1252,
-/// byte for character, which is what old mail clients send.
-fn decode_charset(bytes: &[u8], charset: Option<&str>) -> String {
-    let latin = charset.is_some_and(|c| {
-        let c = c.to_ascii_lowercase();
-        c.contains("8859") || c.contains("1252") || c == "latin1"
-    });
-    if latin {
-        bytes.iter().map(|&b| char::from(b)).collect()
+/// Text of a charset this does not read keeps its ASCII words.
+fn decode_charset(bytes: Vec<u8>, charset: &str) -> String {
+    let charset = charset.to_ascii_lowercase();
+    if charset.ends_with("8859-15") {
+        bytes.into_iter().map(latin_9).collect()
+    } else if ["8859-1", "1252", "latin1"]
+        .iter()
+        .any(|western| charset.ends_with(western))
+    {
+        bytes.into_iter().map(windows_1252).collect()
+    } else if ["", "us-ascii", "utf-8"].contains(&charset.as_str()) {
+        undeclared(bytes)
     } else {
-        String::from_utf8_lossy(bytes).into_owned()
+        lossy_utf8(bytes)
     }
 }
 
-/// Longest encoded word read. RFC 2047 allows 75 characters, but some mailers
-/// write a whole subject as one word; RFC 5322 still ends a line at 998. The
-/// limit keeps each search for "?=" local, so a header of unterminated "=?"
-/// costs linear time.
+/// ISO 8859-15: Latin-1 with eight signs replaced by the euro and letters.
+fn latin_9(byte: u8) -> char {
+    match byte {
+        0xA4 => '€',
+        0xA6 => 'Š',
+        0xA8 => 'š',
+        0xB4 => 'Ž',
+        0xB8 => 'ž',
+        0xBC => 'Œ',
+        0xBD => 'œ',
+        0xBE => 'Ÿ',
+        _ => windows_1252(byte),
+    }
+}
+
+/// RFC 2047 allows 75 characters, but some mailers write a whole subject as one word,
+/// and RFC 5322 ends a line at 998. The limit keeps each search for `?=` local, so a
+/// header of unterminated `=?` costs linear time.
 const MAX_ENCODED_WORD: usize = 998;
 
-/// RFC 2047 encoded words in a header: "=?UTF-8?B?w4l…?=", "=?iso-8859-1?Q?Ol=E1?=".
+/// RFC 2047 encoded words: `=?UTF-8?B?w4l…?=`, `=?iso-8859-1?Q?Ol=E1?=`.
 fn decode_words(value: &str) -> String {
     let mut out = String::new();
     let mut rest = value;
     let mut after_word = false;
     while let Some(start) = rest.find("=?") {
         let decoded = (|| {
-            let mut end = (start + MAX_ENCODED_WORD).min(rest.len());
-            while !rest.is_char_boundary(end) {
-                end -= 1;
-            }
+            let end = rest.floor_char_boundary(start + MAX_ENCODED_WORD);
             let inner = &rest[start + 2..end];
             let (charset, inner) = inner.split_once('?')?;
             let (encoding, inner) = inner.split_once('?')?;
@@ -215,7 +219,7 @@ fn decode_words(value: &str) -> String {
                 _ => return None,
             };
             let consumed = 2 + charset.len() + 1 + encoding.len() + 1 + text.len() + 2;
-            Some((decode_charset(&bytes, Some(charset)), consumed))
+            Some((decode_charset(bytes, charset), consumed))
         })();
         let Some((word, consumed)) = decoded else {
             out.push_str(&rest[..start + 2]);
@@ -223,7 +227,7 @@ fn decode_words(value: &str) -> String {
             after_word = false;
             continue;
         };
-        // Whitespace between two encoded words is not part of the text.
+        // RFC 2047 drops the whitespace between two encoded words.
         let gap = &rest[..start];
         if !(after_word && gap.trim().is_empty()) {
             out.push_str(gap);
@@ -236,7 +240,7 @@ fn decode_words(value: &str) -> String {
     out
 }
 
-/// Base64 decoded, ignoring line breaks and anything outside the alphabet.
+/// Line breaks and anything outside the alphabet are ignored.
 fn base64(text: &str) -> Vec<u8> {
     let value = |c: u8| match c {
         b'A'..=b'Z' => Some(c - b'A'),
@@ -259,7 +263,7 @@ fn base64(text: &str) -> Vec<u8> {
     out
 }
 
-/// Quoted-printable decoded: "=E1" a byte, "=" at a line's end a soft break.
+/// `=E1` is a byte, `=` at a line's end a soft break.
 fn quoted_printable(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -302,7 +306,7 @@ Segue o or=C3=A7amento, com valores =\r\natualizados.\r\n\
 --b2\r\nContent-Type: text/html\r\n\r\n<p>Segue o <b>or&ccedil;amento</b></p>\r\n--b2--\r\n\
 --b1\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=a.pdf\r\n\
 Content-Transfer-Encoding: base64\r\n\r\nJVBERi0=\r\n--b1--\r\n";
-        let (text, subject) = read_eml(eml.as_bytes()).expect("text");
+        let (text, subject) = mail_text(eml.as_bytes()).expect("text");
         assert_eq!(subject.as_deref(), Some("Orçamento da reforma"));
         assert!(
             text.starts_with("Subject: Orçamento da reforma\nFrom: João <joao@example.org>\n"),
@@ -319,18 +323,43 @@ Content-Transfer-Encoding: base64\r\n\r\nJVBERi0=\r\n--b1--\r\n";
     #[test]
     fn encoded_bodies_and_charsets_decode() {
         let eml = "Subject: Aviso\nContent-Type: text/html; charset=utf-8\nContent-Transfer-Encoding: base64\n\nPHA+UmV1bmnDo288L3A+\n";
-        let (text, _) = read_eml(eml.as_bytes()).expect("text");
+        let (text, _) = mail_text(eml.as_bytes()).expect("text");
         assert!(text.contains("Reunião"), "{text}");
         let latin = b"Subject: Ola\nContent-Type: text/plain; charset=ISO-8859-1\n\nRelat\xf3rio\n";
-        assert!(read_eml(latin).expect("text").0.contains("Relatório"));
+        assert!(mail_text(latin).expect("text").0.contains("Relatório"));
+        let latin_9 = b"Content-Type: text/plain; charset=ISO-8859-15\n\n10 \xa4, c\xbdur\n";
+        assert!(mail_text(latin_9).expect("text").0.contains("10 €, cœur"));
+        // Most mail that says Latin-1 is Windows-1252, whose 0x9C is a letter.
+        for charset in ["windows-1252", "iso-8859-1"] {
+            let mut eml = format!("Content-Type: text/plain; charset={charset}\n\n").into_bytes();
+            eml.extend_from_slice(b"Le chef-d'\x9cuvre\n");
+            let (text, _) = mail_text(&eml).expect("text");
+            assert!(text.contains("Le chef-d'œuvre"), "{charset}: {text}");
+        }
+        let polish = b"Content-Type: text/plain; charset=iso-8859-2\n\nStrona gb\xf3wna\n";
+        assert!(!mail_text(polish).expect("text").0.contains('ó'));
     }
 
     /// RFC 2046, section 5.1: a part may have no headers, and is then plain text.
     #[test]
     fn headerless_part_keeps_first_paragraph() {
         let eml = "Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\r\nPrimeiro\r\n\r\nSegundo\r\n--b--\r\n";
-        let (text, _) = read_eml(eml.as_bytes()).expect("text");
+        let (text, _) = mail_text(eml.as_bytes()).expect("text");
         assert_eq!(text.trim(), "Primeiro\n\nSegundo");
+    }
+
+    #[test]
+    fn nested_parts_read_to_depth_limit() {
+        let nested = |levels: usize| {
+            let part = (0..levels).rev().fold("\nzebra\n".to_owned(), |inner, level| {
+                format!(
+                    "Content-Type: multipart/mixed; boundary=b{level}\n\n--b{level}\n{inner}--b{level}--\n"
+                )
+            });
+            mail_text(part.as_bytes())
+        };
+        assert!(nested(MAX_DEPTH).expect("text").0.contains("zebra"));
+        assert!(nested(MAX_DEPTH + 1).is_none_or(|(text, _)| !text.contains("zebra")));
     }
 
     #[test]

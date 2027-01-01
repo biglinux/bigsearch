@@ -1,12 +1,12 @@
-use super::disk::filesystem_id;
 use super::shared_history::identity_at;
+use super::store::{BEHIND_LINK, follow_renames};
 use super::*;
 
 pub(super) fn store_with(conn: Connection, dir: &Path) -> History {
     History {
         conn: Some(conn),
         objects: dir.join("objects"),
-        support: Support::Ready,
+        unavailable: None,
         hopeless_devices: Vec::new(),
         budget_bytes: 0,
         keep_versions: 1,
@@ -20,10 +20,11 @@ pub(super) fn store_with(conn: Connection, dir: &Path) -> History {
         started_at: 0,
         gone: HashMap::new(),
         restored: HashMap::new(),
+        copying: HashMap::new(),
     }
 }
 
-fn version_owners(conn: &Connection) -> Vec<(String, String)> {
+pub(super) fn version_owners(conn: &Connection) -> Vec<(String, String)> {
     conn.prepare(
         "SELECT f.current_path, v.object FROM versions v JOIN files f ON f.id = v.file_id
           ORDER BY v.object",
@@ -35,8 +36,26 @@ fn version_owners(conn: &Connection) -> Vec<(String, String)> {
     .collect()
 }
 
-/// `mv a.md b.md` over a document with its own history keeps every version
-/// of both under the new name.
+/// A pendrive that cannot share blocks says nothing of the home's documents.
+#[test]
+fn foreign_disk_refuses_only_itself() {
+    let dir = crate::test_env::scratch_dir("bs-history-foreign");
+    let mut store = store_with(open_store(&dir.join("history.sqlite")).unwrap(), &dir);
+    let here = std::fs::metadata(&*dir).unwrap();
+    let foreign = std::fs::metadata("/proc/self").unwrap();
+
+    store.note_refusal(&foreign, Refusal::Device);
+    assert_eq!(store.unavailable(), None);
+    assert_eq!(store.unavailable_for(Some(&here)), None);
+    assert_eq!(
+        store.unavailable_for(Some(&foreign)),
+        Some(Unavailable::NoReflink)
+    );
+
+    store.note_refusal(&here, Refusal::Store(Unavailable::NoReflink));
+    assert_eq!(store.unavailable(), Some(Unavailable::NoReflink));
+}
+
 #[test]
 fn rename_over_a_kept_document() {
     let dir = crate::test_env::scratch_dir("bs-history-rename");
@@ -72,9 +91,8 @@ fn rename_over_a_kept_document() {
     );
 }
 
-/// A row whose document was found gone takes part in no rename: one at the
-/// destination held nothing the rename overwrote, and one at the source
-/// moves only with its own file. Both are parked.
+/// A row found gone at the destination held nothing the rename overwrote, and
+/// one at the source moves only with its own file.
 #[test]
 fn rename_with_a_missing_document() {
     let dir = crate::test_env::scratch_dir("bs-history-rename-missing");
@@ -119,9 +137,7 @@ fn rename_with_a_missing_document() {
     );
 }
 
-/// The row at a saved document's path is its own when it records the file,
-/// or another file the service heard arrive (an editor's save); it is parked
-/// for one that arrived unheard: where its document was found gone, or born
+/// A file arrives unheard where the document was found gone, or when it was born
 /// before the run began.
 #[test]
 fn path_row_kept_or_parked() {
@@ -169,8 +185,6 @@ fn path_row_kept_or_parked() {
     }
 }
 
-/// A path that is not UTF-8 never finds the row of the file whose name its
-/// lossy form spells.
 #[test]
 fn non_utf8_path_has_no_row() {
     use std::os::unix::ffi::OsStrExt;
@@ -185,8 +199,6 @@ fn non_utf8_path_has_no_row() {
     assert_eq!(file_id_for_path(&conn, latin1).unwrap(), None);
 }
 
-/// After a restart the pass over the catalogue checks only what the newest
-/// version does not already hold, without touching the disk.
 #[test]
 fn catalogue_pass_skips_kept_documents() {
     let dir = crate::test_env::scratch_dir("bs-history-unkept");
@@ -222,21 +234,20 @@ fn disabled_store_erases_its_files() {
     let _env = crate::test_env::env_lock();
     let xdg_data = crate::test_env::scratch_dir("bs-history-erase");
     let _data_home = crate::test_env::EnvVarGuard::set("XDG_DATA_HOME", xdg_data.to_str().unwrap());
-    let objects = crate::config::history_dir().join("objects/ab");
+    let objects = crate::paths::history_dir().join("objects/ab");
     std::fs::create_dir_all(&objects).unwrap();
     std::fs::write(objects.join("cdef"), "kept").unwrap();
-    drop(open_store(&crate::config::history_db_path()).unwrap());
+    drop(open_store(&crate::paths::history_db_path()).unwrap());
 
     let mut store = History::open(&big_search_config::FileHistory {
         enabled: false,
         ..Default::default()
     });
     store.forget_everything().unwrap();
-    assert!(!crate::config::history_dir().join("objects").exists());
-    assert!(!crate::config::history_db_path().exists());
+    assert!(!crate::paths::history_dir().join("objects").exists());
+    assert!(!crate::paths::history_db_path().exists());
 }
 
-/// Two objects never collide, and each lands in a shard.
 #[test]
 fn every_object_gets_its_own_name() {
     let first = object_name().unwrap();
@@ -246,7 +257,10 @@ fn every_object_gets_its_own_name() {
     assert_eq!(&first[2..3], "/");
 }
 
-fn store_with_versions(name: &str, objects: &[&str]) -> (crate::test_env::ScratchDir, History) {
+pub(super) fn store_with_versions(
+    name: &str,
+    objects: &[&str],
+) -> (crate::test_env::ScratchDir, History) {
     let dir = crate::test_env::scratch_dir(name);
     let conn = open_store(&dir.join("history.sqlite")).unwrap();
     conn.execute(
@@ -266,70 +280,36 @@ fn store_with_versions(name: &str, objects: &[&str]) -> (crate::test_env::Scratc
     (dir, store)
 }
 
-fn kept_objects(store: &History) -> Vec<String> {
-    let mut objects = store.all_object_names().unwrap();
+pub(super) fn kept_objects(store: &History) -> Vec<String> {
+    let mut objects: Vec<String> = (store.conn.as_ref().unwrap())
+        .prepare("SELECT object FROM versions")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
     objects.sort();
     objects
 }
 
-/// The sweep removes what a crash left, an object without a row and a row
-/// without an object, and keeps every version whose object is in place.
-#[test]
-fn sweep_drops_only_orphans() {
-    let (dir, mut store) = store_with_versions("bs-history-sweep", &["aa/kept", "aa/lost"]);
-    let shard = dir.join("objects/aa");
-    std::fs::create_dir_all(&shard).unwrap();
-    std::fs::write(shard.join("kept"), "v1").unwrap();
-    std::fs::write(shard.join("stray"), "v0").unwrap();
-    std::fs::write(dir.join("objects/notes.txt"), "not a shard").unwrap();
-
-    store.sweep_orphans().unwrap();
-    assert_eq!(kept_objects(&store), ["aa/kept"]);
-    assert!(shard.join("kept").exists());
-    assert!(!shard.join("stray").exists());
-    assert!(dir.join("objects/notes.txt").exists());
-}
-
-/// A shard the sweep cannot list is an error, never proof that its versions
-/// are gone: taking it for one would drop the rows, then the objects.
-#[test]
-fn unreadable_shard_keeps_versions() {
-    if crate::test_env::runs_as_root() {
-        return;
-    }
-    use std::os::unix::fs::PermissionsExt;
-    let (dir, mut store) = store_with_versions("bs-history-sweep-denied", &["bb/one"]);
-    let shard = dir.join("objects/bb");
-    std::fs::create_dir_all(&shard).unwrap();
-    std::fs::write(shard.join("one"), "v1").unwrap();
-    std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o000)).unwrap();
-
-    let swept = store.sweep_orphans();
-    std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(swept.is_err());
-    assert_eq!(kept_objects(&store), ["bb/one"]);
-    assert!(shard.join("one").exists());
-
-    // Nor is a folder of objects that cannot be listed.
-    std::fs::rename(dir.join("objects"), dir.join("elsewhere")).unwrap();
-    std::fs::write(dir.join("objects"), "not a folder").unwrap();
-    assert!(store.sweep_orphans().is_err());
-    assert_eq!(kept_objects(&store), ["bb/one"]);
-}
-
-/// Guards: persisted data: a restore overwrites the document next, so a state
-/// that could not be copied is an error, where an ordinary save goes unkept.
 #[test]
 fn uncopied_state_stops_a_restore() {
     let (dir, mut store, real, _) = alias_fixture("bs-history-uncopied");
     std::fs::write(&real, "unsaved work").unwrap();
-    let mut finish = |reason| {
+    let mut finish = |reason, refusal| {
         let mut version = copy_in_flight(&mut store, &dir, &real, "ff/copy");
         version.reason = reason;
-        store.finish_version(version, Err(Refusal::File))
+        store.finish_version(version, Err(refusal))
     };
-    assert!(!finish(Reason::Saved).unwrap());
-    assert!(finish(Reason::BeforeRestore).is_err());
+    for (refusal, outcome) in [
+        (Refusal::File, SaveOutcome::NotKept),
+        (Refusal::Busy, SaveOutcome::Busy),
+    ] {
+        assert_eq!(finish(Reason::Saved, refusal).unwrap(), outcome);
+    }
+    for refusal in [Refusal::File, Refusal::Busy] {
+        assert!(finish(Reason::BeforeRestore, refusal).is_err());
+    }
 }
 
 /// A store beside `real/a.txt` and `alias`, a link to `real`; returns the
@@ -361,9 +341,6 @@ fn insert_kept(conn: &Connection, path: &Path, id: i64, file: &Path) {
     .unwrap();
 }
 
-/// A restore through a spelling with versions kept under it is refused,
-/// naming both paths, when it leads to a file; with no file there, or no
-/// versions under it, it proceeds. The rows stay where they are.
 #[test]
 fn restore_through_kept_spelling() {
     let (dir, store, real, alias) = alias_fixture("bs-history-restore-spelling");
@@ -384,8 +361,8 @@ fn restore_through_kept_spelling() {
     assert_eq!(row_ids(history.lock().conn.as_ref().unwrap()), [1]);
 }
 
-/// Guards: concurrency: a restore between the look at the disk and the rename
-/// puts a file in the row, which what the disk said before is not about.
+/// The restore comes between the look at the disk and the rename, so what the
+/// disk said is about another file.
 #[test]
 fn row_restored_during_rename_stays() {
     let (dir, mut store, real, _alias) = alias_fixture("bs-history-restored-during-rename");
@@ -413,9 +390,6 @@ fn row_restored_during_rename_stays() {
     assert_eq!(missing_since(&store), Some(BEHIND_LINK));
 }
 
-/// Guards: persisted data: once the document a folder was moved to has versions
-/// of its own, a path through the link left behind lists and restores those;
-/// until then, the ones kept before the move.
 #[test]
 fn moved_document_answers_through_link() {
     let (_dir, store, real, alias) = alias_fixture("bs-history-moved-through-link");
@@ -438,7 +412,7 @@ fn moved_document_answers_through_link() {
     assert_eq!(old.len(), 1);
     history.check_restore_through(&alias, &real).unwrap_err();
     insert_kept(history.lock().conn.as_ref().unwrap(), &real, 2, &real);
-    // As a first copy that failed leaves the row.
+    // The row a failed first copy leaves.
     execute("DELETE FROM versions WHERE file_id = 2");
     assert_eq!(listed(), old);
     execute("DELETE FROM files WHERE id = 2");
@@ -459,18 +433,19 @@ fn copy_in_flight(store: &mut History, dir: &Path, real: &Path, name: &str) -> V
     std::fs::create_dir_all(object.parent().unwrap()).unwrap();
     std::fs::write(&object, "copied").unwrap();
     store.budget_unchecked = false;
+    let judged_for = store.row_at(real).unwrap().map_or(0, |kept| kept.id);
+    store.copying.insert(name.to_string(), judged_for);
     VersionToCopy {
         path: real.to_path_buf(),
         object,
         name: name.to_string(),
         metadata: std::fs::metadata(real).unwrap(),
         reason: Reason::Saved,
+        judged_at: Instant::now(),
+        saved_at: now_secs(),
     }
 }
 
-/// Guards: persisted data: a rename onto the path, or a forget, while the
-/// worker copies leaves the copy recorded under the row its path has, or
-/// removed with nothing recorded.
 #[test]
 fn copy_follows_rows_changed_meanwhile() {
     let (dir, mut store, real, _) = alias_fixture("bs-history-copy-race");
@@ -495,7 +470,10 @@ fn copy_follows_rows_changed_meanwhile() {
     )
     .unwrap();
     transaction.commit().unwrap();
-    assert!(store.finish_version(version, Ok(())).unwrap());
+    assert_eq!(
+        store.finish_version(version, Ok(())).unwrap(),
+        SaveOutcome::Kept
+    );
     let owner: i64 = store
         .conn
         .as_ref()
@@ -511,7 +489,10 @@ fn copy_follows_rows_changed_meanwhile() {
     let version = copy_in_flight(&mut store, &dir, &real, "ff/forgotten");
     let object = version.object.clone();
     store.forget(&[&real], None, None).unwrap();
-    assert!(!store.finish_version(version, Ok(())).unwrap());
+    assert_eq!(
+        store.finish_version(version, Ok(())).unwrap(),
+        SaveOutcome::NotKept
+    );
     assert!(!object.exists());
     assert_eq!(kept_objects(&store), Vec::<String>::new());
 
@@ -520,13 +501,109 @@ fn copy_follows_rows_changed_meanwhile() {
     let other = dir.join("real/other.txt");
     std::fs::write(&other, "another document").unwrap();
     insert_kept(store.conn.as_ref().unwrap(), &real, 3, &other);
-    assert!(!store.finish_version(version, Ok(())).unwrap());
+    assert_eq!(
+        store.finish_version(version, Ok(())).unwrap(),
+        SaveOutcome::NotKept
+    );
     assert!(!object.exists());
     assert_eq!(kept_objects(&store), ["object-3"]);
 }
 
-/// Guards: privacy action: a copy the database refused to record is removed,
-/// since a forget finds copies by their rows.
+/// Keep the undo of a restore over `real`, as a request does while the worker
+/// copies.
+fn restore_meanwhile(store: &mut History, real: &Path) -> String {
+    let metadata = std::fs::symlink_metadata(real).unwrap();
+    let file = identity(real, &metadata).unwrap();
+    let kept = store.row_at(real).unwrap();
+    let undo = store
+        .prepare_version(real, kept, metadata, file, Reason::BeforeRestore)
+        .unwrap()
+        .expect("no version holds this state yet");
+    std::fs::create_dir_all(undo.object.parent().unwrap()).unwrap();
+    std::fs::write(&undo.object, "undo").unwrap();
+    let name = undo.name.clone();
+    store.finish_version(undo, Ok(())).unwrap();
+    name
+}
+
+/// The objects of `real`'s versions, newest first.
+fn listed_objects(store: &History, real: &Path) -> Vec<String> {
+    let (_, versions) = store.kept_versions(&[real]).unwrap().expect("versions");
+    let below = |object: PathBuf| object.strip_prefix(&store.objects).unwrap().to_owned();
+    versions
+        .into_iter()
+        .map(|(version, _)| below(version.object).to_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Neither the copied state nor the version chosen may be lost, whether or not
+/// the document was saved again since.
+#[test]
+fn copy_kept_beside_restore() {
+    for (save_again, outcome) in [
+        ("replaced", SaveOutcome::Kept),
+        ("in place", SaveOutcome::Kept),
+        ("not saved", SaveOutcome::NotKept),
+    ] {
+        let (dir, mut store, real, _) = alias_fixture("bs-history-restore-during-copy");
+        store.keep_versions = 10;
+        store.keep_days = 30;
+        let conn = store.conn.as_ref().unwrap();
+        insert_kept(conn, &real, 1, &real);
+        conn.execute(
+            "INSERT INTO versions(file_id, saved_at, mtime_s, mtime_ns, size, object, reason)
+             VALUES (1, ?1, 0, 0, 1, 'chosen', 'saved')",
+            params![now_secs() - 5],
+        )
+        .unwrap();
+        let copied = copy_in_flight(&mut store, &dir, &real, "ff/copied");
+        let object = copied.object.clone();
+        if save_again == "replaced" {
+            let new = dir.join("real/new.txt");
+            std::fs::write(&new, "saved again").unwrap();
+            std::fs::rename(&new, &real).unwrap();
+        } else if save_again == "in place" {
+            std::fs::write(&real, "saved again").unwrap();
+        }
+        let undo = restore_meanwhile(&mut store, &real);
+        assert_eq!(
+            store.finish_version(copied, Ok(())).unwrap(),
+            outcome,
+            "{save_again}"
+        );
+        let mut expected = vec![undo.as_str(), "ff/copied", "chosen", "object-1"];
+        if outcome == SaveOutcome::NotKept {
+            expected.remove(1);
+        }
+        assert_eq!(listed_objects(&store, &real), expected, "{save_again}");
+        assert_eq!(
+            object.exists(),
+            outcome == SaveOutcome::Kept,
+            "{save_again}"
+        );
+    }
+}
+
+/// The new row may have the old one's id, and records the same file.
+#[test]
+fn forgotten_copy_dropped_after_restore() {
+    let (dir, mut store, real, _) = alias_fixture("bs-history-forget-during-copy");
+    insert_kept(store.conn.as_ref().unwrap(), &real, 1, &real);
+    let copied = copy_in_flight(&mut store, &dir, &real, "ff/copied");
+    let object = copied.object.clone();
+    store.forget(&[&real], None, None).unwrap();
+    std::fs::write(&real, "saved again").unwrap();
+    let undo = restore_meanwhile(&mut store, &real);
+    assert_eq!(row_ids(store.conn.as_ref().unwrap()), [1]);
+    assert_eq!(
+        store.finish_version(copied, Ok(())).unwrap(),
+        SaveOutcome::NotKept
+    );
+    assert_eq!(kept_objects(&store), [undo]);
+    assert!(!object.exists());
+}
+
+/// A forget finds copies by their rows.
 #[test]
 fn unrecorded_copy_removed() {
     let (dir, mut store, real, _) = alias_fixture("bs-history-unrecorded");
@@ -543,9 +620,7 @@ fn unrecorded_copy_removed() {
     assert!(!object.exists());
 }
 
-/// Guards: persisted data: a version recorded when its older ones cannot be
-/// thinned (a row the store cannot read) is reported kept and counted against
-/// the budget.
+/// An object name the store cannot read makes the thinning fail.
 #[test]
 fn version_kept_when_thinning_fails() {
     let (dir, mut store, real, _) = alias_fixture("bs-history-thinning-fails");
@@ -556,7 +631,10 @@ fn version_kept_when_thinning_fails() {
             .unwrap();
     }
     let version = copy_in_flight(&mut store, &dir, &real, "ff/kept");
-    assert!(store.finish_version(version, Ok(())).unwrap());
+    assert_eq!(
+        store.finish_version(version, Ok(())).unwrap(),
+        SaveOutcome::Kept
+    );
     assert!(store.budget_unchecked);
     let kept: i64 = store
         .conn
@@ -571,144 +649,12 @@ fn version_kept_when_thinning_fails() {
     assert_eq!(kept, 1);
 }
 
-/// A document untouched for longer than versions are kept, then saved over: what
-/// it said before is the only way back, and its days count from now.
-#[test]
-fn stale_document_keeps_its_way_back() {
-    const DAY: i64 = 24 * 60 * 60;
-    let (_dir, mut store) = store_with_versions("bs-history-stale", &["aa/a", "bb/b", "cc/c"]);
-    store.keep_versions = 10;
-    let now = store::now_secs();
-    let conn = store.conn.as_ref().unwrap();
-    for (object, saved_at) in [
-        ("aa/a", now - 90 * DAY),
-        ("bb/b", now - 40 * DAY),
-        ("cc/c", now),
-    ] {
-        conn.execute(
-            "UPDATE versions SET saved_at = ?2 WHERE object = ?1",
-            params![object, saved_at],
-        )
-        .unwrap();
-    }
-    // The newest costs nothing; of the other two, "bb/b" has the later successor.
-    let first_out = store.oldest_versions_totaling(1).unwrap();
-    assert_eq!(first_out[0].1, "aa/a");
-    let file_id = row_ids(store.conn.as_ref().unwrap())[0];
-    store.prune_file(file_id, now).unwrap();
-    assert_eq!(kept_objects(&store), ["bb/b", "cc/c"]);
-}
-
-/// Somebody who saves every twenty minutes for eight hours can go back hour by
-/// hour, and still to the days before.
-#[test]
-fn working_day_kept_by_the_hour() {
-    const HOUR: i64 = 60 * 60;
-    let days: Vec<String> = (0..8).map(|day| format!("day/{day}")).collect();
-    let days: Vec<&str> = days.iter().map(String::as_str).collect();
-    let (_dir, mut store) = store_with_versions("bs-history-workday", &days);
-    store.keep_versions = 10;
-    store.keep_days = 30;
-    // On a clock hour, so that the saves of an hour share it.
-    let morning = 500_000 * HOUR;
-    let conn = store.conn.as_ref().unwrap();
-    for (age, object) in (2..).zip(&days) {
-        conn.execute(
-            "UPDATE versions SET saved_at = ?2 WHERE object = ?1",
-            params![object, morning - age * 24 * HOUR],
-        )
-        .unwrap();
-    }
-    for save in 0..25 {
-        let now = morning + save * HOUR / 3;
-        conn.execute(
-            "INSERT INTO versions(file_id, saved_at, mtime_s, mtime_ns, size, object, reason)
-             VALUES (1, ?1, 0, 0, 1, ?2, 'saved')",
-            params![now, format!("save/{save:02}")],
-        )
-        .unwrap();
-        store.prune_file(1, now).unwrap();
-    }
-    let kept = kept_objects(&store);
-    // The days before up to the count, and the first state ever kept.
-    assert_eq!(
-        kept[..6],
-        ["day/0", "day/1", "day/2", "day/3", "day/4", "day/7"]
-    );
-    // The last save of each of the last hours, and the newest.
-    assert_eq!(
-        kept[6..],
-        ["save/14", "save/17", "save/20", "save/23", "save/24"]
-    );
-}
-
-/// Five days of work in a row, saved from 09:00 to 17:00: each leaves its last
-/// version, however often it was saved.
-#[test]
-fn working_days_each_keep_one() {
-    const HOUR: i64 = 60 * 60;
-    let label = |at: i64| {
-        let (day, minute) = (at / HOUR / 24 - 20_000, at / 60 % (24 * 60));
-        format!("{day} {:02}:{:02}", minute / 60, minute % 60)
-    };
-    for (minutes, last_day) in [
-        (20, ["13:40", "14:40", "15:40", "16:40", "17:00"]),
-        (60, ["13:00", "14:00", "15:00", "16:00", "17:00"]),
-        (120, ["09:00", "11:00", "13:00", "15:00", "17:00"]),
-    ] {
-        let (_dir, mut store) = store_with_versions("bs-history-workdays", &["aa/a"]);
-        store.keep_versions = 10;
-        store.keep_days = 30;
-        let conn = store.conn.as_ref().unwrap();
-        conn.execute("DELETE FROM versions", []).unwrap();
-        for day in 1..=5 {
-            let morning = (20_000 + day) * 24 * HOUR + 9 * HOUR;
-            for now in (morning..=morning + 8 * HOUR).step_by(minutes * 60) {
-                conn.execute(
-                    "INSERT INTO versions(file_id, saved_at, mtime_s, mtime_ns, size, object, reason)
-                     VALUES (1, ?1, 0, 0, 1, ?2, 'saved')",
-                    params![now, label(now)],
-                )
-                .unwrap();
-                store.prune_file(1, now).unwrap();
-            }
-        }
-        let mut expected = vec!["1 09:00".to_owned()];
-        expected.extend((1..=4).map(|day| format!("{day} 17:00")));
-        expected.extend(last_day.map(|time| format!("5 {time}")));
-        assert_eq!(kept_objects(&store), expected, "every {minutes} minutes");
-    }
-}
-
-/// A computer that starts with its clock years behind drops no version for it.
-#[test]
-fn early_clock_drops_nothing() {
-    const DAY: i64 = 24 * 60 * 60;
-    let days: Vec<String> = (0..8).map(|day| format!("day/{day}")).collect();
-    let days: Vec<&str> = days.iter().map(String::as_str).collect();
-    let (_dir, mut store) = store_with_versions("bs-history-early-clock", &days);
-    store.keep_versions = 10;
-    store.keep_days = 30;
-    let conn = store.conn.as_ref().unwrap();
-    let real_time = store::now_secs();
-    for (age, object) in (1..).zip(&days) {
-        conn.execute(
-            "UPDATE versions SET saved_at = ?2 WHERE object = ?1",
-            params![object, real_time - age * DAY],
-        )
-        .unwrap();
-    }
-    store.prune_file(1, real_time - 3650 * DAY).unwrap();
-    assert_eq!(kept_objects(&store), days);
-}
-
-/// The way back kept before a restore must not take the place of the version the
-/// person chose, which is read next.
+/// The caller reads the chosen version right after its undo is kept.
 #[test]
 fn restore_keeps_the_chosen_version() {
     let (dir, mut store, real, _) = alias_fixture("bs-history-chosen");
     store.keep_versions = 10;
-    let now = store::now_secs();
+    let now = now_secs();
     let conn = store.conn.as_ref().unwrap();
     insert_kept(conn, &real, 1, &real);
     conn.execute("UPDATE versions SET saved_at = ?1", params![now - 7200])
@@ -721,12 +667,14 @@ fn restore_keeps_the_chosen_version() {
     .unwrap();
     let mut version = copy_in_flight(&mut store, &dir, &real, "ff/undo");
     version.reason = Reason::BeforeRestore;
-    assert!(store.finish_version(version, Ok(())).unwrap());
+    assert_eq!(
+        store.finish_version(version, Ok(())).unwrap(),
+        SaveOutcome::Kept
+    );
     assert_eq!(kept_objects(&store), ["chosen", "ff/undo", "object-1"]);
 }
 
-/// Guards: privacy action: the name of a forgotten document is in no file of
-/// the store.
+/// The name must be in no file of the store, the write-ahead log included.
 #[test]
 fn forget_erases_the_name() {
     let dir = crate::test_env::scratch_dir("bs-history-forget-name");
@@ -746,9 +694,9 @@ fn forget_erases_the_name() {
         .unwrap();
     assert!(!holds_name());
 
-    // One that could not erase is finished by the next, which finds no row.
+    // A forget that could not erase is finished by the next, which finds no row.
     insert_kept(store.conn.as_ref().unwrap(), &file, 1, &file);
-    let other = Connection::open(dir.join("history.sqlite")).unwrap();
+    let other = open_store(&dir.join("history.sqlite")).unwrap();
     other
         .execute_batch("BEGIN; SELECT count(*) FROM files;")
         .unwrap();
@@ -765,9 +713,6 @@ fn forget_erases_the_name() {
     assert!(!holds_name());
 }
 
-/// Guards: privacy action: a copy that could not be deleted is reported and
-/// stays listed, by a forget of one document or of everything, and the other
-/// copies still go.
 #[test]
 fn undeletable_copy_reported() {
     let (dir, mut store, real, _) = alias_fixture("bs-history-undeletable");
@@ -788,8 +733,7 @@ fn undeletable_copy_reported() {
     assert_eq!(kept_objects(&store), ["object-1"]);
 }
 
-/// Ids of the rows left, in order.
-fn row_ids(conn: &Connection) -> Vec<i64> {
+pub(super) fn row_ids(conn: &Connection) -> Vec<i64> {
     conn.prepare("SELECT id FROM files ORDER BY id")
         .unwrap()
         .query_map([], |row| row.get(0))
@@ -798,9 +742,6 @@ fn row_ids(conn: &Connection) -> Vec<i64> {
         .collect()
 }
 
-/// Guards: privacy action: forget erases every row seen through the path:
-/// the rows kept under or parked from each spelling, and every row recorded
-/// for the file the path leads to, whoever they were kept for.
 #[test]
 fn forget_reaches_the_file_rows() {
     let (dir, mut store, real, alias) = alias_fixture("bs-history-forget-rows");
@@ -845,7 +786,6 @@ fn forget_reaches_the_file_rows() {
     assert_eq!(row_ids(store.conn.as_ref().unwrap()), Vec::<i64>::new());
 }
 
-/// Rows are never moved to a key that is not UTF-8: it would name no file.
 #[test]
 fn rename_into_non_utf8_refused() {
     use std::os::unix::ffi::OsStrExt;
@@ -874,146 +814,8 @@ fn rename_into_non_utf8_refused() {
     );
 }
 
-/// The store as it was created while rows recorded `st_dev` and every row
-/// needed a key, with one document and one version.
-const STORE_RECORDING_DEVICES: &str = "
-    CREATE TABLE files (
-        id INTEGER PRIMARY KEY,
-        current_path TEXT NOT NULL UNIQUE,
-        dev INTEGER,
-        ino INTEGER,
-        created_at INTEGER NOT NULL,
-        missing_since INTEGER,
-        born INTEGER
-    );
-    CREATE INDEX idx_files_dev_ino ON files(dev, ino);
-    CREATE TABLE versions (
-        id INTEGER PRIMARY KEY,
-        file_id INTEGER NOT NULL REFERENCES files(id),
-        saved_at INTEGER NOT NULL,
-        mtime_s INTEGER NOT NULL,
-        mtime_ns INTEGER NOT NULL,
-        size INTEGER NOT NULL,
-        object TEXT NOT NULL,
-        reason TEXT NOT NULL,
-        was_named TEXT
-    );
-    INSERT INTO files(id, current_path, dev, ino, created_at, missing_since, born)
-    VALUES (4, '/d/a.md', 1, 2, 3, NULL, 5);
-    INSERT INTO versions(file_id, saved_at, mtime_s, mtime_ns, size, object, reason)
-    VALUES (4, 6, 7, 8, 9, 'ab/cd', 'saved');
-";
-
-/// A migrated row: key, filesystem, inode, created, missing since, born,
-/// parked from.
-type MigratedRow = (
-    Option<String>,
-    Option<i64>,
-    i64,
-    i64,
-    Option<i64>,
-    Option<i64>,
-    Option<String>,
-);
-
-/// [`STORE_RECORDING_DEVICES`] at `db`, with a second document kept at
-/// `kept_here`.
-fn write_store_recording_devices(db: &Path, kept_here: &Path) {
-    let old = Connection::open(db).unwrap();
-    old.execute_batch(STORE_RECORDING_DEVICES).unwrap();
-    old.execute(
-        "INSERT INTO files(id, current_path, dev, ino, created_at) VALUES (6, ?1, 1, 2, 3)",
-        params![kept_here.to_str().unwrap()],
-    )
-    .unwrap();
-}
-
-/// The rows of a migrated store, in id order.
-fn migrated_rows(conn: &Connection) -> Vec<MigratedRow> {
-    conn.prepare(
-        "SELECT current_path, fs, ino, created_at, missing_since, born, parked_from
-           FROM files ORDER BY id",
-    )
-    .unwrap()
-    .query_map([], |row| {
-        Ok((
-            row.get(0)?,
-            row.get(1)?,
-            row.get(2)?,
-            row.get(3)?,
-            row.get(4)?,
-            row.get(5)?,
-            row.get(6)?,
-        ))
-    })
-    .unwrap()
-    .map(Result::unwrap)
-    .collect()
-}
-
-/// Guards: persisted format: a store whose rows recorded `st_dev` and all
-/// needed a key opens with its rows, versions and indexes kept, each keyed
-/// row given its folder's filesystem (none when the folder is gone), and
-/// takes a row with none.
-#[test]
-fn store_recording_devices_migrated() {
-    let dir = crate::test_env::scratch_dir("bs-history-migrate");
-    let db = dir.join("history.sqlite");
-    let kept_here = dir.join("b.md");
-    write_store_recording_devices(&db, &kept_here);
-
-    let conn = open_store(&db).unwrap();
-    let rows = migrated_rows(&conn);
-    let here = filesystem_id(&dir, &std::fs::metadata(&dir).unwrap()).unwrap();
-    assert_eq!(
-        rows,
-        [
-            (Some("/d/a.md".to_string()), None, 2, 3, None, Some(5), None),
-            (
-                kept_here.to_str().map(str::to_string),
-                Some(here),
-                2,
-                3,
-                None,
-                None,
-                None
-            ),
-        ]
-    );
-    assert_eq!(
-        version_owners(&conn),
-        [("/d/a.md".to_string(), "ab/cd".to_string())]
-    );
-    let index: Option<String> = conn
-        .query_row(
-            "SELECT name FROM pragma_index_list('files') WHERE name = 'idx_files_fs_ino'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()
-        .unwrap();
-    assert!(index.is_some(), "the identity index is missing");
-    conn.execute(
-        "INSERT INTO files(id, current_path, created_at) VALUES (5, NULL, 0)",
-        [],
-    )
-    .unwrap();
-    let dangling: Option<i64> = conn
-        .query_row("SELECT 1 FROM pragma_foreign_key_check", [], |row| {
-            row.get(0)
-        })
-        .optional()
-        .unwrap();
-    assert_eq!(dangling, None);
-    assert!(
-        conn.execute("DELETE FROM files WHERE id = 4", []).is_err(),
-        "versions still refer to their row"
-    );
-}
-
-/// The filesystem in a file's identity is the `f_fsid` coreutils reports
-/// (its two words printed in the other order), or the device number where
-/// the filesystem reports none.
+/// The oracle is coreutils, which prints the two words of `f_fsid` in the other
+/// order.
 #[test]
 #[expect(
     clippy::disallowed_methods,

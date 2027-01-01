@@ -1,0 +1,36 @@
+# Makes the folders that big-search.service binds into its sandbox, which have to
+# exist before that sandbox is set up. In a user unit a pre-start step outside
+# the sandbox (`ExecStartPre=+`) cannot do it: systemd fails to build the mount
+# namespace of such a step beside TemporaryFileSystem=.
+[Unit]
+Description=Create the folders big-search writes to
+Documentation=https://github.com/biglinux/bigsearch
+ConditionUser=!@system
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/mkdir -p -m 0700 %h/.local/share/big-search %t/biglinux
+# GVfs owns this one; without it only its network shares stay out of the index.
+ExecStart=-/usr/bin/mkdir -p -m 0700 %t/gvfs
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=%h %t
+PrivateTmp=yes
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=none
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @mount @reboot @swap @obsolete
+CapabilityBoundingSet=

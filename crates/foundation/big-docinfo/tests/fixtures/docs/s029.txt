@@ -1,12 +1,12 @@
-Correio Vale Verde - Fernanda Kaiser <fernanda.kaiser@coopvaleverde.com.br>
+Correio Vale Verde - Fernanda Kaiser <fernanda.kaiser@coopvaleverde.example>
 
 Re: Orçamento buffet - Encontro Regional de Cooperados 2026
 9 mensagens
 
 -----------------------------------------------------------------------------
-Fernanda Kaiser <fernanda.kaiser@coopvaleverde.com.br>      22 de setembro de 2026 16:48
-Para: Gilmar Rech <comercial@buffetsabordaserra.com.br>
-Cc: Rogério Hammes <rogerio.hammes@coopvaleverde.com.br>, financeiro@coopvaleverde.com.br
+Fernanda Kaiser <fernanda.kaiser@coopvaleverde.example>      22 de setembro de 2026 16:48
+Para: Gilmar Rech <comercial@buffetsabordaserra.example>
+Cc: Rogério Hammes <rogerio.hammes@coopvaleverde.example>, financeiro@coopvaleverde.example
 
 Boa tarde, Gilmar.
 
@@ -49,8 +49,8 @@ Agroindustrial Vale Verde. Se você a recebeu por engano, por favor
 avise o remetente e apague-a. Antes de imprimir, pense no meio ambiente.
 
 -----------------------------------------------------------------------------
-Gilmar Rech <comercial@buffetsabordaserra.com.br>      16 de setembro de 2026 08:12
-Para: Fernanda Kaiser <fernanda.kaiser@coopvaleverde.com.br>
+Gilmar Rech <comercial@buffetsabordaserra.example>      16 de setembro de 2026 08:12
+Para: Fernanda Kaiser <fernanda.kaiser@coopvaleverde.example>
 
 Bom dia, Fernanda.
 
@@ -79,9 +79,9 @@ Abraço,
 Gilmar
 
 -----------------------------------------------------------------------------
-Fernanda Kaiser <fernanda.kaiser@coopvaleverde.com.br>      15 de setembro de 2026 15:40
-Para: Gilmar Rech <comercial@buffetsabordaserra.com.br>
-Cc: juridico@coopvaleverde.com.br
+Fernanda Kaiser <fernanda.kaiser@coopvaleverde.example>      15 de setembro de 2026 15:40
+Para: Gilmar Rech <comercial@buffetsabordaserra.example>
+Cc: juridico@coopvaleverde.example
 
 Gilmar, boa tarde.
 
@@ -111,8 +111,8 @@ Obrigada,
 Fernanda
 
 -----------------------------------------------------------------------------
-Gilmar Rech <comercial@buffetsabordaserra.com.br>      10 de setembro de 2026 09:05
-Para: Fernanda Kaiser <fernanda.kaiser@coopvaleverde.com.br>
+Gilmar Rech <comercial@buffetsabordaserra.example>      10 de setembro de 2026 09:05
+Para: Fernanda Kaiser <fernanda.kaiser@coopvaleverde.example>
 
 Bom dia, Fernanda!
 
@@ -144,9 +144,9 @@ Buffet Sabor da Serra - Eventos e Gastronomia Colonial
 Estrela/RS - (51) 3712-4488
 
 -----------------------------------------------------------------------------
-Fernanda Kaiser <fernanda.kaiser@coopvaleverde.com.br>      8 de setembro de 2026 17:32
-Para: Gilmar Rech <comercial@buffetsabordaserra.com.br>
-Cc: Rogério Hammes <rogerio.hammes@coopvaleverde.com.br>
+Fernanda Kaiser <fernanda.kaiser@coopvaleverde.example>      8 de setembro de 2026 17:32
+Para: Gilmar Rech <comercial@buffetsabordaserra.example>
+Cc: Rogério Hammes <rogerio.hammes@coopvaleverde.example>
 
 Gilmar, boa tarde!
 
@@ -168,8 +168,8 @@ Obrigada!
 Fernanda
 
 -----------------------------------------------------------------------------
-Gilmar Rech <comercial@buffetsabordaserra.com.br>      27 de agosto de 2026 11:20
-Para: Fernanda Kaiser <fernanda.kaiser@coopvaleverde.com.br>
+Gilmar Rech <comercial@buffetsabordaserra.example>      27 de agosto de 2026 11:20
+Para: Fernanda Kaiser <fernanda.kaiser@coopvaleverde.example>
 
 Olá, Fernanda, tudo bem?
 
@@ -202,8 +202,8 @@ Abraço,
 Gilmar
 
 -----------------------------------------------------------------------------
-Fernanda Kaiser <fernanda.kaiser@coopvaleverde.com.br>      25 de agosto de 2026 14:02
-Para: Gilmar Rech <comercial@buffetsabordaserra.com.br>
+Fernanda Kaiser <fernanda.kaiser@coopvaleverde.example>      25 de agosto de 2026 14:02
+Para: Gilmar Rech <comercial@buffetsabordaserra.example>
 
 Oi, Gilmar!
 
@@ -224,8 +224,8 @@ cooperados sai no início de outubro.
 Fernanda
 
 -----------------------------------------------------------------------------
-Gilmar Rech <comercial@buffetsabordaserra.com.br>      19 de agosto de 2026 18:47
-Para: Fernanda Kaiser <fernanda.kaiser@coopvaleverde.com.br>
+Gilmar Rech <comercial@buffetsabordaserra.example>      19 de agosto de 2026 18:47
+Para: Fernanda Kaiser <fernanda.kaiser@coopvaleverde.example>
 
 Boa tarde, Fernanda.
 
@@ -250,8 +250,8 @@ Gilmar Rech
 Buffet Sabor da Serra
 
 -----------------------------------------------------------------------------
-Fernanda Kaiser <fernanda.kaiser@coopvaleverde.com.br>      17 de agosto de 2026 10:30
-Para: comercial@buffetsabordaserra.com.br
+Fernanda Kaiser <fernanda.kaiser@coopvaleverde.example>      17 de agosto de 2026 10:30
+Para: comercial@buffetsabordaserra.example
 
 Prezados, bom dia.
 
@@ -281,4 +281,4 @@ Rua Major Bandeira, 1.010 - Centro - Teutônia/RS
 (51) 3762-1100 ramal 214
 
 -----------------------------------------------------------------------------
-https://correio.coopvaleverde.com.br/mail/u/0/?ik=4b8f2&view=pt&search=all    1/1
+https://correio.coopvaleverde.example/mail/u/0/?ik=4b8f2&view=pt&search=all    1/1

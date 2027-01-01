@@ -1,21 +1,18 @@
 [package]
 name = "big-search"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Lean unprivileged filename + content search for the Linux desktop"
+description = "Find files by name and content, kept current as they change, light on old hardware"
 license.workspace = true
+publish.workspace = true
 repository.workspace = true
 workspace = "../.."
 
-[[bin]]
-name = "big-search"
-path = "src/main.rs"
-
 [dependencies]
 anyhow = { version = "1.0.103" }
-big-indexd-client = { path = "../../crates/foundation/big-indexd-client", version = "0.1.0" }
-big-search-config = { path = "../../crates/foundation/big-search-config", version = "0.1.0" }
+big-indexd-client = { path = "../../crates/foundation/big-indexd-client" }
+big-search-config = { path = "../../crates/foundation/big-search-config" }
 env_logger = { version = "0.11.13" }
 file-format = { version = "0.29" }
 ignore = { version = "0.4.27" }
@@ -30,12 +27,15 @@ rusqlite = { version = "0.44.0", default-features = false, features = ["cache"] 
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { version = "1.0.150" }
 signal-hook = { version = "0.4.6" }
-symphonia = { version = "0.6", default-features = false, features = ["mp3", "isomp4", "mkv", "ogg", "flac", "wav"] }
+symphonia = { version = "0.6", default-features = false, features = ["flac", "id3v2", "isomp4", "mkv", "mp3", "ogg"] }
 # Only the mmap directory and the store's lz4: the default stemmer, stopword
 # lists and columnar zstd (a C library) go unused.
 tantivy = { version = "0.27.0", default-features = false, features = ["mmap", "lz4-compression"] }
 unicode-normalization = { version = "0.1.25" }
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tempfile = { version = "3.27.0" }
 
 [lints]
 workspace = true

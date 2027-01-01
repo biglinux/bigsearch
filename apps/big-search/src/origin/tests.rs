@@ -1,46 +1,63 @@
 use super::*;
 
-fn temporary_origin_path(label: &str) -> PathBuf {
-    let dir = crate::test_env::scratch_dir(&format!(
-        "bs-origin-{label}-{}-{}",
-        std::process::id(),
-        now_secs()
-    ));
-    dir.join("origin.sqlite")
+fn temporary_origin_path(label: &str) -> (crate::test_env::ScratchDir, PathBuf) {
+    let dir = crate::test_env::scratch_dir(&format!("bs-origin-{label}"));
+    let db = dir.join("origin.sqlite");
+    (dir, db)
 }
 
-/// Another writer holding the lock for a while (the watcher set aside by
-/// the scheduler mid-transaction) delays a writer instead of failing it.
-/// Opening writes the schema, so it waits too.
+fn set_format(conn: &Connection, version: &str) {
+    conn.execute(
+        "UPDATE meta SET value = ?1 WHERE key = 'schema_version'",
+        [version],
+    )
+    .unwrap();
+}
+
+#[test]
+fn newer_format_left_untouched() {
+    let (_dir, db) = temporary_origin_path("newer");
+    let conn = open_writer(&db).unwrap();
+    set_format(&conn, "99");
+    drop(conn);
+    let before = std::fs::read(&db).unwrap();
+    for refused in [
+        OriginWriter::open(db.clone()).map(drop),
+        OriginReader::new(db.clone())
+            .provenance_of(Path::new("/any"))
+            .map(drop),
+        forget_all(&db),
+    ] {
+        let reason = refused.unwrap_err().to_string();
+        assert!(reason.contains("format 99"), "{reason}");
+    }
+    assert_eq!(std::fs::read(&db).unwrap(), before);
+}
+
+/// The watcher can lose the CPU in the middle of a transaction.
 #[test]
 fn writer_waits_for_open_transaction() {
-    let db = temporary_origin_path("busy");
+    let (_dir, db) = temporary_origin_path("busy");
     drop(OriginWriter::open(db.clone()).unwrap());
-    let holder = Connection::open(&db).unwrap();
+    let holder = open_writer(&db).unwrap();
     holder.execute_batch("BEGIN IMMEDIATE").unwrap();
     let release = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(300));
         holder.execute_batch("COMMIT").unwrap();
     });
-    let _writer = OriginWriter::open(db.clone()).unwrap();
+    let writer = open_writer(&db).unwrap();
+    record(&writer, Path::new("/waited"), 1, "waited", 0);
     release.join().unwrap();
-    assert!(
-        OriginReader::new(db.clone())
-            .origin(Path::new("/missing"))
-            .is_none()
-    );
-    let _ = std::fs::remove_dir_all(db.parent().unwrap());
 }
 
-/// Statistics taken while the store held one record would have every
-/// lookup read the whole table once it grew; opening the store drops them,
-/// also for a connection already open.
+/// The first release ran `ANALYZE` on a small store; the statistics must go for a
+/// connection already open too.
 #[test]
-fn open_drops_statistics() {
-    let db = temporary_origin_path("statistics");
+fn upgrade_drops_statistics() {
+    let (_dir, db) = temporary_origin_path("statistics");
     let insert = "INSERT INTO file_origin(path, fs, ino, kind, confidence, label,
                                           first_seen_at, updated_at)
-                  VALUES (?1, 1, ?2, 'downloaded', 1, 'x', 0, 0)";
+                  VALUES (?1, 1, ?2, 'web_download', 1, 'x', 0, 0)";
     {
         let conn = open_writer(&db).unwrap();
         conn.execute(insert, params!["/0", 0]).unwrap();
@@ -49,6 +66,7 @@ fn open_drops_statistics() {
             conn.execute(insert, params![format!("/{ino}"), ino])
                 .unwrap();
         }
+        set_format(&conn, "1");
     }
     let plan = |conn: &Connection| -> String {
         conn.query_row(
@@ -59,7 +77,7 @@ fn open_drops_statistics() {
         )
         .unwrap()
     };
-    let watcher = Connection::open(&db).unwrap();
+    let watcher = sqlite::open_store(&db, Duration::ZERO).unwrap();
     assert!(!plan(&watcher).contains("idx_file_origin_fs_ino"));
     let conn = open_writer(&db).unwrap();
     // A statement that runs, unlike EXPLAIN, notices the schema changed.
@@ -72,16 +90,15 @@ fn open_drops_statistics() {
         let plan = plan(conn);
         assert!(plan.contains("idx_file_origin_fs_ino"), "{plan}");
     }
-    let _ = std::fs::remove_dir_all(db.parent().unwrap());
 }
 
 #[test]
 fn forget_all_empties_the_database() {
-    let db = temporary_origin_path("forget");
+    let (_dir, db) = temporary_origin_path("forget");
     let conn = open_writer(&db).unwrap();
     conn.execute(
         "INSERT INTO file_origin(path, kind, confidence, label, first_seen_at, updated_at)
-         VALUES ('/a', 'downloaded', 1, 'x', 0, 0)",
+         VALUES ('/a', 'web_download', 1, 'x', 0, 0)",
         [],
     )
     .unwrap();
@@ -90,27 +107,26 @@ fn forget_all_empties_the_database() {
         .query_row("SELECT count(*) FROM file_origin", [], |row| row.get(0))
         .unwrap();
     assert_eq!(left, 0);
-    let _ = std::fs::remove_dir_all(db.parent().unwrap());
 }
 
 #[test]
 fn fresh_store_has_no_origin() {
-    let db = temporary_origin_path("schema");
+    let (_dir, db) = temporary_origin_path("schema");
     let _writer = OriginWriter::open(db.clone()).unwrap();
     assert!(
         OriginReader::new(db.clone())
-            .origin(Path::new("/missing"))
+            .provenance_of(Path::new("/missing"))
+            .unwrap()
             .is_none()
     );
     assert!(db.exists());
-    let _ = std::fs::remove_dir_all(db.parent().unwrap());
 }
 
-/// The browser's list names a path, not a file: it must not overwrite what
-/// is known about a file that took a deleted download's name.
+/// The browser's list names a path, not a file: another file may have taken a
+/// deleted download's name.
 #[test]
 fn a_download_never_replaces_another_origin() {
-    let db = temporary_origin_path("kinds");
+    let (_dir, db) = temporary_origin_path("kinds");
     let conn = open_writer(&db).unwrap();
     let record = |kind, domain: Option<&str>| OriginRecord {
         path: "/d/report.pdf".to_string(),
@@ -136,14 +152,11 @@ fn a_download_never_replaces_another_origin() {
     upsert_record(&conn, &record(OriginKind::WebDownload, Some("c.example"))).unwrap();
     assert_eq!(stored().kind, OriginKind::AppCreated);
     assert_eq!(stored().source_domain, None);
-    let _ = std::fs::remove_dir_all(db.parent().unwrap());
 }
 
-/// The label is built from the fields when read; the database keeps no
-/// sentence in any language.
 #[test]
 fn label_built_on_read() {
-    let db = temporary_origin_path("label");
+    let (_dir, db) = temporary_origin_path("label");
     let conn = open_writer(&db).unwrap();
     let record = OriginRecord {
         path: "/d/copy.pdf".to_string(),
@@ -167,15 +180,12 @@ fn label_built_on_read() {
     assert_eq!(stored, "");
     let read = select_record(&conn, "/d/copy.pdf").unwrap().unwrap();
     assert_eq!(read.label(), "Copied from the removable drive KINGSTON");
-    let _ = std::fs::remove_dir_all(db.parent().unwrap());
 }
 
-/// A renamed file keeps its origin, found by its identity under the new
-/// name; a file given a deleted one's inode number, born later, does not
-/// take it.
+/// A file given a deleted one's inode number, born later, is another file.
 #[test]
 fn renamed_file_found_by_identity() {
-    let db = temporary_origin_path("identity");
+    let (_dir, db) = temporary_origin_path("identity");
     let folder = db.parent().unwrap().to_path_buf();
     std::fs::create_dir_all(&folder).unwrap();
     let (before, after) = (folder.join("report.pdf"), folder.join("renamed.pdf"));
@@ -198,14 +208,12 @@ fn renamed_file_found_by_identity() {
         .unwrap();
     assert!(by_name(&conn).is_none());
     assert!(in_listing(&conn).is_empty());
-    let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// Forgetting reaches the disk while another connection stays open, as the
-/// watcher's does.
+/// The connection left open stands for the watcher's.
 #[test]
 fn forgotten_origins_leave_the_files() {
-    let db = temporary_origin_path("forgotten");
+    let (_dir, db) = temporary_origin_path("forgotten");
     let watcher = open_writer(&db).unwrap();
     let arrived = OriginRecord::arrived(
         Path::new("/home/me/segredo.pdf"),
@@ -250,7 +258,7 @@ const STORE_RECORDING_DEVICES: &str = "
 
 /// An old store at `db` with a row per `(path, ino)`, each on device `dev`.
 fn write_store_recording_devices(db: &Path, dev: i64, rows: &[(String, i64)]) {
-    let old = Connection::open(db).unwrap();
+    let old = sqlite::open_store(db, Duration::ZERO).unwrap();
     old.execute_batch(STORE_RECORDING_DEVICES).unwrap();
     for (path, ino) in rows {
         old.execute(
@@ -272,16 +280,13 @@ fn origin_index_names(conn: &Connection) -> Vec<String> {
         .collect()
 }
 
-/// Guards: persisted format: a store whose rows recorded `st_dev` opens with
-/// its rows kept, each given the identity of the file at its path when that
-/// is still the file it recorded, and none otherwise.
 #[test]
 #[expect(
     clippy::disallowed_methods,
     reason = "writes the st_dev an older build recorded"
 )]
 fn store_recording_devices_migrated() {
-    let db = temporary_origin_path("migrate");
+    let (_dir, db) = temporary_origin_path("migrate");
     let folder = db.parent().unwrap().to_path_buf();
     std::fs::create_dir_all(&folder).unwrap();
     let file = folder.join("kept.pdf");
@@ -293,7 +298,7 @@ fn store_recording_devices_migrated() {
         dev,
         &[
             (path_key(&file), ino),
-            (path_key(&folder.join("replaced.pdf")), ino + 1),
+            (path_key(&folder.join("replaced.pdf")), ino),
             ("/gone/x.pdf".to_string(), ino),
         ],
     );
@@ -319,7 +324,6 @@ fn store_recording_devices_migrated() {
         "{indexes:?}"
     );
     drop(conn);
-    // Opened again, nothing changes.
     let conn = open_writer(&db).unwrap();
     let rows: i64 = conn
         .query_row(
@@ -329,30 +333,28 @@ fn store_recording_devices_migrated() {
         )
         .unwrap();
     assert_eq!(rows, 1);
-    let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// Records an origin labeled `label` at `updated_at` for the file at `path`,
-/// `born` then on an inode every file here had in turn.
+/// Records an origin labeled `label` at `updated_at` for the file at `path`. Every
+/// file shares one inode number, so only `born` tells them apart.
 fn record(conn: &Connection, path: &Path, born: i64, label: &str, updated_at: i64) {
     conn.execute(
         "INSERT INTO file_origin(path, fs, ino, born, kind, confidence, label, first_seen_at, updated_at)
-         VALUES (?1, 1, 1, ?2, 'downloaded', 1, ?3, 0, ?4)",
+         VALUES (?1, 1, 1, ?2, 'web_download', 1, ?3, 0, ?4)",
         params![path.to_str(), born, label, updated_at],
     )
     .unwrap();
 }
 
-/// Guards: persisted data: a record follows a rename whose two halves were
-/// heard apart, gives way to that of a file that arrived at the new name since,
-/// and waits anew when its file is deleted again.
+/// Covers a rename whose two halves were heard apart, a file that arrived at the
+/// new name since, and a file deleted twice.
 #[test]
 fn departures_settle_by_what_followed() {
-    let db = temporary_origin_path("departures");
+    let (_dir, db) = temporary_origin_path("departures");
     let folder = db.parent().unwrap().to_path_buf();
     let at = |name: &str| folder.join(name);
     let writer = OriginWriter::open(db.clone()).unwrap();
-    let conn = Connection::open(&db).unwrap();
+    let conn = open_writer(&db).unwrap();
     for (born, name) in (1..).zip(["a", "c", "old", "reused", "twice"]) {
         record(&conn, &at(name), born, name, 0);
     }
@@ -409,5 +411,4 @@ fn departures_settle_by_what_followed() {
             (key("other"), "second".to_string()),
         ]
     );
-    let _ = std::fs::remove_dir_all(folder);
 }

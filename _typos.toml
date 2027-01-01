@@ -9,6 +9,7 @@ extend-exclude = ["*.po", "**/tests/fixtures/**"]
 Comandos = "Comandos"
 ODF = "ODF"
 PN = "PN"
+TPE = "TPE"
 flate = "flate"
 limite = "limite"
 nomes = "nomes"

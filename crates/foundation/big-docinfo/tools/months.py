@@ -50,6 +50,8 @@ LANGUAGES = [
     "uk_UA",
 ]
 KEYS = ("mon", "alt_mon", "abmon", "ab_alt_mon")
+# Abbreviations met more often as a product's name: "Windows 10 Pro 2024".
+WORDS = {"pro"}
 FOLD = {
     c: base
     for chars, base in (
@@ -102,11 +104,14 @@ def main():
                 continue
             for month, name in enumerate(values, 1):
                 name = fold(name.strip().rstrip("."))
-                if len(name) >= 3 and name.isalpha():
+                if len(name) >= 3 and name.isalpha() and name not in WORDS:
                     meaning[name].add(month)
-                    # Finnish dates take the partitive ("4. lokakuuta"), which glibc lacks.
+                    # The case a date takes, which glibc lacks for two languages:
+                    # "4. lokakuuta" (Finnish), "4. októbra" (Slovak).
                     if locale == "fi_FI" and key == "mon":
                         meaning[name + "ta"].add(month)
+                    if locale == "sk_SK" and key == "mon":
+                        meaning[re.sub(r"e([rc])$", r"\1", name) + "a"].add(month)
     table = sorted(
         (name, months.pop()) for name, months in meaning.items() if len(months) == 1
     )

@@ -1,6 +1,6 @@
-De: Rafaela Quintino <rafaela.quintino@arquitetarestudio.com.br>
-Para: Henrique Bastos Molina <hbmolina@mailpessoal.com.br>
-Cc: Otávio Sampaio <otavio@arquitetarestudio.com.br>
+De: Rafaela Quintino <rafaela.quintino@arquitetarestudio.example>
+Para: Henrique Bastos Molina <hbmolina@mailpessoal.example>
+Cc: Otávio Sampaio <otavio@arquitetarestudio.example>
 Data: segunda-feira, 21 de setembro de 2026 10:14
 Assunto: (sem assunto)
 

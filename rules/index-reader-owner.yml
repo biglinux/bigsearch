@@ -1,0 +1,14 @@
+id: index-reader-owner
+language: Rust
+severity: error
+message: Read an index through index::fixed_reader, or index::query_reader to follow its commits.
+note: Tantivy's own reader follows the commits, which keeps a thread and an inotify watch until the index is closed.
+files:
+  - apps/big-search/src/**
+ignores:
+  - '**/tests.rs'
+rule:
+  all:
+    - pattern: $INDEX.reader()
+    - not:
+        matches: rust-test-code

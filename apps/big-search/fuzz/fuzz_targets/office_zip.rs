@@ -1,7 +1,6 @@
 #![no_main]
-//! Fuzz the OOXML/ODF extractor with arbitrary bytes as the zip archive. Exercises
-//! the zip crate plus our entry selection / XML walk on malformed or hostile
-//! documents, the primary untrusted-input surface for a search daemon.
+//! Fuzz the OOXML and ODF reader with arbitrary bytes as the zip archive. It must not
+//! panic.
 use libfuzzer_sys::fuzz_target;
 use std::io::Cursor;
 

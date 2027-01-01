@@ -10,14 +10,14 @@ if ! details=$(big-docinfo "$file" 2>&1); then
 	kdialog --title "$title" --sorry "$details"
 	exit 1
 fi
-name=$(big-docinfo --name "$file") || exit 1
-
-# The last line repeats the name; the rest comes from the document, so keep the
-# dialog from reading it as rich text.
+# The last line is "Name: " and the suggestion. The rest comes from the document, so
+# keep the dialog from reading it as rich text.
+name=${details##*"
+"}
+name=${name#*: }
 details=$(printf '%s\n' "$details" | sed '$d; s/</‹/g; s/>/›/g')
 
 new=$(kdialog --title "$title" --inputbox "$details" "$name") || exit 0
-[ "$new" = "$(basename -- "$file")" ] && exit 0
 
 if ! error=$(big-docinfo rename "$file" "$new" 2>&1 >/dev/null); then
 	kdialog --title "$title" --error "$error"

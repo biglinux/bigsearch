@@ -15,4 +15,4 @@ Use test files you created yourself.
 
 ## Supported versions
 
-Until the first stable release, fixes land on `main` only.
+Fixes go to the latest stable release.
