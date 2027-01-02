@@ -94,12 +94,9 @@ One term per thing, in code, messages and documents:
 
 ## Releasing
 
-1. Set the version, the date as `YY.M.D`, in `[workspace.package]` of
-   `Cargo.toml` and in `pkgver` of `pkgbuild/PKGBUILD`, reset `pkgrel` to 1 and
-   run `cargo check` to update `Cargo.lock`. `scripts/check.py` compares them.
-2. Merge to `main` once CI passes.
-3. Build the package from `main`. The build service tags the commit
-   `pkgver-pkgrel`, the tag the recipe fetches outside a checkout. A second build
-   of one version raises `pkgrel`.
-4. Write the release notes on that tag. An "Upgrading" paragraph names every
+1. Merge to `main` once CI passes.
+2. Build the package from `main`. The recipe takes `pkgver` from the date and
+   `pkgrel` from the time of the build, gives `pkgver` to the program as its
+   version, and the build service tags the commit `pkgver-pkgrel`.
+3. Write the release notes on that tag. An "Upgrading" paragraph names every
    setting, command and variable that changed or went.

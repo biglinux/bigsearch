@@ -3,14 +3,15 @@
 #
 # Inside a checkout, as in the package build service, the tree beside pkgbuild/
 # is what gets built. Anywhere else, or with BIGSEARCH_FORCE_GIT=1, it is the
-# released tag of this version, cloned from ${url}.
-#
-# pkgver is the version of Cargo.toml; scripts/check.py compares them.
+# default branch, cloned from ${url}.
 
 pkgbase=bigsearch
 pkgname=(big-search big-docinfo)
-pkgver=26.12.30
-pkgrel=1
+# makepkg reads this file again to package, minutes after the build started, and
+# SOURCE_DATE_EPOCH, which it exports once per build, gives both readings one version.
+_started="@${SOURCE_DATE_EPOCH:-$EPOCHSECONDS}"
+pkgver=$(date -d "${_started}" +%y.%m.%d)
+pkgrel=$(date -d "${_started}" +%H%M)
 arch=('x86_64')
 url="https://github.com/biglinux/bigsearch"
 license=('MIT' 'Unicode-3.0')
@@ -32,7 +33,7 @@ if [ -n "${_local_root}" ]; then
     sha256sums=()
 else
     echo "==> No local source found, will fetch from ${url}.git" >&2
-    source=("git+${url}.git#tag=${pkgver}-${pkgrel}")
+    source=("git+${url}.git")
     sha256sums=('SKIP')
 fi
 
@@ -61,6 +62,7 @@ build() {
     export RUSTUP_TOOLCHAIN=stable
     export CARGO_TARGET_DIR="${srcdir}/target"
     export CARGO_INCREMENTAL=0
+    export BIG_SEARCH_VERSION="${pkgver}"
     export RUSTFLAGS="${RUSTFLAGS} --remap-path-prefix=${srcdir}=/build"
     cargo build --frozen --release -p big-search -p big-docinfo-cli
 }
@@ -70,6 +72,8 @@ check() {
     export RUSTUP_TOOLCHAIN=stable
     export CARGO_TARGET_DIR="${srcdir}/target"
     export CARGO_INCREMENTAL=0
+    # The tests rebuild the program that is packaged, so they need the same version.
+    export BIG_SEARCH_VERSION="${pkgver}"
     # Doctests run binaries from TMPDIR, which may be mounted noexec.
     export TMPDIR="${srcdir}/test-tmp"
     mkdir -p "${TMPDIR}"

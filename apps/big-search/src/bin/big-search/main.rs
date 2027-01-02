@@ -130,7 +130,7 @@ fn run() -> Result<()> {
         return Ok(());
     }
     if command == "--version" || command == "-V" {
-        println!("big-search {}", env!("CARGO_PKG_VERSION"));
+        println!("big-search {}", big_search::VERSION);
         return Ok(());
     }
     // Every path starts from it, and no other folder may stand in for it.
@@ -260,7 +260,7 @@ fn cmd_status() -> Result<()> {
         status.indexed,
         status.activity
     );
-    if status.version != env!("CARGO_PKG_VERSION") {
+    if status.version != big_search::VERSION {
         warn_of_other_version(&status.version);
     }
     if status.activity == "failed" {
@@ -316,7 +316,7 @@ fn warn_of_other_version(running: &str) {
         "{}",
         yellow(&format!(
             "the running service is {running} and this command is {}; `systemctl --user restart big-search` runs the installed one",
-            env!("CARGO_PKG_VERSION")
+            big_search::VERSION
         ))
     );
 }

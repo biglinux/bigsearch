@@ -146,7 +146,7 @@ impl Server {
             name_index_bytes: flat_directory_file_bytes(&paths::index_dir()),
             content_index_bytes: flat_directory_file_bytes(&paths::content_index_dir()),
             unwatched_dirs: self.status.unwatched_dirs.load(Ordering::Relaxed),
-            version: env!("CARGO_PKG_VERSION").to_string(),
+            version: crate::VERSION.to_string(),
         }
     }
 }
