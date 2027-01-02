@@ -65,6 +65,12 @@ mod test_env;
 pub mod throttle;
 pub mod watch;
 
+/// The package's version where the recipe gives it, else the version of `Cargo.toml`.
+pub const VERSION: &str = match option_env!("BIG_SEARCH_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 /// `text` with its control and bidirectional characters written as escapes (`\u{1b}`):
 /// a file name can hold a sequence that sets the clipboard, or an override that shows
 /// `exe.txt` for `txt.exe`.

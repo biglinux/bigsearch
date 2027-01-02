@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check what the compiler does not: dependencies, versions, units, catalogs, prose.
+"""Check what the compiler does not: dependencies, units, catalogs, prose.
 
     scripts/check.py
 
@@ -66,18 +66,6 @@ def crates() -> Iterator[str]:
         yield f"{name} is approved and no longer in Cargo.lock"
 
 
-def version() -> Iterator[str]:
-    """A package version other than the one the program prints."""
-    manifest = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
-    printed = manifest["workspace"]["package"]["version"]
-    recipe = (ROOT / "pkgbuild/PKGBUILD").read_text(encoding="utf-8").splitlines()
-    packaged = [
-        line.removeprefix("pkgver=") for line in recipe if line.startswith("pkgver=")
-    ]
-    if packaged != [printed]:
-        yield f"Cargo.toml has {printed}, PKGBUILD has {packaged}"
-
-
 def units() -> Iterator[str]:
     """Units systemd refuses, and services above their exposure ceiling."""
     text = (ROOT / "systemd-exposure.json").read_text(encoding="utf-8")
@@ -128,7 +116,6 @@ def tool(*command: str) -> Callable[[], Iterator[str]]:
 def main() -> int:
     checks = {
         "approved crates": crates,
-        "version": version,
         "units": units,
         "catalogs": catalogs,
         "cargo deny": tool("cargo", "deny", "--log-level", "error", "check"),

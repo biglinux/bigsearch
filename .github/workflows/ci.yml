@@ -51,7 +51,7 @@ jobs:
         run: su builder -c 'python scripts/third-party-notices.py > /dev/null'
 
   repository:
-    # What the compiler does not check: dependencies, versions, units, catalogs.
+    # What the compiler does not check: dependencies, units, catalogs.
     runs-on: ubuntu-24.04
     container: archlinux:latest@sha256:d4594bb2300cba11f41c2f27923eb56f63d9988909c402f9c95517d1e362c899
     timeout-minutes: 15
